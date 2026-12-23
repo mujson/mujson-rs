@@ -41,8 +41,8 @@ fn parts<'a, 'score>(
 pub(super) fn part_notation_policy(input: &Inputs<'_>) -> Values {
     let global = input.global_style();
     let policy = json!({
-        "stem": global.and_then(|row| row.stem_policy).unwrap_or_default(),
-        "beam": global.and_then(|row| row.beam_policy).unwrap_or_default()
+        "stem_policy": global.and_then(|row| row.stem_policy).unwrap_or_default(),
+        "beam_policy": global.and_then(|row| row.beam_policy).unwrap_or_default()
     });
     parts(input)
         .map(|(_, name)| prediction(name, json!(policy)))

@@ -203,20 +203,23 @@ impl Notation {
         // Over the range of its ossia, an ossia voice that outranks every host
         // voice with notes stands before all host voices; otherwise before the
         // first that it outranks, or else after them all.
+        let mut tops = BTreeMap::new();
         for (lane, guests) in &guests {
             let voices = lanes.get_mut(lane).unwrap();
             voices.retain(|voice| !guests.contains_key(voice));
             let hosts = voices.clone();
             for (&guest, &ossia) in guests {
-                let ossia = &input.routes.ossias().groups()[ossia];
-                let range = curves::Interval {
-                    from: ossia.from,
-                    to: ossia.to,
-                    through_end: false,
-                    graces: None,
-                };
-                let tops = curves::tops(input.index(), &overlap, &graces, lane.2, range);
-                let above = |host: usize| curves::outranks(&tops, guest, host);
+                let tops = tops.entry((ossia, lane.2)).or_insert_with(|| {
+                    let ossia = &input.routes.ossias().groups()[ossia];
+                    let range = curves::Interval {
+                        from: ossia.from,
+                        to: ossia.to,
+                        through_end: false,
+                        graces: None,
+                    };
+                    curves::tops(input.index(), &overlap, &graces, lane.2, range)
+                });
+                let above = |host: usize| curves::outranks(tops, guest, host);
                 let above_all = tops.contains_key(&guest)
                     && hosts
                         .iter()

@@ -112,7 +112,13 @@ pub(crate) struct Context<'a> {
     pub(crate) event: Option<String>,
     pub(crate) part: Option<usize>,
     pub(crate) grace: bool,
+    /// The written fields with a relative default and the rules that give it (none where the
+    /// specification states it without a rule),
+    /// when they are asked for.
+    pub(crate) relative_defaults: Option<Vec<RelativeDefault>>,
 }
+
+pub(crate) type RelativeDefault = (String, &'static [crate::DerivationRule]);
 
 impl<'a> Context<'a> {
     pub(crate) fn new(source: Source<'a>) -> Self {
@@ -135,6 +141,18 @@ impl<'a> Context<'a> {
             event: None,
             part: None,
             grace: false,
+            relative_defaults: None,
+        }
+    }
+
+    /// Collects what the records of a checked document hold.
+    pub(crate) fn read_again(&mut self, mut document: Value) {
+        Document::process(&mut document, "", self).expect("a checked document");
+    }
+
+    pub(crate) fn relative_default(&mut self, path: &str, rules: &'static [crate::DerivationRule]) {
+        if let Some(fields) = &mut self.relative_defaults {
+            fields.push((path.into(), rules));
         }
     }
 

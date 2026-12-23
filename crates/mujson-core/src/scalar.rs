@@ -56,6 +56,11 @@ pub(crate) enum Rule {
     Syllable(&'static str),
     Color,
     Language(&'static str),
+    /// The rules that give the value when the field is omitted, each for its own objects
+    /// (core, Section 14.1).
+    Derived(&'static [crate::DerivationRule]),
+    /// The value of an omitted field is stated by the specification without a rule.
+    Stated,
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +119,8 @@ impl Rule {
                 }
             }
             Vocabulary(_) => {}
+            Derived(rules) => ctx.relative_default(path, rules),
+            Stated => ctx.relative_default(path, &[]),
             OneOf(words, code) => {
                 if !words.split_ascii_whitespace().any(|word| word == string) {
                     return Err(error(code, "Value is outside the permitted vocabulary"));

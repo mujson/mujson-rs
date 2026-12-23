@@ -17,6 +17,10 @@ pub struct ImportOptions {
     /// Whether to make page texts from the metadata when the source has no
     /// credits (`--page-texts-from-metadata`, default `yes`).
     pub page_texts_from_metadata: PageTextsFromMetadata,
+    /// Leave out the values the source writes that the rules of MuJSON give anyway, such as
+    /// ordinary stem directions and beams (`--drop-derived`, default off); see
+    /// [`mujson_core::drop_derived`].
+    pub drop_derived: bool,
 }
 
 /// Whether page texts are made from metadata when the source has no `<credit>`.

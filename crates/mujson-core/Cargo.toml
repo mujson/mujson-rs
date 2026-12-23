@@ -9,8 +9,8 @@ repository = "https://github.com/mujson/mujson-rs"
 readme = "README.md"
 keywords = ["music", "notation", "score", "mujson", "json"]
 categories = ["parser-implementations", "encoding", "multimedia"]
-# Not yet on crates.io.
-publish = false
+# It reads the conformance suite of the specification, which is not part of the package.
+exclude = ["tests/conformance.rs"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

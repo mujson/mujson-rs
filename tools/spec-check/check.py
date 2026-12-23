@@ -378,6 +378,60 @@ def check_rules(texts):
     return defined
 
 
+# The relative defaults that the documents state outside their tables of fields and rules, with the rule that gives them.
+IN_PROSE = {
+    ("Head", "staff"): {"note_staff", "grace_staff"},
+    ("GraceNote", "staff"): {"grace_staff"},
+    ("Measure", "text"): {"measure_number"},
+    ("CountedEnding", "text"): set(),
+    ("OctaveLine", "text"): set(),
+    ("TupletStyle", "text"): set(),
+    ("SpanStyle", "line_type"): set(),
+    ("OrnamentAccidentalStyle", "placement"): {"mark_placement"},
+}
+# `times` and the `of` beside it choose what is played; `drop_derived` never leaves them out, so they have no mark.
+UNMARKED = {"times", "of"}
+
+
+def check_supplied(texts, records, rules):
+    """The schema marks the fields with a relative default, `Stated` or `Derived(&[By::StemDirection])`. For every record
+    these are the fields that the specification says to have one, with the rules that it names there."""
+    names = dict(re.findall(r"^\s+(\w+): \"([a-z_.]+)\" =>", (ROOT / "crates/mujson-core/src/derivations.rs").read_text("utf-8"), re.M))
+    source = re.sub(r"//[^\n]*", "", "\n".join(path.read_text("utf-8") for path in sorted(SCHEMA.glob("*.rs"))))
+    marked = {}
+    for record, body in re.findall(r"record!\(\s*(?:#\[[^\]]*\]\s*)?(\w+), \"[^\"]*\"[^{]*\{(.*?)\}\);", source, re.S):
+        for field, checks in re.findall(r"(\w+)(?: \[default\])?: ((?:[^;\[]|\[[^\]]*\])*);", body):
+            if given := re.search(r"\bStated\b|\bDerived\(&\[([^\]]*)\]\)", checks):
+                marked[record, field] = {names[rule] for rule in re.findall(r"By::(\w+)", given[1] or "")}
+    stated = {}
+    for _, record, fields, kind, named in presence(texts, records):
+        if kind and "Relative default" in kind:
+            stated |= {(record, field): named & rules.keys() for field in fields if field not in UNMARKED}
+    lines = texts["presentation.md"].split("\n")
+    for row in lines[lines.index("<!-- rules -->") :]:
+        if not row.startswith("| `"):
+            continue
+        rule, given = codes(row)[0], codes(cells(row)[1])
+        for code in given:
+            table, *path = code.removeprefix("appearance.").split(".") if code.startswith("appearance.") else [""]
+            if table == "harmony_style" or path == ["harmony_style"]:  # each style of a part or of a chord symbol
+                fields = [(record, field) for record in ("HarmonyPolicy", "HarmonyStyle")[table == "harmony_style":][:1] for field in records[record] if field != "of"]
+            elif table and not path:  # `beam_policy` or `stem_policy` of a part
+                fields = [(record_of(records["Appearance"][table]), field) for field in given if "." not in field]
+            else:
+                fields = [(record_of(records["Appearance"][table]), field) for field in path]
+            for field in fields:
+                stated.setdefault(field, set()).add(rule)
+    stated.setdefault(("MarkStyle", "placement"), set()).add("tie_placement")  # of `let_ring`, Section 8.1
+    stated |= IN_PROSE
+    for record, field in sorted(marked.keys() | stated.keys()):
+        here, there = marked.get((record, field)), stated.get((record, field))
+        if here != there:
+            show = lambda found: "no relative default" if found is None else f"a relative default by {sorted(found) or 'its text'}"
+            error("schema", f"{record}.{field} has {show(here)}, in the specification {show(there)}")
+    return len(marked)
+
+
 def check_dynamics(texts):
     """The table of dynamic signs is the table of the reference, and core.md lists its values."""
     source = (ROOT / "crates/mujson-core/src/printed_text.rs").read_text("utf-8")
@@ -436,6 +490,7 @@ def main():
     check_key_order(texts, records)
     sections = check_sections(texts)
     rules = check_rules(texts)
+    supplied = check_supplied(texts, records, rules)
     check_dynamics(texts)
     described = check_json_schema(texts, records, rules)
     total = 0
@@ -445,7 +500,7 @@ def main():
         print(f"{name:16} {count:6} words")
     print(f"{'total':16} {total:6} words")
     print(f"{links} links, {len(records)} records with {fields} fields, {fixed} fixed defaults, "
-          f"{len(rules)} derivation rules, {sections} sections named in the crates, "
+          f"{len(rules)} derivation rules, {supplied} relative defaults, {sections} sections named in the crates, "
           f"{described} descriptions in the JSON Schema")
     for text in errors:
         print(f"error: {text}")

@@ -2574,7 +2574,7 @@ impl PartReader<'_, '_, '_> {
             } else {
                 mark.tag_name().name().replace('-', "_")
             };
-            if let Some(rank) = mujson_core::ornament_pattern_rank(&kind) {
+            if let Some(rank) = mujson_core::interop::ornament_pattern_rank(&kind) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = patterns.entry(kind) {
                     slot.insert(mark.range().start);
                     let below = usize::from(curve_side(mark) == Some(Placement::Below));

@@ -72,7 +72,9 @@ pub(super) fn measure_count(input: &Inputs<'_>) -> Values {
 }
 
 pub(super) fn measure_duration(input: &Inputs<'_>) -> Values {
-    measures(input, |_, m| Some(json!(fraction(m.length))))
+    measures(input, |_, m| {
+        Some(json!(fraction(m.meter.nominal_length()?)))
+    })
 }
 
 pub(super) fn measure_number(input: &Inputs<'_>) -> Values {

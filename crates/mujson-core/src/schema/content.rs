@@ -2,6 +2,7 @@ use super::*;
 use crate::codes::*;
 use crate::names::{target, RecordKind as Kind};
 use crate::scalar::{Auto, PitchKind, Rule::*, PART, STAFF, STAFF_SCOPE};
+use crate::DerivationRule as By;
 
 const CONTEXT: &str = INVALID_CONTEXT;
 const TEXT: &str = INVALID_PRINTED_TEXT;
@@ -109,7 +110,7 @@ record!(
     /// The name that identifies the part.
     value: String => Plain(false, TEXT);
     /// The full name printed on the first system; omitted, `value`.
-    text [default]: Option<String> => Print(true, Auto::Omit, TEXT);
+    text [default]: Option<String> => Print(true, Auto::Omit, TEXT), Stated;
     /// The name printed on later systems; omitted, none.
     abbreviation [default]: Option<String> => Print(true, Auto::Forbid, TEXT), Default("");
 });
@@ -130,7 +131,7 @@ record!(
     text [default]: Option<String> => Print(false, Auto::Forbid, TEXT);
     /// The voices that a `choice` replaces; omitted, all ordinary voices of its hosts (rule
     /// `ossia_main_voices`).
-    main_voices [default]: Option<Vec<String>> => Count(1, MAX, INVALID_OSSIA_TARGET), RefList(target(&[Kind::Voice], INVALID_OSSIA_TARGET));
+    main_voices [default]: Option<Vec<String>> => Count(1, MAX, INVALID_OSSIA_TARGET), RefList(target(&[Kind::Voice], INVALID_OSSIA_TARGET)), Derived(&[By::OssiaMainVoices]);
     /// The member staves.
     staves: Vec<OssiaStaff> => Count(1, MAX, INVALID_OSSIA_TARGET);
 });
@@ -158,19 +159,19 @@ record!(
     time [default]: Option<String> => Meter;
     /// The length in quarter notes; omitted, that of the time signature in force (rule
     /// `measure_duration`).
-    length [default]: Option<String> => Ratio(true, INVALID_DURATION);
+    length [default]: Option<String> => Ratio(true, INVALID_DURATION), Derived(&[By::MeasureDuration]);
     /// The number of this measure, from which numbering continues.
     number_from [default]: Option<i32>;
     /// The printed measure label; omitted, the measure number (rule `measure_number`).
-    text [default]: Option<String> => Print(true, Auto::Omit, TEXT);
+    text [default]: Option<String> => Print(true, Auto::Omit, TEXT), Derived(&[By::MeasureNumber]);
     /// The beat groups, in units of the finest denominator; omitted, those of the time signature
     /// (rule `beat_grouping`).
-    grouping [default]: Option<Vec<u16>> => Count(1, 16, INVALID_METER_GROUPING);
+    grouping [default]: Option<Vec<u16>> => Count(1, 16, INVALID_METER_GROUPING), Derived(&[By::BeatGrouping]);
     /// The end of the full measure at which a short measure lies.
     align [default]: Option<MeasureAlignment> => Default(MeasureAlignment::Left.as_str());
     /// Whether the measure is counted; omitted, unless it is aligned `right` (rule
     /// `measure_count`).
-    numbered [default]: Option<bool>;
+    numbered [default]: Option<bool> => Derived(&[By::MeasureCount]);
     /// Clefs, key signatures, transpositions and part labels.
     context [default]: Option<MeasureContext> => Empty;
     /// Under the name of each voice, its items in order.

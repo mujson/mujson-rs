@@ -1,4 +1,4 @@
-use mujson_core::{read, Severity};
+use mujson_core::{read, write, Severity};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -141,4 +141,91 @@ fn refuses_an_unknown_format_version_without_writing() {
     let input = Input::new("unknown_format", source.as_bytes());
     assert_eq!(input.call("format", &["--in-place"]).status.code(), Some(2));
     assert_eq!(fs::read(&input.0).unwrap(), source.as_bytes());
+}
+
+const STEMS: &str = r#"{
+  "format_version": 0,
+  "derivation_rules": "standard/1",
+  "music": {
+    "parts": [{"id": "p", "staves": [{"id": "s"}], "voices": [{"id": "v", "staff": "s"}]}],
+    "measures": [{
+      "time": "4/4", "context": {"clef": [{"name": "treble", "staff": "s"}]},
+      "voices": {"v": [{"id": "low", "note": "E4", "type": "2"}, {"id": "high", "note": "E5", "type": "2"}]}
+    }]
+  },
+  "appearance": {"stem": [{"of": "low", "direction": "up"}, {"of": "high", "direction": "up"}]}
+}"#;
+
+#[test]
+fn formats_without_derived_values_when_asked() {
+    let input = Input::new("drop-derived", STEMS.as_bytes());
+    let plain = input.call("format", &[]);
+    assert!(plain.stderr.is_empty());
+    assert_eq!(plain.stdout, write(&read(STEMS.as_bytes()).unwrap().score));
+
+    let output = input.call("format", &["--drop-derived"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "1 derived values left out\n"
+    );
+    let score = read(&output.stdout).unwrap().score;
+    let stems = score.document().appearance.as_ref().unwrap().stem.as_ref();
+    let names: Vec<_> = stems.unwrap().iter().map(|row| row.of.as_str()).collect();
+    assert_eq!(names, ["high"]);
+
+    let copy = input.0.with_file_name("copy.mujson");
+    let file = copy.to_str().unwrap();
+    for flags in [
+        ["-o", file, "--drop-derived"],
+        ["--drop-derived", "-o", file],
+    ] {
+        assert!(input.call("format", &flags).status.success());
+        assert_eq!(fs::read(&copy).unwrap(), output.stdout);
+        fs::remove_file(&copy).unwrap();
+    }
+    let changed = input.call("format", &["--drop-derived", "--in-place"]);
+    assert!(changed.status.success());
+    assert_eq!(fs::read(&input.0).unwrap(), output.stdout);
+    // The argument of `-o` is a file name, whatever it looks like.
+    let named = Command::new(env!("CARGO_BIN_EXE_mujson-check"))
+        .current_dir(input.0.parent().unwrap())
+        .args(["format", "score.mujson", "-o", "--drop-derived"])
+        .output()
+        .unwrap();
+    assert!(named.status.success() && named.stderr.is_empty());
+    assert!(input.0.with_file_name("--drop-derived").exists());
+    let twice = input.call("format", &["--drop-derived", "--drop-derived"]);
+    assert_eq!(twice.status.code(), Some(64));
+}
+
+#[test]
+fn keeps_derived_values_of_unspecified_rules_and_says_why() {
+    let source = STEMS.replace("standard/1", "unspecified");
+    let input = Input::new("drop-unspecified", source.as_bytes());
+    let output = input.call("format", &["--drop-derived"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, input.call("format", &[]).stdout);
+    let reason = String::from_utf8(output.stderr).unwrap();
+    assert!(reason.starts_with("no derived values left out: "));
+    assert!(reason.contains("\"unspecified\""));
+}
+
+#[test]
+fn prints_the_version_of_the_program_and_the_format() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mujson-check"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "mujson-check {} (MuJSON format version {})\n",
+                env!("CARGO_PKG_VERSION"),
+                mujson_core::FORMAT_VERSION
+            )
+        );
+    }
 }

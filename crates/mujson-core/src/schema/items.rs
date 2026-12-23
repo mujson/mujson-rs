@@ -2,6 +2,7 @@ use super::*;
 use crate::codes::*;
 use crate::input::child;
 use crate::scalar::{Auto, PitchKind, Rule::*, STAFF};
+use crate::DerivationRule as By;
 
 const ITEM: &str = INVALID_ITEM;
 const GRACE: &str = UNSUPPORTED_GRACE_CONTENT;
@@ -123,7 +124,7 @@ record!(
     id [default]: Option<String>;
     /// The staff on which the head is written; omitted, the home staff of the voice (rule
     /// `note_staff`).
-    staff [default]: Option<String> => SamePart(STAFF);
+    staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::NoteStaff]);
     /// The concert pitch, such as `C#4`, or `rest` or `snare_drum`.
     note: String => Pitch(PitchKind::Note);
     #[serde(rename = "type")]
@@ -165,7 +166,7 @@ record!(
     id [default]: Option<String>;
     /// The staff on which the head is written; omitted, the home staff of the voice (rule
     /// `note_staff`), or in a grace chord the staff of its host (rule `grace_staff`).
-    staff [default]: Option<String> => SamePart(STAFF);
+    staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::NoteStaff, By::GraceStaff]);
     /// The concert pitch, such as `C#4`.
     note: String => Pitch(PitchKind::Pitched);
     /// Whether this is a cue head, printed small and silent.
@@ -179,7 +180,7 @@ record!(
     GraceNote, "$record", Note {
     id [default]: Option<String>;
     /// The staff on which the head is written; omitted, that of its host (rule `grace_staff`).
-    staff [default]: Option<String> => SamePart(STAFF);
+    staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::GraceStaff]);
     /// The concert pitch, such as `C#4`.
     note: String => Pitch(PitchKind::Pitched);
     #[serde(rename = "type")]

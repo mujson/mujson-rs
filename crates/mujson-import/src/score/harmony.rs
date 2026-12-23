@@ -239,7 +239,7 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
                 "Chord inversion must be a nonnegative integer",
             )
         })?;
-        mujson_core::harmony_with_inversion(&symbol, index)
+        mujson_core::interop::harmony_with_inversion(&symbol, index)
     } else {
         mujson_core::canonical_harmony(&symbol)
     };

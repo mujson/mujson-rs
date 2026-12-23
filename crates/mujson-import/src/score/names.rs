@@ -2,7 +2,7 @@ use super::*;
 use mujson_core::codes::*;
 use std::cell::RefCell;
 
-pub(super) struct SourceNames<'a> {
+pub(crate) struct SourceNames<'a> {
     counts: BTreeMap<&'a str, usize>,
     generated: RefCell<Generated>,
     adopted: RefCell<BTreeMap<String, String>>,

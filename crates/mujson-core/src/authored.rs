@@ -15,7 +15,24 @@ pub(crate) fn check(document: Document, budget: usize) -> std::result::Result<Re
 }
 
 pub(crate) fn check_with_paths(
+    document: Document,
+    budget: usize,
+) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
+    check_from(document, Source::default(), budget)
+}
+
+/// The same with the notices about what the canonical form writes otherwise.
+pub(crate) fn check_with_rewritings(
+    document: Document,
+) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
+    let mut source = Source::default();
+    source.authored_bytes = true;
+    check_from(document, source, crate::MAX_DOCUMENT_BYTES)
+}
+
+fn check_from(
     mut document: Document,
+    source: Source<'_>,
     budget: usize,
 ) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
     check_tuplet_depth(&document)?;
@@ -39,7 +56,7 @@ pub(crate) fn check_with_paths(
         )
         .into());
     }
-    let mut ctx = Context::new(Source::default());
+    let mut ctx = Context::new(source);
     let mut rules = Value::String(std::mem::take(&mut document.derivation_rules));
     Rule::Rules.apply(&mut rules, "/derivation_rules", &mut ctx)?;
     document.derivation_rules = rules.as_str().unwrap().into();

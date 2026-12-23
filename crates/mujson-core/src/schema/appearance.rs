@@ -4,6 +4,7 @@ use crate::codes::*;
 use crate::{
     names::{target, RecordKind as Kind, Target},
     scalar::{Auto, Rule::*, MEASURE, NOTE, PART_SCOPE, STAFF, STAFF_SCOPE},
+    DerivationRule as By,
 };
 
 const BAD: &str = INVALID_APPEARANCE_PROPERTIES;
@@ -69,7 +70,7 @@ record!(
     /// The note or rest concerned; for a chord, the head that carries the stem on its staff.
     of: String => Ref(EVENTS);
     /// The direction of the stem; omitted, by rule `stem_direction`.
-    direction [default]: Option<StemDirection>;
+    direction [default]: Option<StemDirection> => Derived(&[By::StemDirection]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -80,7 +81,7 @@ record!(
     /// The two notes or chords, each by its representative head.
     items: [String; 2] => RefList(NOTE);
     /// The direction of the stem; omitted, by rule `shared_stem.direction`.
-    direction [default]: Option<StemDirection> => OneOf("up down", BAD);
+    direction [default]: Option<StemDirection> => OneOf("up down", BAD), Derived(&[By::SharedStemDirection]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -103,7 +104,7 @@ record!(
     of: String => Ref(EVENTS);
     /// The number of beam levels that join the item to the one before, 0 for none; omitted, by rule
     /// `beam_grouping`.
-    depth [default]: Option<u32> => Int(0, 8, BAD);
+    depth [default]: Option<u32> => Int(0, 8, BAD), Derived(&[By::BeamGrouping]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -116,7 +117,7 @@ record!(
     /// The beam level of the partial beam.
     level: u32 => Int(2, 8, BAD);
     /// The side of the stem on which it lies; omitted, by rule `beam_hooks`.
-    side [default]: Option<HookSide>;
+    side [default]: Option<HookSide> => Derived(&[By::BeamHooks]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -146,7 +147,7 @@ record!(
     /// The shape of the notehead.
     shape [default]: Option<NoteheadShape> => Default(NoteheadShape::Normal.as_str());
     /// Whether the head is filled; omitted, by rule `notehead_filled`.
-    filled [default]: Option<bool>;
+    filled [default]: Option<bool> => Derived(&[By::NoteheadFilled]);
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
@@ -159,7 +160,7 @@ record!(
     of: String => Ref(target(&[Kind::Rest, Kind::Unpitched], REF));
     /// The written step and octave, such as `B4`; without a row, by rule `unpitched_staff_position`
     /// or left to layout.
-    pitch: String => POSITION_PITCH;
+    pitch: String => POSITION_PITCH, Derived(&[By::UnpitchedStaffPosition]);
 });
 
 record!(
@@ -178,7 +179,7 @@ record!(
     /// The head or rest.
     of: String => Ref(EVENTS);
     /// The side to which the dots move; omitted, by rule `dot_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::DotPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -203,13 +204,13 @@ record!(
     /// Whether the first number of the ratio or the whole ratio is printed.
     number [default]: Option<String> => OneOf("actual ratio", BAD), Default("actual");
     /// The text printed in place of the number; `${auto}` inserts the number; empty, none.
-    text [default]: Option<String> => Print(true, Auto::Allow, BAD);
+    text [default]: Option<String> => Print(true, Auto::Allow, BAD), Stated;
     /// Whether the bracket is printed; omitted, by rule `tuplet_bracket`.
-    print_bracket [default]: Option<bool>;
+    print_bracket [default]: Option<bool> => Derived(&[By::TupletBracket]);
     /// The shape of the bracket; omitted, by rule `tuplet_bracket_shape`.
-    bracket_shape [default]: Option<BracketShape>;
+    bracket_shape [default]: Option<BracketShape> => Derived(&[By::TupletBracketShape]);
     /// The side of the tuplet; omitted, by rule `tuplet_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::TupletPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -226,7 +227,7 @@ record!(
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     language [default]: Option<String> => Language(BAD);
     /// The side of the staff; omitted, by rule `direction_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::DirectionPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -238,7 +239,7 @@ record!(
     /// The dynamic, tempo, rehearsal mark, target, jump, hairpin, position line or pedal.
     of: String => Ref(DISPLAY);
     /// The staff; without a row, by rule `direction_display_staff`.
-    staff: String => Ref(target(&[Kind::Staff, Kind::OssiaStaff], INVALID_DISPLAY_STAFF));
+    staff: String => Ref(target(&[Kind::Staff, Kind::OssiaStaff], INVALID_DISPLAY_STAFF)), Derived(&[By::DirectionDisplayStaff]);
 });
 
 pub(crate) const FERMATA_PLACEMENT_POSITION: usize = 3;
@@ -256,7 +257,7 @@ record!(
     smufl [default]: Option<String>;
     with_natural [default]: Option<bool> => Default("false");
     /// The side of the mark; omitted, `above` for a fermata, for others by rule `mark_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::MarkPlacement, By::TiePlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -273,7 +274,7 @@ record!(
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     /// The side of the text; omitted, by rule `mark_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::MarkPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -307,7 +308,7 @@ record!(
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
     smufl [default]: Option<String>;
     /// The side of the accidental; omitted, that of its ornament.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::MarkPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -338,7 +339,7 @@ record!(
     scope [default]: Option<String> => Ref(PART_SCOPE);
     /// The form of the time signature; omitted, `fraction`, or `none` in free time (rule
     /// `time_form`).
-    form [default]: Option<TimeForm>;
+    form [default]: Option<TimeForm> => Derived(&[By::TimeForm]);
     alignment [default]: Option<String> => OneOf(ALIGN, BAD);
     language [default]: Option<String> => Language(BAD);
     color [default]: Option<String> => Color;
@@ -390,14 +391,14 @@ record!(
     language [default]: Option<String> => Language(BAD);
     /// Whether an arpeggio is drawn as one stroke across staves; omitted, by rule
     /// `arpeggio_unbroken`.
-    unbroken [default]: Option<bool>;
+    unbroken [default]: Option<bool> => Derived(&[By::ArpeggioUnbroken]);
     /// The side of the span; omitted, by rule `slur_placement` for arcs, by rule
     /// `octave_line_placement` for octave lines, for others by rule `direction_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::SlurPlacement, By::OctaveLinePlacement, By::DirectionPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
-    line_type [default]: Option<LineType>;
+    line_type [default]: Option<LineType> => Stated;
     dash_length [default]: Option<String> => Ratio(false, BAD);
     space_length [default]: Option<String> => Ratio(false, BAD);
     segments [default]: Option<Vec<Segment>> => Empty;
@@ -412,9 +413,9 @@ record!(
     /// The side of the staff.
     placement [default]: Option<Placement> => Default(Placement::Below.as_str());
     /// How the pedal is printed; omitted, by rule `pedal_style`.
-    style [default]: Option<PedalStyle>;
+    style [default]: Option<PedalStyle> => Derived(&[By::PedalStyle]);
     /// Whether the release is printed; omitted, by rule `pedal_print_release`.
-    print_release [default]: Option<bool>;
+    print_release [default]: Option<bool> => Derived(&[By::PedalPrintRelease]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -441,9 +442,9 @@ record!(
     /// The second head of the tie.
     to: String => Ref(NOTE);
     /// The side of the arc; omitted, by rule `tie_placement`.
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::TiePlacement]);
     /// Whether the start of the arc is printed; omitted, by rule `tie_start_visible`.
-    print_start [default]: Option<bool>;
+    print_start [default]: Option<bool> => Derived(&[By::TieStartVisible]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     line_type [default]: Option<LineType>;
@@ -468,25 +469,25 @@ record!(
     PartStyle, "$record" {
     /// The part.
     of: String => Ref(target(&[Kind::Part], REF));
-    stem_policy [default]: Option<StemPolicy>;
-    beam_policy [default]: Option<BeamPolicy>;
+    stem_policy [default]: Option<StemPolicy> => Derived(&[By::PartNotationPolicy]);
+    beam_policy [default]: Option<BeamPolicy> => Derived(&[By::PartNotationPolicy]);
     harmony_style [default]: Option<HarmonyPolicy> => Empty;
-    tuplet_bracket_shape [default]: Option<BracketShape>;
-    pedal_style [default]: Option<PedalStyle>;
-    pedal_print_release [default]: Option<bool>;
-    multi_rest [default]: Option<MultiRestPolicy>;
+    tuplet_bracket_shape [default]: Option<BracketShape> => Derived(&[By::TupletBracketShape]);
+    pedal_style [default]: Option<PedalStyle> => Derived(&[By::PedalStyle]);
+    pedal_print_release [default]: Option<bool> => Derived(&[By::PedalPrintRelease]);
+    multi_rest [default]: Option<MultiRestPolicy> => Derived(&[By::MultiRest]);
 });
 
 record!(
     /// The style of the chord symbols of a part; a field left out is inherited by rule
     /// `harmony_style`.
     HarmonyPolicy, "HarmonyPolicy" {
-    major_seventh [default]: Option<String> => OneOf("maj7 triangle", BAD);
-    minor [default]: Option<String> => OneOf("m minus", BAD);
-    diminished [default]: Option<String> => OneOf("dim circle", BAD);
-    half_diminished [default]: Option<String> => OneOf("m7b5 slashed_circle", BAD);
-    augmented [default]: Option<String> => OneOf("aug plus", BAD);
-    note_names [default]: Option<String> => OneOf("letters solfege", BAD);
+    major_seventh [default]: Option<String> => OneOf("maj7 triangle", BAD), Derived(&[By::HarmonyStyle]);
+    minor [default]: Option<String> => OneOf("m minus", BAD), Derived(&[By::HarmonyStyle]);
+    diminished [default]: Option<String> => OneOf("dim circle", BAD), Derived(&[By::HarmonyStyle]);
+    half_diminished [default]: Option<String> => OneOf("m7b5 slashed_circle", BAD), Derived(&[By::HarmonyStyle]);
+    augmented [default]: Option<String> => OneOf("aug plus", BAD), Derived(&[By::HarmonyStyle]);
+    note_names [default]: Option<String> => OneOf("letters solfege", BAD), Derived(&[By::HarmonyStyle]);
 });
 
 record!(
@@ -544,12 +545,12 @@ record!(
     /// The page, counted from 1.
     page [default]: Option<u32> => Int(1, i64::from(u32::MAX), BAD), Default("1");
     /// The area of the page; omitted, by rule `page_text_area`.
-    area [default]: Option<String> => OneOf("head foot", BAD);
+    area [default]: Option<String> => OneOf("head foot", BAD), Derived(&[By::PageTextArea]);
     /// The vertical alignment in the area.
     valign [default]: Option<String> => OneOf("top middle bottom", BAD), Default("middle");
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     /// The horizontal alignment; omitted, by rule `page_text_alignment`.
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Derived(&[By::PageTextAlignment]);
     language [default]: Option<String> => Language(BAD);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
@@ -561,12 +562,12 @@ record!(
     HarmonyStyle, "$record" {
     /// The chord symbol.
     of: String => Ref(target(&[Kind::Harmony], REF));
-    major_seventh [default]: Option<String> => OneOf("maj7 triangle", BAD);
-    minor [default]: Option<String> => OneOf("m minus", BAD);
-    diminished [default]: Option<String> => OneOf("dim circle", BAD);
-    half_diminished [default]: Option<String> => OneOf("m7b5 slashed_circle", BAD);
-    augmented [default]: Option<String> => OneOf("aug plus", BAD);
-    note_names [default]: Option<String> => OneOf("letters solfege", BAD);
+    major_seventh [default]: Option<String> => OneOf("maj7 triangle", BAD), Derived(&[By::HarmonyStyle]);
+    minor [default]: Option<String> => OneOf("m minus", BAD), Derived(&[By::HarmonyStyle]);
+    diminished [default]: Option<String> => OneOf("dim circle", BAD), Derived(&[By::HarmonyStyle]);
+    half_diminished [default]: Option<String> => OneOf("m7b5 slashed_circle", BAD), Derived(&[By::HarmonyStyle]);
+    augmented [default]: Option<String> => OneOf("aug plus", BAD), Derived(&[By::HarmonyStyle]);
+    note_names [default]: Option<String> => OneOf("letters solfege", BAD), Derived(&[By::HarmonyStyle]);
 });
 
 record!(
@@ -580,7 +581,7 @@ record!(
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     language [default]: Option<String> => Language(BAD);
     /// The side of the staff; omitted, that of the figured bass (rule `direction_placement`).
-    placement [default]: Option<Placement>;
+    placement [default]: Option<Placement> => Derived(&[By::DirectionPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
@@ -594,7 +595,7 @@ record!(
     /// The last measure of the repeat.
     end: String => Ref(MEASURE);
     /// Whether the start sign is printed; omitted, by rule `repeat_print_start`.
-    print_start [default]: Option<bool>;
+    print_start [default]: Option<bool> => Derived(&[By::RepeatPrintStart]);
     /// The wings of the repeat signs.
     repeat_wings [default]: Option<String> => OneOf("none straight curved double_straight double_curved", BAD), Default("none");
     color [default]: Option<String> => Color;
@@ -604,7 +605,7 @@ record!(
 record!(
     /// The printed bracket and label of an ending.
     EndingStyle, "$record" {
-    /// The first measure of the ending.
+    /// The first measure of the ending. The row is for every ending that begins there.
     of: String => Ref(MEASURE);
     /// Whether the bracket is printed.
     print_bracket [default]: Option<bool> => Default("true");
@@ -619,7 +620,7 @@ record!(
     size [default]: Option<NotationSize>;
     font [default]: Option<Font> => Empty;
     /// The hook at the end of the bracket; omitted, by rule `ending_line_end`.
-    line_end [default]: Option<LineEnd>;
+    line_end [default]: Option<LineEnd> => Derived(&[By::EndingLineEnd]);
 });
 
 record!(

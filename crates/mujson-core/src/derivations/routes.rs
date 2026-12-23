@@ -114,7 +114,7 @@ pub(super) fn repeat_print_start(input: &Inputs<'_>) -> Values {
         .map(|(i, repeat)| {
             prediction(
                 repeat_address(input, i),
-                json!(crate::default_repeat_print_start(repeat.first)),
+                json!(crate::routes::default_repeat_print_start(repeat.first)),
             )
         })
         .collect()
@@ -338,10 +338,8 @@ pub(super) fn ossia_staff_context(input: &Inputs<'_>) -> Values {
     let model = input.routes.ossias();
     let mut values = Vec::new();
     for ossia in ossias(input) {
-        for (i, staff) in ossia.staves.iter().enumerate() {
-            let Some(staff) = staff.id.as_deref() else {
-                continue;
-            };
+        for staff in ossia.staves.iter().filter_map(|staff| staff.id.as_deref()) {
+            let mut address = input.named_address(staff);
             for (end, at) in [(false, ossia.from), (true, ossia.to)] {
                 let position = WrittenPosition::from(at).with_side(CutSide::Main);
                 if let Some(context) = model.staff_context(staff, position, input.index()) {
@@ -349,14 +347,8 @@ pub(super) fn ossia_staff_context(input: &Inputs<'_>) -> Values {
                         unreachable!()
                     };
                     context.insert(0, cut_value(input, at));
-                    emit(
-                        &mut values,
-                        input.address_as(
-                            &format!("{}/staves/{i}", ossia.pointer),
-                            Some(DerivationSubpart::OssiaBoundary { end }),
-                        ),
-                        context,
-                    );
+                    address.subpart = Some(DerivationSubpart::OssiaBoundary { end });
+                    emit(&mut values, address.clone(), context);
                 }
             }
         }

@@ -626,12 +626,13 @@ pub(crate) fn ending_text_mismatch(text: &str, times: &[u32]) -> bool {
             .windows(2)
             .all(|pair| (pair[0].len(), pair[0]) < (pair[1].len(), pair[1]))
     });
-    let label = times
-        .iter()
-        .map(|time| format!("{time}."))
-        .collect::<Vec<_>>()
-        .join(", ");
-    ascending && characters != label
+    ascending && characters != ending_label(times)
+}
+
+/// The default text of a counted ending: its pass numbers (core, Section 11.2).
+pub(crate) fn ending_label(times: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    let numbers = times.into_iter().map(|time| format!("{time}."));
+    numbers.collect::<Vec<_>>().join(", ")
 }
 
 /// Whether a jump's complete text is exactly `D.C.`, `D.S.` or `Fine` (in any

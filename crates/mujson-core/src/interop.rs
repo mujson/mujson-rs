@@ -1,20 +1,28 @@
-//! Support for importers, which `mujson-import` uses. It may change between versions; the
-//! main API of the crate exposes the written records, routes and derivation rules.
+//! Support for importers, made for `mujson-import`.
+//!
+//! This module is not part of the public interface of the crate: it is hidden in the
+//! documentation, and it may change in any version, also in one that is otherwise compatible.
 use crate::{
     derivations::{
         direction_stack_groups as direction_groups, ornament_stack_groups as ornament_groups,
         pitch, Inputs,
     },
+    harmony::ChordSymbol,
     GraceAttachment, Meter, Rational, Score,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::semantic::spans::{doubles as doubled_spans, DoubledSpan};
 
+pub use crate::derivations::{default_page_text_area, ornament_pattern_rank};
+pub use crate::drop_derived::drop_lost_names;
+pub use crate::index::MeasureNumbering;
+pub use crate::printed_text::{is_private_use, printed_glyph_at};
 pub use crate::routes::{
-    authored_pass_reading, authored_reading, authored_short_measure_pairs, BoundaryCause,
-    SectionBoundary,
+    authored_pass_reading, authored_reading, authored_short_measure_pairs,
+    default_repeat_print_start, BoundaryCause, RoutedTieGap, SectionBoundary,
 };
+pub use crate::scalar::is_pitch_step;
 
 /// The code of the diagnostic [`authored_pass_reading`] returns when several
 /// jump selectors take the same arrival. Only importers pass selectors, so a
@@ -39,6 +47,33 @@ pub fn check_with_source_paths(
     document: crate::Document,
 ) -> Result<(crate::Read, SourcePaths), crate::Refusal> {
     crate::authored::check_with_paths(document, crate::MAX_DOCUMENT_BYTES)
+}
+
+/// First realized sounding ties whose release and continuation times differ.
+pub fn tie_gaps(score: &Score) -> impl Iterator<Item = RoutedTieGap<'_>> {
+    let name = |id| {
+        let head = crate::semantic::Head::indexed(&score.index, id);
+        score
+            .document
+            .head_at(&head.head.pointer)
+            .and_then(|row| row.id)
+            .expect("checked tie names its heads")
+    };
+    score.routes.tie_gaps.iter().map(move |gap| RoutedTieGap {
+        from: name(gap.from),
+        to: name(gap.to),
+        release: gap.release,
+        continuation: gap.continuation,
+    })
+}
+
+/// Lower a written inversion to its spelled bass. An explicit bass takes precedence.
+pub fn harmony_with_inversion(value: &str, inversion: usize) -> Option<String> {
+    let ChordSymbol::Chord(mut chord) = ChordSymbol::parse(value)? else {
+        return None;
+    };
+    chord.invert(inversion)?;
+    Some(ChordSymbol::Chord(chord).to_string())
 }
 
 pub fn section_boundaries(score: &Score) -> BTreeSet<SectionBoundary> {

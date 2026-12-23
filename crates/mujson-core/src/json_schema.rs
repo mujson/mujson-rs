@@ -163,7 +163,7 @@ impl Schema {
             format!("PrintedText{auto}{empty}")
         };
         let kind = match rule {
-            Rule::Required(_) | Rule::Vocabulary(_) => return,
+            Rule::Required(_) | Rule::Vocabulary(_) | Rule::Derived(_) | Rule::Stated => return,
             Rule::Empty => {
                 value["default"] = if list { json!([]) } else { json!({}) };
                 return;
@@ -1021,7 +1021,11 @@ fn document() -> String {
 
 #[test]
 fn the_schema_file_is_current() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PATH);
+    let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if package.join("Cargo.toml.orig").exists() {
+        return; // A package from crates.io, which does not contain the specification.
+    }
+    let path = package.join(PATH);
     let current = document();
     if std::env::var_os("MUJSON_WRITE_SCHEMA").is_some() {
         std::fs::write(&path, current).unwrap();

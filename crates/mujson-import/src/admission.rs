@@ -49,7 +49,7 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
             _ => None,
         };
         let mut private_text = raw.chars().filter(|&ch| {
-            mujson_core::is_private_use(ch)
+            mujson_core::interop::is_private_use(ch)
                 && !(tag == "text"
                     && parent == Some("lyric")
                     && matches!(ch, '\u{e550}' | '\u{e551}' | '\u{e552}'))
@@ -95,7 +95,7 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
                     "Private-use text requires a known SMuFL font",
                 ));
             }
-            if private_text.any(|ch| mujson_core::printed_glyph_at(ch).is_none()) {
+            if private_text.any(|ch| mujson_core::interop::printed_glyph_at(ch).is_none()) {
                 return Err(at(
                     node,
                     UNSUPPORTED_MUSICXML_SMUFL_GLYPH,

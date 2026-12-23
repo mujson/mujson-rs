@@ -75,11 +75,11 @@ pub(crate) fn address_is_content(table: &str) -> bool {
     )
 }
 
-fn address_only(table: &str, fields: &serde_json::Map<String, Value>) -> bool {
-    !address_is_content(table)
-        && fields
-            .keys()
-            .all(|field| field == "of" || AppearanceRow::subkeys(table).contains(&field.as_str()))
+/// Whether a row has nothing besides `of` and the other keys of its address.
+pub(crate) fn only_address(table: &str, fields: &serde_json::Map<String, Value>) -> bool {
+    fields
+        .keys()
+        .all(|field| field == "of" || AppearanceRow::subkeys(table).contains(&field.as_str()))
 }
 
 pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &str) -> Result<()> {
@@ -100,7 +100,7 @@ pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &s
                     "A shared stem needs exactly two items",
                 ));
             }
-            if address_only(table, fields) {
+            if !address_is_content(table) && only_address(table, fields) {
                 return Err(Diagnostic::error(
                     BAD,
                     path,

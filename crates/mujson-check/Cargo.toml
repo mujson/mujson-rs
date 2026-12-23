@@ -9,8 +9,6 @@ repository = "https://github.com/mujson/mujson-rs"
 readme = "README.md"
 keywords = ["music", "notation", "mujson", "validator", "formatter"]
 categories = ["command-line-utilities", "multimedia"]
-# Not yet on crates.io.
-publish = false
 
 [dependencies]
 mujson-core = { version = "0.1.0", path = "../mujson-core" }

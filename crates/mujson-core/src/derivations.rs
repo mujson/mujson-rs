@@ -24,8 +24,9 @@ macro_rules! registry {
         /// specification's derivation index.
         ///
         /// [`DerivationRule::name`] gives the name used in the specification
-        /// (for example `"measure_number"`); `str::parse` accepts those names.
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        /// (for example `"measure_number"`); `str::parse` accepts those names. Rules are ordered as in
+        /// [`DerivationRule::ALL`].
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
         pub enum DerivationRule { $(#[doc = concat!("The `", $name, "` rule.")] $variant,)+ }
 
         impl DerivationRule {
@@ -393,8 +394,12 @@ impl<'a> Inputs<'a> {
             .expect("indexed head")
     }
 
-    fn index(&self) -> &'a Index {
+    pub(crate) fn index(&self) -> &'a Index {
         self.index
+    }
+
+    pub(crate) fn routes(&self) -> &'a crate::RouteModel {
+        self.routes
     }
 
     pub(crate) fn pitches(&self) -> &pitch::Pitches {

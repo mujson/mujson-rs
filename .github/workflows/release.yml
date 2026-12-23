@@ -1,0 +1,62 @@
+# The two programs for download. A tag such as v0.1.0 makes a draft of a release with them; started by hand,
+# the workflow only builds and tests them.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {name: linux-x86_64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest}
+          - {name: linux-aarch64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
+          - {name: macos-aarch64, target: aarch64-apple-darwin, runner: macos-latest}
+          - {name: macos-x86_64, target: x86_64-apple-darwin, runner: macos-latest}
+          - {name: windows-x86_64, target: x86_64-pc-windows-msvc, runner: windows-latest}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No C library to look for on the computer where the programs run.
+      RUSTFLAGS: ${{ endsWith(matrix.target, 'msvc') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          rustup toolchain install 1.98.1 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.98.1
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p mujson-check -p mujson-import
+      - run: python .github/archive.py ${{ matrix.target }} ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum mujson-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "The programs mujson-check and mujson-import. SHA256SUMS has the checksums of the archives." *
+        env:
+          GH_TOKEN: ${{ github.token }}

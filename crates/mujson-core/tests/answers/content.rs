@@ -14,8 +14,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Failure = String;
-/// By the pointer of the syllable.
-type LyricPasses = HashMap<String, BTreeSet<u64>>;
+/// The passes that each syllable is sung on, by its pointer; `None` is every pass.
+type LyricPasses = HashMap<String, Option<BTreeSet<u64>>>;
 type ExtenderEnds = HashMap<String, (usize, Rational)>;
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -362,41 +362,85 @@ pub fn refused(refusal: &mujson_core::Refusal) -> Value {
 }
 
 pub fn observe(bytes: &[u8]) -> Result<Value> {
-    let first = match mujson_core::read(bytes) {
-        Ok(read) => read,
+    let (seen, mut out) = match mujson_core::read(bytes) {
+        Ok(read) => Observed::new(bytes, read.score)?,
         Err(refusal) => return Ok(refused(&refusal)),
     };
-    let input: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let mut tagged = input.clone();
-    let named: HashMap<_, _> = tag(&mut tagged).into_iter().collect();
-    let score = if named.keys().any(|name| name.starts_with(TAG)) {
-        let bytes = serde_json::to_vec(&tagged).map_err(|e| e.to_string())?;
-        mujson_core::read(&bytes)
-            .map_err(|e| format!("naming the rows changed the verdict: {e}"))?
-            .score
-    } else {
-        first.score
-    };
-    let mut seen = Observed {
-        input,
-        score,
-        named,
-        items: vec![],
-    };
-    let mut out = Map::new();
-    out.insert("verdict".into(), json!("accept"));
-    seen.measures(&mut out)?;
-    seen.items(&mut out)?;
-    seen.heads(&mut out)?;
     seen.repeats(&mut out)?;
     seen.passes(&mut out)?;
     seen.lyrics(&mut out)?;
     seen.ossias(&mut out)?;
-    seen.reading(&mut out)?;
+    let view = seen.score.readings().next().ok_or("no reading")?;
+    let by_measure = seen.by_measure();
+    out.extend(seen.visits(&view, &by_measure));
+    let sung = Singing::new(&seen, &view, &by_measure)?.printed()?;
+    out.insert("sung".into(), json!(sung));
     Ok(Value::Object(out))
 }
 
+/// The number of heads in all visits of each checked reading, the printed one first.
+#[allow(dead_code)] // for other programs that include this file
+pub fn heads_by_reading(bytes: &[u8]) -> Result<Vec<usize>> {
+    fn heads(value: &Value) -> usize {
+        match value {
+            Value::Object(row) => {
+                usize::from(row.contains_key("note")) + row.values().map(heads).sum::<usize>()
+            }
+            Value::Array(rows) => rows.iter().map(heads).sum(),
+            _ => 0,
+        }
+    }
+    let score = mujson_core::read(bytes).map_err(|e| e.to_string())?.score;
+    let input: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let measures = rows(&input, "/music/measures").iter();
+    let heads: Vec<_> = measures.map(|row| heads(&row["voices"])).collect();
+    let readings = score.readings();
+    let visited = readings.map(|view| view.route.visits().iter().map(|row| heads[row.measure]));
+    Ok(visited.map(Iterator::sum).collect())
+}
+
+/// Gives `see` what each checked reading of a score holds, the printed one first: the choices
+/// that make it, its visits with all their passes, the sounding heads, the connected ties, the
+/// ends of the sounds that they prolong, and what is sung in each language.
+#[allow(dead_code)] // for other programs that include this file
+pub fn readings(bytes: &[u8], mut see: impl FnMut(Result<Value>)) -> Result<()> {
+    let read = mujson_core::read(bytes).map_err(|e| e.to_string())?;
+    let (seen, _) = Observed::new(bytes, read.score)?;
+    let by_measure = seen.by_measure();
+    for view in seen.score.readings() {
+        see(seen.reading(&view, &by_measure).map(Value::Object));
+    }
+    Ok(())
+}
+
 impl Observed {
+    /// Reads the measures, items and heads, and answers what they are.
+    fn new(bytes: &[u8], score: Score) -> Result<(Self, Map<String, Value>)> {
+        let input: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut tagged = input.clone();
+        let named: HashMap<_, _> = tag(&mut tagged).into_iter().collect();
+        let score = if named.keys().any(|name| name.starts_with(TAG)) {
+            let bytes = serde_json::to_vec(&tagged).map_err(|e| e.to_string())?;
+            mujson_core::read(&bytes)
+                .map_err(|e| format!("naming the rows changed the verdict: {e}"))?
+                .score
+        } else {
+            score
+        };
+        let mut seen = Observed {
+            input,
+            score,
+            named,
+            items: vec![],
+        };
+        let mut out = Map::new();
+        out.insert("verdict".into(), json!("accept"));
+        seen.measures(&mut out)?;
+        seen.items(&mut out)?;
+        seen.heads(&mut out)?;
+        Ok((seen, out))
+    }
+
     fn input_row(&self, address: &mujson_core::DerivationAddress) -> Result<&Value> {
         let name = address.name.as_deref().ok_or("unnamed row")?;
         self.named
@@ -414,7 +458,7 @@ impl Observed {
             let at = format!("/music/measures/{i}");
             meter = text(row, "time").or(meter);
             list.push(json!({
-                "length": rational(&length[&at])?.to_string(),
+                "length": rational(row.get("length").unwrap_or_else(|| &length[&at]))?.to_string(),
                 "meter": meter,
                 "counted": row.get("numbered").unwrap_or(&count[&at]),
                 "number": number[&at],
@@ -564,26 +608,43 @@ impl Observed {
         list
     }
 
+    /// The repeat, or else the measure, in which the lines are counted at a syllable.
+    fn place(&self, row: &Syllable<'_>) -> (Option<usize>, usize) {
+        let measure = self.items[row.head.0].measure;
+        match self.score.routes().containing_repeats(measure).last() {
+            Some(&repeat) => (Some(repeat), 0),
+            None => (None, measure),
+        }
+    }
+
     /// The passes and the written extender end of each syllable.
     fn lyric_values(&self) -> Result<(LyricPasses, ExtenderEnds)> {
-        // Words under silent cue notes have no passes, whatever their line writes.
-        let silent: BTreeSet<_> = self
-            .syllables()
-            .iter()
-            .filter(|row| self.items[row.head.0].silent)
-            .map(|row| row.at.clone())
-            .collect();
+        let syllables = self.syllables();
+        let sings = |row: &&Syllable<'_>| !self.items[row.head.0].silent;
+        // The lines of each language group with a syllable in the place (core, Section 13.3).
+        let mut lines: BTreeMap<_, BTreeSet<usize>> = BTreeMap::new();
+        for row in syllables.iter().filter(sings) {
+            let here = (row.group(), self.place(row));
+            lines.entry(here).or_default().insert(row.line_index);
+        }
+        let list = |value: &Value| -> BTreeSet<u64> {
+            let list = value.as_array().into_iter().flatten();
+            list.filter_map(Value::as_u64).collect()
+        };
+        let default = values(&self.score, DerivationRule::LyricRound);
         let mut passes = HashMap::new();
-        for row in self.score.derive(DerivationRule::LyricRound) {
-            let at = row.address.pointer;
-            let line = at.split('/').take(4).collect::<Vec<_>>().join("/");
-            let written = self.input.pointer(&line).and_then(|line| line.get("times"));
-            let list = written
-                .filter(|_| !silent.contains(&at))
-                .unwrap_or(&row.value)
-                .as_array()
-                .unwrap();
-            passes.insert(at, list.iter().filter_map(Value::as_u64).collect());
+        for row in &syllables {
+            // Words under silent cue notes have no passes, whatever their line writes.
+            let value = if !sings(&row) {
+                Some(BTreeSet::new())
+            } else if let Some(times) = row.line.get("times") {
+                Some(list(times))
+            } else if lines[&(row.group(), self.place(row))].len() == 1 {
+                None
+            } else {
+                Some(list(&default[&row.at]))
+            };
+            passes.insert(row.at.clone(), value);
         }
         let mut ends = HashMap::new();
         for row in self.score.derive(DerivationRule::LyricExtenderEnd) {
@@ -607,12 +668,14 @@ impl Observed {
 
     fn lyrics(&self, out: &mut Map<String, Value>) -> Result<()> {
         let (passes, ends) = self.lyric_values()?;
+        let default = values(&self.score, DerivationRule::LyricRound);
         let list: Vec<_> = self
             .syllables()
             .iter()
             .map(|row| {
                 let end = ends.get(&row.at).filter(|_| row.extender);
-                json!({"at": row.at, "passes": passes[&row.at],
+                let passes = passes[&row.at].as_ref().map(|passes| json!(passes));
+                json!({"at": row.at, "passes": passes.as_ref().unwrap_or(&default[&row.at]),
                 "extender_end": end.map(|(measure, offset)| json!([measure, offset.to_string()]))})
             })
             .collect();
@@ -638,13 +701,52 @@ impl Observed {
         Ok(())
     }
 
-    fn reading(&self, out: &mut Map<String, Value>) -> Result<()> {
-        let model = self.score.routes();
-        let view = self.score.readings().next().ok_or("no reading")?;
+    fn by_measure(&self) -> Vec<Vec<usize>> {
         let mut by_measure = vec![Vec::new(); rows(&self.input, "/music/measures").len()];
         for (i, item) in self.items.iter().enumerate() {
             by_measure[item.measure].push(i);
         }
+        by_measure
+    }
+
+    /// Everything of one reading that `readings` gives.
+    #[allow(dead_code)] // for `readings`
+    fn reading(
+        &self,
+        view: &ReadingView<'_>,
+        by_measure: &[Vec<usize>],
+    ) -> Result<Map<String, Value>> {
+        let mut out = self.visits(view, by_measure);
+        out.insert("switches".into(), json!(view.switches));
+        out.insert("content".into(), json!(view.content));
+        let passes = view.route.visits().iter().map(|visit| {
+            let counted: Vec<_> = visit.repeats.iter().map(|pass| pass.counted).collect();
+            json!([counted, visit.navigation_jump])
+        });
+        out.insert("passes".into(), passes.collect());
+
+        let singing = Singing::new(self, view, by_measure)?;
+        let held = singing.held()?;
+        let at = |&(visit, item, head): &Sound| json!([visit, self.items[item].heads[head].at]);
+        let ties = held.ties.iter().map(|(a, b)| json!([at(a), at(b)]));
+        out.insert("ties".into(), ties.collect());
+        let ends: BTreeMap<_, _> = held.ends.iter().collect();
+        let ends = ends.iter().map(|(a, end)| json!([at(a), end.to_string()]));
+        out.insert("held".into(), ends.collect());
+        let syllables = self.syllables();
+        let groups: BTreeSet<_> = syllables.iter().map(Syllable::group).collect();
+        let sung = groups.into_iter().map(|group| {
+            let sung = singing.sung(&held, |row| row.group() == group)?;
+            Ok(json!([group, sung]))
+        });
+        out.insert("sung".into(), sung.collect::<Result<_>>()?);
+        Ok(out)
+    }
+
+    /// The visits of a reading and the heads that sound on each.
+    fn visits(&self, view: &ReadingView<'_>, by_measure: &[Vec<usize>]) -> Map<String, Value> {
+        let model = self.score.routes();
+        let mut out = Map::new();
         let (mut visits, mut sounding) = (Vec::new(), Vec::new());
         for (i, visit) in view.route.visits().iter().enumerate() {
             let passes: Vec<_> = visit
@@ -663,7 +765,7 @@ impl Observed {
             let mut heads: Vec<&str> = Vec::new();
             for &k in &by_measure[visit.measure] {
                 for j in 0..self.items[k].heads.len() {
-                    if self.sounds(&view, i + 1, k, j) {
+                    if self.sounds(view, i + 1, k, j) {
                         heads.push(&self.items[k].heads[j].at);
                     }
                 }
@@ -673,9 +775,7 @@ impl Observed {
         }
         out.insert("visits".into(), json!(visits));
         out.insert("sounding".into(), json!(sounding));
-        let sung = Singing::new(self, &view, &by_measure)?.sung()?;
-        out.insert("sung".into(), json!(sung));
-        Ok(())
+        out
     }
 
     /// Whether a head is selected on an occurrence (one-based) and is not silent.
@@ -695,6 +795,26 @@ struct Syllable<'a> {
     extender: bool,
 }
 
+impl Syllable<'_> {
+    /// The language group: the part, and the language in lower case.
+    fn group(&self) -> (&str, Option<String>) {
+        let language = text(self.line, "language");
+        (self.part, language.map(str::to_ascii_lowercase))
+    }
+}
+
+/// A sounding of a head: the visit, the item and the head.
+type Sound = (usize, usize, usize);
+
+/// What ties connect in a reading.
+#[derive(Default)]
+struct Held {
+    /// The two ends of each connected tie.
+    ties: Vec<(Sound, Sound)>,
+    /// For each sound that a tie prolongs, the end of the last note tied to it.
+    ends: HashMap<Sound, Rational>,
+}
+
 /// An attack: its time on the reading and its order at that moment.
 type Attack = (Rational, i64);
 
@@ -709,7 +829,13 @@ struct Instance {
     end: Rational,
 }
 
-/// What is sung in the printed reading, written from core.md, Sections 10.2 and 13.4.
+impl Instance {
+    fn sound(&self) -> Sound {
+        (self.visit, self.item, self.head)
+    }
+}
+
+/// What is sung in a reading, written from core.md, Sections 10.2 and 13.4.
 struct Singing<'a> {
     seen: &'a Observed,
     view: &'a ReadingView<'a>,
@@ -762,13 +888,29 @@ impl<'a> Singing<'a> {
             .count()
     }
 
-    fn sung(&self) -> Result<Vec<Value>> {
+    /// What is sung in a program that chooses no language: the first group of each part. Words
+    /// under silent cue notes are read as if they were absent.
+    fn printed(&self) -> Result<Vec<Value>> {
+        let syllables = self.seen.syllables();
+        if syllables.is_empty() {
+            return self.sung(&Held::default(), |_| false);
+        }
+        let mut groups = HashMap::new();
+        for row in &syllables {
+            if !self.seen.items[row.head.0].silent {
+                groups.entry(row.part).or_insert_with(|| row.group());
+            }
+        }
+        self.sung(&self.held()?, |row| {
+            groups.get(row.part) == Some(&row.group())
+        })
+    }
+
+    /// What is sung on each visit of the chosen syllables, one language group in each part.
+    fn sung(&self, held: &Held, choose: impl Fn(&Syllable<'_>) -> bool) -> Result<Vec<Value>> {
         let visits = self.view.route.visits();
         let mut out = vec![Vec::new(); visits.len()];
         let syllables = self.seen.syllables();
-        if syllables.is_empty() {
-            return Ok(out.into_iter().map(Value::Array).collect());
-        }
         let (passes, ends) = self.seen.lyric_values()?;
         let model = self.seen.score.routes();
         let measures: HashMap<_, _> = rows(&self.seen.input, "/music/measures")
@@ -776,25 +918,10 @@ impl<'a> Singing<'a> {
             .enumerate()
             .filter_map(|(i, row)| Some((text(row, "id")?, i)))
             .collect();
-        let language = |line: &Value| text(line, "language").map(str::to_ascii_lowercase);
-        // The first language group of each part is the one that is sung. Words under silent
-        // cue notes are read as if they were absent.
-        let mut groups = HashMap::new();
-        for row in syllables.iter().filter(|row| {
-            self.seen.items[row.head.0]
-                .heads
-                .iter()
-                .any(|head| !head.cue)
-        }) {
-            groups.entry(row.part).or_insert_with(|| language(row.line));
-        }
         // (part, line or voice) -> attacks, and the sung syllables.
         let mut attacks: BTreeMap<(&str, Singer), BTreeSet<Rational>> = BTreeMap::new();
         let mut sung = Vec::new();
-        for row in syllables
-            .iter()
-            .filter(|row| groups.get(row.part) == Some(&language(row.line)))
-        {
+        for row in syllables.iter().filter(|row| choose(row)) {
             let item = &self.seen.items[row.head.0];
             let range = row
                 .line
@@ -821,7 +948,9 @@ impl<'a> Singing<'a> {
                             .map_or(visit.ordinal, |pass| pass.printed),
                     ),
                 };
-                if !pass.is_some_and(|pass| passes[&row.at].contains(&u64::from(pass))) {
+                let passes = &passes[&row.at];
+                let sings = |pass| passes.as_ref().is_none_or(|list| list.contains(&pass));
+                if !pass.is_some_and(|pass| sings(u64::from(pass))) {
                     continue;
                 }
                 // The lowest sounding head of the item.
@@ -841,10 +970,10 @@ impl<'a> Singing<'a> {
                 sung.push((row, v, from, head));
             }
         }
-        let held = self.held()?;
         for (row, v, from, head) in sung {
             let item = &self.seen.items[row.head.0];
             let mut to = held
+                .ends
                 .get(&(v, row.head.0, head))
                 .copied()
                 .unwrap_or(self.at(v, item.end)?);
@@ -933,11 +1062,10 @@ impl<'a> Singing<'a> {
         Ok(out)
     }
 
-    /// For each instance (visit, item, head) that a tie prolongs, the end of the last note
-    /// tied to it.
-    fn held(&self) -> Result<HashMap<(usize, usize, usize), Rational>> {
+    /// The connected ties, and the sounds that they prolong.
+    fn held(&self) -> Result<Held> {
         let ties = rows(&self.seen.input, "/music/spans/tie");
-        let mut held = HashMap::new();
+        let mut held = Held::default();
         if ties.is_empty() {
             return Ok(held);
         }
@@ -1081,6 +1209,7 @@ impl<'a> Singing<'a> {
             });
             if let Some(a) = found {
                 continued.insert((second.first, b));
+                held.ties.push((instances[a].sound(), second.sound()));
                 next.entry(a).or_default().push(b);
             }
         }
@@ -1088,14 +1217,13 @@ impl<'a> Singing<'a> {
             let (mut todo, mut done, mut end) = (vec![a], BTreeSet::new(), None::<Rational>);
             while let Some(i) = todo.pop() {
                 if done.insert(i) {
-                    let note = &seen.items[instances[i].item];
-                    let until = self.at(instances[i].visit, note.end)?;
+                    let until = instances[i].end;
                     end = Some(end.map_or(until, |end| end.max(until)));
                     todo.extend(next.get(&i).into_iter().flatten());
                 }
             }
             if done.len() > 1 {
-                held.insert((row.visit, row.item, row.head), end.unwrap());
+                held.ends.insert(row.sound(), end.unwrap());
             }
         }
         Ok(held)

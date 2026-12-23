@@ -15,14 +15,14 @@ use std::process::ExitCode;
 const FILE_IO: &str = "FILE_IO";
 
 const USAGE: &str =
-    "usage: mujson-check check FILE [--json]\n       mujson-check format FILE [-o OUT | --in-place]";
+    "usage: mujson-check check FILE [--json]\n       mujson-check format FILE [-o OUT | --in-place] [--drop-derived]";
 
 const HELP: &str = "\
 mujson-check: check MuJSON score files and write them in canonical form
 (format version 0, derivation rules standard/1).
 
 usage: mujson-check check FILE [--json]
-       mujson-check format FILE [-o OUT | --in-place]
+       mujson-check format FILE [-o OUT | --in-place] [--drop-derived]
 
 commands:
   check FILE        Read and check FILE; print every diagnostic and notice on stdout,
@@ -30,11 +30,20 @@ commands:
     --json          Print one JSON object {\"diagnostics\": [...], \"notices\": [...]}
                     on one line instead of text lines, with \"canonical\": true or
                     false for an accepted file.
-  format FILE       Check FILE and write its canonical form to stdout.
+  format FILE       Check FILE and write its canonical form to stdout. A refused file or
+                    one declaring unknown derivation rules is not written; its findings
+                    go to stderr.
     -o OUT          Write to OUT instead, replacing it atomically.
     --in-place      Replace FILE atomically.
-                    A refused file or one declaring unknown derivation rules is
-                    not written; its findings go to stderr.
+    --drop-derived  Leave out also the written values that the rules give anyway, such
+                    as an ordinary stem direction; their number goes to stderr. The
+                    effective values of the score stay the same. The option leaves
+                    alone every list of passes (`times`) and the `of` beside it. A
+                    file that declares `unspecified` keeps all these values, since
+                    nothing fixes the rules.
+
+  -h, --help        Print this text.
+  -V, --version     Print the version of the program and of the format.
 
 text output, one line per finding:
   SEVERITY CODE POINTER [(LINE:COLUMN)] MESSAGE        (diagnostics)
@@ -49,8 +58,15 @@ exit status:
   64  usage error";
 
 enum Command {
-    Check { input: PathBuf, json: bool },
-    Format { input: PathBuf, output: Output },
+    Check {
+        input: PathBuf,
+        json: bool,
+    },
+    Format {
+        input: PathBuf,
+        output: Output,
+        drop_derived: bool,
+    },
 }
 
 enum Output {
@@ -76,18 +92,25 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
             input: input.into(),
             json: true,
         }),
-        (Some("format"), [input]) => Ok(Command::Format {
-            input: input.into(),
-            output: Output::Stdout,
-        }),
-        (Some("format"), [input, flag]) if flag == "--in-place" => Ok(Command::Format {
-            input: input.into(),
-            output: Output::InPlace,
-        }),
-        (Some("format"), [input, flag, output]) if flag == "-o" => Ok(Command::Format {
-            input: input.into(),
-            output: Output::File(output.into()),
-        }),
+        (Some("format"), [input, flags @ ..]) => {
+            let (mut output, mut drop_derived) = (None, false);
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                match flag.to_str() {
+                    Some("--drop-derived") if !drop_derived => drop_derived = true,
+                    Some("--in-place") if output.is_none() => output = Some(Output::InPlace),
+                    Some("-o") if output.is_none() => {
+                        output = Some(Output::File(flags.next().ok_or(USAGE)?.into()));
+                    }
+                    _ => return Err(USAGE),
+                }
+            }
+            Ok(Command::Format {
+                input: input.into(),
+                output: output.unwrap_or(Output::Stdout),
+                drop_derived,
+            })
+        }
         _ => Err(USAGE),
     }
 }
@@ -192,7 +215,7 @@ fn report(
         .unwrap_or(0))
 }
 
-fn format(command: Output, input: &Path) -> io::Result<u8> {
+fn format(command: Output, input: &Path, drop_derived: bool) -> io::Result<u8> {
     let read = match read(input) {
         Ok((read, _)) => read,
         Err(refusal) => return report(io::stderr().lock(), false, &refusal.diagnostics, &[], None),
@@ -211,7 +234,17 @@ fn format(command: Output, input: &Path) -> io::Result<u8> {
         )?;
         return Ok(2);
     }
-    let bytes = mujson_core::write(&read.score);
+    let mut score = read.score;
+    if drop_derived {
+        match mujson_core::drop_derived(&score) {
+            Ok(dropped) => {
+                eprintln!("{} derived values left out", dropped.count);
+                score = dropped.score;
+            }
+            Err(reason) => eprintln!("no derived values left out: {reason}"),
+        }
+    }
+    let bytes = mujson_core::write(&score);
     match command {
         Output::Stdout => io::stdout().lock().write_all(&bytes)?,
         Output::File(path) => replace(&path, &bytes)?,
@@ -265,7 +298,11 @@ fn run(command: Command) -> io::Result<u8> {
             }
             Err(refusal) => report(io::stdout().lock(), json, &refusal.diagnostics, &[], None),
         },
-        Command::Format { input, output } => format(output, &input),
+        Command::Format {
+            input,
+            output,
+            drop_derived,
+        } => format(output, &input, drop_derived),
     }
 }
 
@@ -273,6 +310,14 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [option] if option == "-h" || option == "--help") {
         println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [option] if option == "-V" || option == "--version") {
+        println!(
+            "mujson-check {} (MuJSON format version {})",
+            env!("CARGO_PKG_VERSION"),
+            mujson_core::FORMAT_VERSION
+        );
         return ExitCode::SUCCESS;
     }
     let command = match parse(&args) {

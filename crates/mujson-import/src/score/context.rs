@@ -197,7 +197,7 @@ pub(super) fn spell(step: &str, alter: i8, node: Xml<'_, '_>) -> Result<String> 
             "Unsupported pitch alteration",
         )
     })?;
-    if !mujson_core::is_pitch_step(step) {
+    if !mujson_core::interop::is_pitch_step(step) {
         return Err(at(
             node,
             INVALID_MUSICXML_PITCH,
@@ -282,7 +282,7 @@ pub(super) fn transposed_pitch(
         .map(|alter| integral_alteration(alter, UNSUPPORTED_MUSICXML_PITCH))
         .transpose()?
         .unwrap_or(0);
-    if !mujson_core::is_pitch_step(step) {
+    if !mujson_core::interop::is_pitch_step(step) {
         return Err(at(
             node,
             INVALID_MUSICXML_PITCH,

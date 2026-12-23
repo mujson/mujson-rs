@@ -172,7 +172,7 @@ impl<'a, 'i> Claims<'a, 'i> {
             _ => None,
         });
         let glyph_marker = words.iter().find_map(|&row| {
-            let glyph = mujson_core::printed_glyph_at(row.text()?.trim().chars().next()?)?;
+            let glyph = mujson_core::interop::printed_glyph_at(row.text()?.trim().chars().next()?)?;
             match glyph.name {
                 "segno" => Some((row, Navigation::Segno)),
                 "coda" => Some((row, Navigation::Coda)),
@@ -1203,7 +1203,7 @@ fn emit_repeat(
     }
     let rounds = (endings.is_empty() && region.rounds != mujson_core::DEFAULT_REPEAT_ROUNDS)
         .then_some(Rounds::Fixed(region.rounds));
-    let derived_start = mujson_core::default_repeat_print_start(region.start);
+    let derived_start = mujson_core::interop::default_repeat_print_start(region.start);
     let wings = region
         .source
         .attribute("winged")

@@ -934,7 +934,7 @@ fn inscription_glyph(run: Xml<'_, '_>) -> bool {
         "symbol" | "other-direction" | "metronome"
     ) || run.text().is_some_and(|text| {
         let text = text.trim();
-        !text.is_empty() && text.chars().all(mujson_core::is_private_use)
+        !text.is_empty() && text.chars().all(mujson_core::interop::is_private_use)
     })
 }
 

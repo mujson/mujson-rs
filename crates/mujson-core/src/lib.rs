@@ -152,6 +152,7 @@ mod canonical;
 pub mod codes;
 mod decode;
 mod derivations;
+mod drop_derived;
 mod harmony;
 mod index;
 mod input;
@@ -170,13 +171,11 @@ mod smufl_glyphs;
 mod text;
 pub use text::blank as blank_printed_text;
 
-pub use derivations::default_page_text_area;
-pub use derivations::ornament_pattern_rank;
 pub use derivations::{
     DerivationAddress, DerivationRule, DerivationSubpart, Prediction, UnknownDerivationRule,
     DERIVATION_RULES,
 };
-pub use index::MeasureNumbering;
+pub use drop_derived::{drop_derived, Dropped, RulesNotStandard};
 pub(crate) use index::{
     BeatGrid, CutSide, GraceAttachment, HeadIndex, ItemIndex, ItemKind, MeasureIndex, VoiceIndex,
     WrittenPosition,
@@ -188,17 +187,16 @@ pub use ossia::{
     Transposition,
 };
 pub use printed_text::{
-    dynamic_glyphs, dynamic_symbols, is_private_use, printed_glyph, printed_glyph_at, Emphasis,
-    PrintRun, PrintedGlyph, PrintedText,
+    dynamic_glyphs, dynamic_symbols, printed_glyph, Emphasis, PrintRun, PrintedGlyph, PrintedText,
 };
 pub use routes::{
-    default_repeat_print_start, ChoiceKind, ChoicePoint, Edge, Ending, Jump, JumpArrival, Reading,
-    ReadingView, Repeat, RepeatKind, RepeatPass, RouteCut, RouteModel, RouteSwitch, RoutedTieGap,
-    Transition, Visit, DEFAULT_REPEAT_ROUNDS, MAX_CHOICE_COMBINATIONS, MAX_ROUTE_VISITS,
+    ChoiceKind, ChoicePoint, Edge, Ending, Jump, JumpArrival, Reading, ReadingView, Repeat,
+    RepeatKind, RepeatPass, RouteCut, RouteModel, RouteSwitch, Transition, Visit,
+    DEFAULT_REPEAT_ROUNDS, MAX_CHOICE_COMBINATIONS, MAX_ROUTE_VISITS,
 };
 pub use scalar::{
-    accidental_spelling, is_pitch_step, representative_head, written_value_beam_levels,
-    written_value_duration, Cut, Meter, MeterTerm, NoteKind, Pitch, Rational,
+    accidental_spelling, representative_head, written_value_beam_levels, written_value_duration,
+    Cut, Meter, MeterTerm, NoteKind, Pitch, Rational,
 };
 pub use schema::Document;
 use serde::Serialize;
@@ -403,23 +401,6 @@ pub struct Score {
 }
 
 impl Score {
-    /// First realized sounding ties whose release and continuation times differ.
-    pub fn tie_gaps(&self) -> impl Iterator<Item = RoutedTieGap<'_>> {
-        let name = |id| {
-            let head = crate::semantic::Head::indexed(&self.index, id);
-            self.document
-                .head_at(&head.head.pointer)
-                .and_then(|row| row.id)
-                .expect("checked tie names its heads")
-        };
-        self.routes.tie_gaps.iter().map(move |gap| RoutedTieGap {
-            from: name(gap.from),
-            to: name(gap.to),
-            release: gap.release,
-            continuation: gap.continuation,
-        })
-    }
-
     /// The checked document in canonical form (records in canonical order,
     /// fixed defaults removed). Derivation addresses point into this document.
     pub fn document(&self) -> &Document {
@@ -510,15 +491,6 @@ pub fn write(score: &Score) -> Vec<u8> {
 /// Validate a chord symbol and return its canonical value spelling.
 pub fn canonical_harmony(value: &str) -> Option<String> {
     harmony::ChordSymbol::parse(value).map(|symbol| symbol.to_string())
-}
-
-/// Lower a written inversion to its spelled bass. An explicit bass takes precedence.
-pub fn harmony_with_inversion(value: &str, inversion: usize) -> Option<String> {
-    let harmony::ChordSymbol::Chord(mut chord) = harmony::ChordSymbol::parse(value)? else {
-        return None;
-    };
-    chord.invert(inversion)?;
-    Some(harmony::ChordSymbol::Chord(chord).to_string())
 }
 
 #[cfg(test)]

@@ -23,7 +23,8 @@ is `target/release/mujson-check`).
 
 ```text
 mujson-check check FILE [--json]
-mujson-check format FILE [-o OUT | --in-place]
+mujson-check format FILE [-o OUT | --in-place] [--drop-derived]
+mujson-check --version
 ```
 
 | Command | Effect |
@@ -33,10 +34,21 @@ mujson-check format FILE [-o OUT | --in-place]
 | `format FILE` | Check FILE and write its canonical form to stdout. |
 | `format FILE -o OUT` | Write the canonical form to OUT, replacing it atomically. |
 | `format FILE --in-place` | Replace FILE with its canonical form, atomically. |
+| `format FILE --drop-derived` | Leave out every written value that the rules give anyway, such as an ordinary stem direction, and report on stderr how many. Combines with `-o` and `--in-place`. |
+
+With `--drop-derived` the value of every field and the result of every rule stay
+the same, and so does every reading of the score; a value that another one
+depends on is kept, and so is every name. The option also leaves alone every list
+of passes (`times`) and the `of` beside it, since they choose what is played.
+Afterwards the values follow the rules again when the notes are edited. In a file that declares `unspecified` the rules
+are not fixed, so nothing is left out; the reason goes to stderr and the
+canonical form is written as usual.
 
 `format` writes nothing for a refused file or for a file that declares unknown
 derivation rules (other than `standard/1` or `unspecified`); their findings go
-to stderr. `mujson-check --help` prints the same summary.
+to stderr. `mujson-check --help` prints the same summary, and `--version` (or
+`-V`) the version of the program and of the format, such as
+`mujson-check 0.1.0 (MuJSON format version 0)`.
 
 ### Exit status
 

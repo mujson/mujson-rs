@@ -110,28 +110,12 @@ pub(super) struct BuiltScore<'a> {
     pub document: Document,
     pub notices: Vec<Diagnostic>,
     pub origins: source::Origins,
-    pub accidentals: SourceAccidentals<'a>,
+    pub accidentals: accidentals::Claims,
+    pub names: names::SourceNames<'a>,
     pub direction_y: BTreeMap<String, f64>,
     pub ornament_sources: OrnamentSources,
     pub source_overlaps: BTreeMap<usize, BTreeSet<usize>>,
     pub multi_rest_claims: Vec<crate::notices::multi_rests::Claim>,
-}
-
-pub(super) struct SourceAccidentals<'a> {
-    claims: accidentals::Claims,
-    names: names::SourceNames<'a>,
-}
-
-impl SourceAccidentals<'_> {
-    pub(super) fn apply(
-        self,
-        read: mujson_core::Read,
-        notices: &mut Vec<Diagnostic>,
-        origins: &mut source::Origins,
-        root: Xml<'_, '_>,
-    ) -> Result<mujson_core::Read> {
-        self.claims.apply(read, &self.names, notices, origins, root)
-    }
 }
 
 type OrnamentSources = BTreeMap<String, BTreeMap<String, usize>>;
@@ -276,6 +260,18 @@ pub(super) fn apply_appearance_order(
         }
     }
     origins.check(document, root)
+}
+
+/// Leaves out the values that the rules give anyway, and the names that the importer made only
+/// for them. Returns how many values were left out.
+pub(super) fn drop_derived(
+    score: &mujson_core::Score,
+    names: &names::SourceNames<'_>,
+) -> (mujson_core::Score, usize) {
+    let dropped = mujson_core::drop_derived(score).expect("an imported score declares standard/1");
+    let made = |name: &str| !names.in_source(name);
+    let score = mujson_core::interop::drop_lost_names(score, dropped.score, made);
+    (score, dropped.count)
 }
 
 pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<BuiltScore<'a>> {
@@ -511,10 +507,8 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         ornament_sources: output.ornament_sources,
         source_overlaps: output.source_overlaps,
         multi_rest_claims: output.multi_rest_claims,
-        accidentals: SourceAccidentals {
-            claims: output.accidental_claims,
-            names: source_names,
-        },
+        accidentals: output.accidental_claims,
+        names: source_names,
     })
 }
 
@@ -769,7 +763,7 @@ fn assign_measure_numbers(
     };
     let left: BTreeSet<_> = pairs.iter().map(|&(left, _)| left).collect();
     let right: BTreeSet<_> = pairs.iter().map(|&(_, right)| right).collect();
-    let mut numbering = mujson_core::MeasureNumbering::default();
+    let mut numbering = mujson_core::interop::MeasureNumbering::default();
     for (index, (clock, row)) in clocks.iter().zip(measures).enumerate() {
         let closing = left.contains(&index);
         let right_aligned = short(index) && !closing && (index == 0 || right.contains(&index));

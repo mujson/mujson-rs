@@ -1973,7 +1973,7 @@ fn closed_style_vocabulary_retains_wire_defaults_and_diagnostics() {
     for (rule, value) in [
         (
             DerivationRule::PartNotationPolicy,
-            json!({"stem":"standard","beam":"standard"}),
+            json!({"stem_policy":"standard","beam_policy":"standard"}),
         ),
         (DerivationRule::TupletBracketShape, json!("straight")),
         (DerivationRule::MultiRest, json!("separate")),
@@ -4537,5 +4537,411 @@ fn the_signs_of_a_repeat_are_distinct_also_without_a_choice() {
         &document,
         "INVALID_CHOICE",
         "/music/routes/repeat/0/signs/2",
+    );
+}
+
+/// The score written after leaving out derived values, and how many went and were kept.
+fn dropped(document: &Value) -> (Value, usize, usize) {
+    let score = decode(document).unwrap().score;
+    let result = drop_derived(&score).unwrap();
+    for &rule in DerivationRule::ALL {
+        let values = |score: &Score| -> Vec<Value> {
+            score
+                .derive(rule)
+                .into_iter()
+                .map(|row| row.value)
+                .collect()
+        };
+        assert_eq!(values(&score), values(&result.score), "{}", rule.name());
+    }
+    let bytes = write(&result.score);
+    let again = drop_derived(&result.score).unwrap();
+    assert_eq!((again.count, again.kept), (0, result.kept));
+    assert_eq!(write(&again.score), bytes);
+    assert_eq!(write(&read(&bytes).unwrap().score), bytes);
+    (
+        serde_json::from_slice(&bytes).unwrap(),
+        result.count,
+        result.kept,
+    )
+}
+
+fn with_notes(notes: Value) -> Value {
+    let mut document = basic();
+    document["music"]["measures"][0]["context"] =
+        json!({"clef":[{"name":"treble","staff":"staff"}]});
+    document["music"]["measures"][0]["voices"] = json!({ "voice": notes });
+    document
+}
+
+#[test]
+fn dropping_derived_values_keeps_the_values_that_differ() {
+    let mut document = with_notes(json!([
+        {"id":"low","note":"E4","type":"2"},{"id":"high","note":"E5","type":"2"}
+    ]));
+    document["appearance"] = json!({"stem":[
+        {"of":"low","direction":"up"},{"of":"high","direction":"up"}
+    ]});
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (1, 0));
+    assert_eq!(
+        result["appearance"],
+        json!({"stem":[{"of":"high","direction":"up"}]})
+    );
+    // Names stay, also when nothing refers to them any more.
+    assert_eq!(
+        result["music"]["measures"][0]["voices"]["voice"][0]["id"],
+        "low"
+    );
+}
+
+#[test]
+fn rows_tables_and_appearance_go_when_only_addresses_are_left() {
+    let mut document = with_notes(json!([
+        {"id":"a","note":"E4","type":"2","marks":["staccato"]},
+        {"id":"b","note":"E5","type":"2"}
+    ]));
+    document["appearance"] = json!({
+        "stem":[{"of":"a","direction":"up"},{"of":"b","direction":"down"}],
+        "mark":[{"of":"a","mark":"staccato","placement":"below"}]
+    });
+    let (result, count, _) = dropped(&document);
+    assert_eq!(count, 3);
+    assert!(result.get("appearance").is_none());
+
+    // The row stays for its other field.
+    document["appearance"] = json!({"stem":[{"of":"a","direction":"up","color":"#FF0000"}]});
+    let (result, count, _) = dropped(&document);
+    assert_eq!(count, 1);
+    assert_eq!(
+        result["appearance"]["stem"],
+        json!([{"of":"a","color":"#FF0000"}])
+    );
+}
+
+#[test]
+fn the_direction_of_a_shared_stem_goes_and_the_shared_stem_stays() {
+    let mut document = with_notes(json!([{"id":"high","note":"G4","type":"1"}]));
+    let part = &mut document["music"]["parts"][0];
+    part["voices"] = json!([{"id":"voice","staff":"staff"},{"id":"low","staff":"staff"}]);
+    document["music"]["measures"][0]["voices"] = json!({
+        "voice":[{"id":"high","note":"G4","type":"2"},{"note":"rest","type":"2"}],
+        "low":[{"id":"deep","note":"E4","type":"2"}]
+    });
+    let rows = json!([{"items":["high","deep"]}]);
+    document["appearance"] = json!({ "shared_stem": rows });
+    let value = decode(&document)
+        .unwrap()
+        .score
+        .derive(DerivationRule::SharedStemDirection)
+        .remove(0)
+        .value;
+    document["appearance"]["shared_stem"][0]["direction"] = value.clone();
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (1, 0));
+    assert_eq!(result["appearance"]["shared_stem"], rows);
+
+    let other = if value == "up" { "down" } else { "up" };
+    document["appearance"]["shared_stem"][0]["direction"] = json!(other);
+    assert_eq!(dropped(&document).1, 0);
+}
+
+#[test]
+fn a_row_for_two_endings_goes_only_where_it_equals_the_default_of_both() {
+    let bar = |name: &str| json!({"id":name,"voices":{"voice":[{"note":"C4","type":"1"}]}});
+    let mut document = basic();
+    let mut bars = ["a", "b", "c", "d"].map(bar);
+    bars[0]["time"] = json!("4/4");
+    document["music"]["measures"] = json!(bars);
+    let ending =
+        |first: &str, last: &str, pass: u32| json!({"measures":[first,last],"times":[pass]});
+    let outer = json!({"measures":["a","d"],"endings":[ending("b","b",1),ending("c","d",2)]});
+    document["music"]["routes"] = json!({"repeat":[
+        outer,
+        {"measures":["c","d"],"endings":[ending("c","c",1),ending("d","d",2)]}
+    ]});
+    // The bracket of the outer repeat ends without a hook at `d`, that of the inner one with one.
+    for value in ["none", "down"] {
+        document["appearance"] = json!({"ending":[{"of":"c","line_end":value}]});
+        let (result, count, _) = dropped(&document);
+        assert_eq!(count, 0);
+        assert_eq!(result["appearance"], document["appearance"]);
+    }
+    // Here both end with a hook.
+    document["music"]["routes"]["repeat"][0] =
+        json!({"measures":["a","d"],"endings":[ending("a","b",2),ending("c","d",1)]});
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (1, 0));
+    assert!(result.get("appearance").is_none());
+}
+
+#[test]
+fn a_value_that_another_value_depends_on_is_put_back() {
+    let mut document = basic();
+    document["music"]["parts"][0]["staves"] = json!([{"id":"staff"},{"id":"lower"}]);
+    document["music"]["measures"][0]["context"] = json!({"clef":[
+        {"name":"treble","staff":"staff"},{"name":"bass","staff":"lower"}
+    ]});
+    document["music"]["measures"][0]["voices"] = json!({"voice":[
+        {"id":"n1","note":"A3","type":"8","staff":"lower"},{"id":"n2","note":"E4","type":"8"},
+        {"id":"n3","note":"A3","type":"8","staff":"lower"},{"id":"n4","note":"E4","type":"8"},
+        {"id":"n5","note":"E4","type":"2"}
+    ]});
+    document["appearance"] = json!({
+        "beam":[{"of":"n1","depth":0},{"of":"n2","depth":1},{"of":"n3","depth":1},{"of":"n4","depth":1}],
+        "stem":[{"of":"n5","direction":"up"}]
+    });
+    // The written joins make the cross-staff group; the depths equal the values the rule gives.
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (1, 4));
+    assert_eq!(
+        result["appearance"],
+        json!({"beam": document["appearance"]["beam"]})
+    );
+}
+
+#[test]
+fn content_fields_and_texts_with_a_derived_value_go() {
+    let mut document = basic();
+    document["music"]["parts"][0]["name"] = json!({"value":"Flute","text":"Flute"});
+    let bar = json!([{"note":"C4","type":"1"}]);
+    document["music"]["measures"] = json!([
+        {"id":"a","time":"4/4","length":"4","text":"1","numbered":true,
+         "voices":{"voice":[{"note":"C4","type":"1","staff":"staff"}]}},
+        {"id":"b","text":"*2*","voices":{"voice": bar}},
+        {"id":"c","voices":{"voice": bar}}
+    ]);
+    document["music"]["routes"] = json!({"repeat":[{"measures":["a","c"],"endings":[
+        {"measures":["b","b"],"times":[1],"text":"1."},
+        {"measures":["c","c"],"times":[2],"text":"Last"}
+    ]}]});
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (6, 0));
+    let music = &result["music"];
+    assert_eq!(music["parts"][0]["name"], json!({"value":"Flute"}));
+    assert_eq!(
+        music["measures"][0],
+        json!({"id":"a","time":"4/4","voices":{"voice": bar}})
+    );
+    assert_eq!(music["measures"][1]["text"], "*2*");
+    let endings = &music["routes"]["repeat"][0]["endings"];
+    assert!(endings[0].get("text").is_none());
+    assert_eq!(endings[1]["text"], "Last");
+}
+
+/// Whether each item of the voice is selected, for the visits of all readings.
+fn selected(document: &Value) -> Vec<Vec<bool>> {
+    let score = decode(document).unwrap().score;
+    let mut selected = Vec::new();
+    for view in score.readings() {
+        for visit in 1..=view.route.visits().len() {
+            let heads = (0..3).map(|item| view.selects_head(visit, "voice", item, 0));
+            selected.push(heads.collect());
+        }
+    }
+    selected
+}
+
+#[test]
+fn passes_stay_as_they_are_written() {
+    let whole = json!([{"note":"C4","type":"1"}]);
+    let mut document = basic();
+    document["music"]["measures"] = json!([
+        {"id":"a","time":"4/4","voices":{"voice":[{"note":"C4","type":"1","times":[1,2],"of":["a","b"]}]}},
+        {"id":"b","voices":{"voice": whole}}
+    ]);
+    document["music"]["routes"] = json!({"repeat":[{"measures":["a","b"]}]});
+    assert_eq!(dropped(&document).1, 0);
+
+    // The omission begins where the voice passes once. Its `times` is the derived list, but
+    // without it the omission is active again after the return to `b`.
+    let mut omission = basic();
+    omission["music"]["measures"] = json!([
+        {"id":"a","time":"4/4","voices":{"voice":[{"id":"n1","note":"C4","type":"1"}]}},
+        {"id":"b","voices":{"voice":[{"id":"n2","note":"C4","type":"1"}]}}
+    ]);
+    omission["appearance"] =
+        json!({"notehead":[{"of":"n1","bracketed":"round"},{"of":"n2","bracketed":"round"}]});
+    omission["music"]["routes"] = json!({"repeat":[{"measures":["b","b"]}]});
+    omission["music"]["omissions"] =
+        json!([{"from":"a","to":"b@end","voices":["voice"],"times":[1]}]);
+    let (result, count, _) = dropped(&omission);
+    assert_eq!(
+        (count, &result["music"]["omissions"]),
+        (0, &omission["music"]["omissions"])
+    );
+    assert_eq!(selected(&result), selected(&omission));
+    omission["music"]["omissions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("times");
+    assert_ne!(selected(&result), selected(&omission));
+
+    // The jump leaves inside the rest and comes to its later half: the tail grace is reached
+    // on the second visit only, which the derived list of the rest does not hold.
+    let mut grace = with_notes(json!([
+        {"note":"rest","type":"1","times":[1],"tail_graces":[{"note":"C4","type":"8"}]}
+    ]));
+    grace["music"]["routes"] = json!({
+        "target":[{"id":"sign","at":"first@2","text":"${segno}"}],
+        "jump":[{"at":"first@1","to":{"target":"sign"},"text":"D.S."}]
+    });
+    let (result, count, _) = dropped(&grace);
+    assert_eq!(count, 0);
+    assert_eq!(selected(&result), selected(&grace));
+    grace["music"]["measures"][0]["voices"]["voice"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("times");
+    assert_ne!(selected(&result), selected(&grace));
+}
+
+#[test]
+fn defaults_stated_without_a_rule_go() {
+    let triplet = |a, b, c| {
+        json!({"tuplet":"3:2","items":[
+        {"id":a,"note":"C5","type":"8"},{"id":b,"note":"C5","type":"8"},{"id":c,"note":"C5","type":"8"}]})
+    };
+    let mut document = with_notes(json!([
+        triplet("a", "b", "c"), triplet("d", "e", "f"), triplet("g", "h", "i"),
+        {"id":"n","note":"C5","type":"4","marks":["trill"]}
+    ]));
+    document["music"]["spans"] = json!({
+        "octave_line":[{"from":"first","to":"first@2","sign":"8va","staff":"staff","text":"${ottavaAlta}"}],
+        "line":[{"id":"wavy","from":"first","to":"first@2"},{"id":"plain","from":"first@2","to":"first@3"}]
+    });
+    document["appearance"] = json!({
+        "tuplet":[{"of":"a","depth":1,"text":"3"},{"of":"d","depth":1,"number":"ratio","text":"3:2"},
+            {"of":"g","depth":1,"number":"ratio","text":"3"}],
+        "span":[{"of":"wavy","line_type":"wavy"},{"of":"plain","line_type":"solid"}]
+    });
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (4, 0));
+    assert!(result["music"]["spans"]["octave_line"][0]
+        .get("text")
+        .is_none());
+    assert_eq!(
+        result["appearance"],
+        json!({
+            "tuplet":[{"of":"d","depth":1,"number":"ratio"},
+                {"of":"g","depth":1,"number":"ratio","text":"3"}],
+            "span":[{"of":"wavy","line_type":"wavy"}]
+        })
+    );
+}
+
+#[test]
+fn a_value_taken_from_another_row_is_compared_with_that_row() {
+    let mut document = with_notes(json!([{"id":"n","note":"C5","type":"1"}]));
+    document["music"]["measures"][0]["directions"] = json!({"figured_bass":[
+        {"id":"below","staff":"staff","figures":[{"number":"6"},{"number":"4"}]},
+        {"id":"above","at":"2","staff":"staff","figures":[{"number":"6"},{"number":"4"}]}
+    ]});
+    document["appearance"] = json!({
+        "time_form":[{"of":"first","form":"common"},{"of":"first","scope":"part","form":"fraction"}],
+        "direction":[{"of":"below","placement":"below"},{"of":"above","placement":"above"}],
+        "bass_figure":[
+            {"of":"below","figure":1,"placement":"below"},{"of":"below","figure":2,"placement":"above"},
+            {"of":"above","figure":1,"placement":"below"},{"of":"above","figure":2,"placement":"above"}
+        ]
+    });
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (3, 0));
+    assert_eq!(
+        result["appearance"],
+        json!({
+            "direction":[{"of":"above","placement":"above"}],
+            "time_form":[{"of":"first","form":"common"},{"of":"first","scope":"part","form":"fraction"}],
+            "bass_figure":[
+                {"of":"below","figure":2,"placement":"above"},
+                {"of":"above","figure":1,"placement":"below"}
+            ]
+        })
+    );
+}
+
+#[test]
+fn an_optional_object_that_becomes_empty_goes() {
+    let mut document = basic();
+    document["appearance"] = json!({"part":[{"of":"part","beam_policy":"none",
+        "harmony_style":{"major_seventh":"maj7"}}]});
+    let (result, count, _) = dropped(&document);
+    assert_eq!(count, 1);
+    assert_eq!(
+        result["appearance"]["part"],
+        json!([{"of":"part","beam_policy":"none"}])
+    );
+}
+
+#[test]
+fn a_file_with_other_rules_keeps_its_derived_values() {
+    let mut document = with_notes(json!([{"id":"low","note":"E4","type":"2"}]));
+    document["appearance"] = json!({"stem":[{"of":"low","direction":"up"}]});
+    for rules in ["unspecified", "com.example.house/3", "standard/2"] {
+        document["derivation_rules"] = json!(rules);
+        let score = decode(&document).unwrap().score;
+        let reason = drop_derived(&score).unwrap_err();
+        assert_eq!(reason.declared, rules);
+        assert!(reason.to_string().contains(rules));
+    }
+}
+
+#[test]
+fn dropping_derived_values_does_not_depend_on_the_order_of_rows() {
+    let mut document = with_notes(json!([
+        {"id":"a","note":"E4","type":"4"},{"id":"b","note":"B4","type":"4"},
+        {"id":"c","note":"C6","type":"4"},{"id":"d","note":"D4","type":"4"}
+    ]));
+    let rows = json!([{"of":"a","direction":"up"},{"of":"b","direction":"up"},
+        {"of":"c","direction":"down"},{"of":"d","direction":"down"}]);
+    document["appearance"] = json!({ "stem": rows });
+    let forward = dropped(&document);
+    let mut rows = rows.as_array().unwrap().clone();
+    rows.reverse();
+    document["appearance"] = json!({ "stem": rows });
+    assert_eq!(dropped(&document), forward);
+}
+
+#[test]
+fn the_context_of_an_ossia_staff_belongs_to_its_name_in_any_order_of_staves() {
+    let mut document = basic();
+    document["music"]["parts"][0]["staves"] = json!([{"id":"staff"},{"id":"lower"}]);
+    document["music"]["parts"][0]["ossia"] = json!([{"kind":"decoration","staves":[
+        {"id":"low","host":"lower"},{"id":"high","host":"staff"}
+    ]}]);
+    document["music"]["parts"][0]["voices"] = json!([
+        {"id":"high-voice","staff":"high"},{"id":"low-voice","staff":"low"}
+    ]);
+    document["music"]["measures"][0]["context"] = json!({"clef":[
+        {"name":"treble","staff":"staff"},{"name":"bass","staff":"lower"}
+    ]});
+    document["music"]["measures"][0]["voices"] = json!({
+        "high-voice":[{"note":"C5","type":"1"}],"low-voice":[{"note":"C3","type":"1"}]
+    });
+    let score = decode(&document).unwrap().score;
+    let contexts = named_predictions(&score, DerivationRule::OssiaStaffContext);
+    for row in contexts.as_array().unwrap() {
+        let clef = if row[0] == "high" { "Treble" } else { "Bass" };
+        assert_eq!(row[1][1]["kind"], clef, "{row}");
+    }
+    assert_eq!(contexts.as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn a_side_that_tells_two_slurs_apart_stays() {
+    let mut document = with_notes(json!([
+        {"id":"a","note":"E4","type":"2"},{"id":"b","note":"E4","type":"2"}
+    ]));
+    document["music"]["spans"] = json!({"slur":[
+        {"id":"one","from":"a","to":"b"},{"id":"other","from":"a","to":"b"}
+    ]});
+    document["appearance"] = json!({
+        "span":[{"of":"one","placement":"below"}],"stem":[{"of":"a","direction":"up"}]
+    });
+    let (result, count, kept) = dropped(&document);
+    assert_eq!((count, kept), (1, 1));
+    assert_eq!(
+        result["appearance"],
+        json!({"span": document["appearance"]["span"]})
     );
 }

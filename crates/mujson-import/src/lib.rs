@@ -3,8 +3,9 @@
 //! This crate converts a MusicXML score (uncompressed `.musicxml`/`.xml` or a
 //! compressed `.mxl` archive) into a MuJSON score checked by `mujson-core`. It
 //! keeps the source's written content and the presentation values the source
-//! chose to write, drops values the MuJSON rules derive anyway, and reports what
-//! it had to interpret.
+//! chose to write, and reports what it had to interpret. The option
+//! [`ImportOptions::drop_derived`] leaves out the values that the MuJSON rules
+//! give anyway.
 //!
 //! # Scope
 //!
@@ -101,8 +102,10 @@ pub struct Imported {
     pub score: Score,
     /// Findings about the MusicXML source (severity `Info` or `Warning`), in source order.
     pub source_notices: Vec<Diagnostic>,
-    /// Notices of `mujson-core` about the built document.
+    /// Notices of `mujson-core` about `score`; their pointers lead into it.
     pub core_notices: Vec<Notice>,
+    /// How many written values [`ImportOptions::drop_derived`] left out of the score.
+    pub dropped_values: usize,
 }
 
 /// The reasons a source was refused.
@@ -218,6 +221,7 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
         notices: mut source_notices,
         mut origins,
         accidentals,
+        names,
         direction_y,
         ornament_sources,
         source_overlaps,
@@ -238,12 +242,12 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
     }
     let read = origins
         .check(document, root)
-        .and_then(|read| accidentals.apply(read, &mut source_notices, &mut origins, root))
+        .and_then(|read| accidentals.apply(read, &names, &mut source_notices, &mut origins, root))
         .and_then(|read| {
             score::apply_appearance_order(read, &direction_y, &ornament_sources, &mut origins, root)
         });
-    let mujson_core::Read { score, notices } = match read {
-        Ok(read) => read,
+    let score = match read {
+        Ok(read) => read.score,
         Err(mut error) => {
             notices::refused_source(root, &mut error, source_notices);
             return Err(error);
@@ -254,8 +258,17 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
     notices::short_measures(&score, &mut source_notices);
     notices::sparse_lyric_lines(&score, &origins, root, &mut source_notices);
     notices::multi_rests::report(&score, &multi_rest_claims, &mut source_notices);
+    let (score, dropped_values) = if options.drop_derived {
+        score::drop_derived(&score, &names)
+    } else {
+        (score, 0)
+    };
+    // The notices point into the score as it is written.
+    let mujson_core::Read { score, notices } =
+        mujson_core::check_with_notices(score.document().clone()).expect("a checked score");
     Ok(Imported {
         score,
+        dropped_values,
         source_notices,
         core_notices: notices,
     })

@@ -309,6 +309,7 @@ fn source_options_apply_to_the_records() {
         analysis_labels: AnalysisLabels::KeepAsText,
         source_without_beams: SourceWithoutBeams::Derive,
         page_texts_from_metadata: PageTextsFromMetadata::No,
+        ..ImportOptions::default()
     };
     let chosen = import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap();
     let default = default.score.document();
@@ -1857,4 +1858,104 @@ fn a_hairpin_written_twice_is_reported_at_its_second_start() {
         .find(|row| row.message == "Merged an identical duplicate hairpin")
         .unwrap();
     assert_eq!(notice.location.unwrap().0, line);
+}
+
+#[test]
+fn derived_values_and_the_names_made_for_them_are_left_out_when_asked() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+          <note><pitch><step>E</step><octave>4</octave></pitch>
+            <duration>12</duration><type>quarter</type><stem>up</stem></note>
+          <note id="own"><pitch><step>F</step><octave>4</octave></pitch>
+            <duration>12</duration><type>quarter</type><stem>up</stem></note>
+          <note><pitch><step>E</step><octave>5</octave></pitch>
+            <duration>24</duration><type>half</type><stem>up</stem></note>
+        </measure>"#
+    ));
+    let import = |drop_derived| {
+        let options = ImportOptions {
+            drop_derived,
+            ..ImportOptions::default()
+        };
+        import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap()
+    };
+    let names = |imported: &mujson_import::Imported| -> Vec<Option<String>> {
+        let bar = &imported.score.document().music.measures[0];
+        let items = &bar.voices.as_ref().unwrap().0[0].1;
+        items
+            .iter()
+            .map(|item| match item {
+                mujson_core::schema::Item::Note(note) => note.id.clone(),
+                _ => panic!("notes expected"),
+            })
+            .collect()
+    };
+    let stems = |imported: &mujson_import::Imported| {
+        let appearance = imported.score.document().appearance.as_ref().unwrap();
+        let rows = appearance.stem.iter().flatten();
+        rows.map(|row| row.of.clone()).collect::<Vec<_>>()
+    };
+    let full = import(false);
+    assert_eq!(full.dropped_values, 0);
+    assert_eq!(stems(&full), ["P1-n1", "own", "P1-n3"]);
+    let short = import(true);
+    assert_eq!(short.dropped_values, 2);
+    assert_eq!(stems(&short), ["P1-n3"]);
+    // A name of the source stays, one that the importer made for a reference goes with it.
+    assert_eq!(
+        names(&short),
+        [None, Some("own".into()), Some("P1-n3".into())]
+    );
+    assert_eq!(short.source_notices, full.source_notices);
+}
+
+#[test]
+fn notices_point_into_the_score_that_is_given_out() {
+    let note = |more: &str| {
+        format!(
+            r#"<note><pitch><step>C</step><octave>5</octave></pitch>
+            <duration>4</duration><type>eighth</type>
+            <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+            {more}</note>"#
+        )
+    };
+    let start = r#"<beam number="1">begin</beam><notations><tuplet type="start" bracket="no" line-shape="straight"/></notations>"#;
+    let stop = r#"<beam number="1">end</beam><notations><tuplet type="stop"/></notations>"#;
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}{}{}{}
+          <note><rest/><duration>36</duration><type>half</type><dot/></note></measure>"#,
+        note(start),
+        note(r#"<beam number="1">continue</beam>"#),
+        note(stop),
+    ));
+    for drop_derived in [false, true] {
+        let options = ImportOptions {
+            drop_derived,
+            ..ImportOptions::default()
+        };
+        let imported = import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap();
+        // The importer keeps the shape of a bracket that is not printed, which gives a notice.
+        assert_eq!(imported.core_notices.is_empty(), drop_derived);
+        let again = read(&write(&imported.score)).unwrap();
+        assert_eq!(imported.core_notices, again.notices);
+    }
+}
+
+#[test]
+fn the_program_prints_its_version_and_that_of_the_format() {
+    for flag in ["--version", "-V"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_mujson-import"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "mujson-import {} (MuJSON format version {})\n",
+                env!("CARGO_PKG_VERSION"),
+                mujson_core::FORMAT_VERSION
+            )
+        );
+    }
 }

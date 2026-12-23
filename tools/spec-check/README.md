@@ -19,6 +19,10 @@ standard library, reads files and writes none. Exit status 1 when something is w
   documents (`CODES.md`) and comments of `crates/mujson-*` names a section that exists.
 - **Derivation rules.** Every rule stands in exactly one rule table: 18 content rules in `core.md`,
   43 presentation rules in `presentation.md`. A rule named in a text is one of them.
+- **Relative defaults.** The fields that the schema marks as having one (`Stated`, `Derived`) are, record by
+  record, those of the field tables and of the rule table of `presentation.md`, with the same rules. Those that
+  the documents state elsewhere are listed in `IN_PROSE`; `times` and `of` have no mark. `drop_derived` of
+  `mujson-core` relies on these marks.
 - **JSON Schema.** `spec/schema/mujson.schema.json` has the same records and fields. Each has a
   description of one short sentence; where a field table names the derivation rule of a relative
   default, so does the description; and the fields that a table calls required are required.

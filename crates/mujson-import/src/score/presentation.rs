@@ -386,7 +386,7 @@ pub(super) fn page_credits(
                     .ok()
                     .filter(|value| value.is_finite())?;
                 let area = if y < height / 2.0 { "foot" } else { "head" };
-                (area != mujson_core::default_page_text_area(role)).then(|| area.into())
+                (area != mujson_core::interop::default_page_text_area(role)).then(|| area.into())
             });
             let alignment = first
                 .attribute("halign")
@@ -472,7 +472,7 @@ pub(super) fn append(
 ) {
     let mut start = 0;
     for (offset, character) in raw.char_indices() {
-        if let Some(glyph) = mujson_core::printed_glyph_at(character) {
+        if let Some(glyph) = mujson_core::interop::printed_glyph_at(character) {
             text.push_text(&raw[start..offset], emphasis);
             text.push_glyph(glyph);
             start = offset + character.len_utf8();

@@ -6,8 +6,9 @@ checked **MuJSON** scores (format version 0, a draft).
 The crate is a library and a command-line program. It builds a MuJSON document
 from the source and checks it with [`mujson-core`](../mujson-core), so every
 imported score is a valid MuJSON score. It keeps the written content and the
-presentation values the source chose to write, leaves out values the MuJSON
-rules derive anyway, and reports what it had to interpret.
+presentation values the source chose to write, and reports what it had to
+interpret. With `--drop-derived` it leaves out the values that the MuJSON rules
+give anyway.
 
 ## Scope and limits
 
@@ -49,7 +50,8 @@ mujson-core = { git = "https://github.com/mujson/mujson-rs" }
 ## Command line
 
 ```text
-mujson-import FILE [-o OUT] [OPTION VALUE]...
+mujson-import FILE [-o OUT] [OPTION]...
+mujson-import --version
 ```
 
 FILE comes first. The canonical MuJSON score goes to stdout, or to OUT with
@@ -67,6 +69,7 @@ SEVERITY CODE POINTER KIND        notices of the MuJSON checker
 | `--analysis-labels` | `drop`, `text` | `drop` | Harmonic analysis labels (`<function>`, `<numeral>`): leave out (reported) or keep as harmony text. |
 | `--source-without-beams` | `literal`, `derive` | `literal` | A source that writes no beams at all: import it unbeamed, or derive the beams. |
 | `--page-texts-from-metadata` | `yes`, `no` | `yes` | Make page texts (title, composer, …) from the metadata when the source has no credits. |
+| `--drop-derived` | none | off | Leave out the values the source writes and the rules give anyway, such as most stem directions, beams and sides of marks, and the names made only for them. Their number goes to stderr. The value of every field stays the same, but follows the rules when the notes are edited later. Every list of passes (`times`) and the `of` beside it stay, since they choose what is played. |
 
 | Exit status | Meaning |
 | --- | --- |
@@ -76,7 +79,9 @@ SEVERITY CODE POINTER KIND        notices of the MuJSON checker
 | 4 | Input or output error (for example OUT already exists). |
 | 64 | Usage error. |
 
-`mujson-import --help` prints the same summary.
+`mujson-import --help` prints the same summary, and `--version` (or `-V`) the
+version of the program and of the format, such as
+`mujson-import 0.1.0 (MuJSON format version 0)`.
 
 ### Example
 
@@ -175,7 +180,9 @@ Results:
   with the archive member) and they carry a line and column when known. Codes
   are in `mujson_import::codes`; [CODES.md](CODES.md) gives the severity and
   condition of each.
-- `Imported::core_notices` — notices of `mujson-core` about the built document.
+- `Imported::core_notices` — notices of `mujson-core` about `Imported::score`;
+  their pointers lead into it.
+- `Imported::dropped_values` — how many values that option left out.
 - `ImportError::diagnostics` (on refusal) — the refusal first (severity
   `error`), then any source notices found before it. A refusal of the built
   document has origin `imported_mujson` and a JSON pointer into it.

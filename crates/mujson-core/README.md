@@ -23,6 +23,10 @@ of format version 0, a draft, and of the 61 rules of `standard/1`.
 - **Write** — `write(&Score)` produces the canonical bytes: one field order, one
   spelling per value, fixed defaults omitted. Formatting is idempotent:
   `write(read(write(x)))` equals `write(x)`.
+- **Leave out derived values** — `drop_derived(&Score)` leaves out the written
+  values that the rules give anyway. The value of every field, the result of
+  every rule and the readings stay the same. Lists of passes (`times`) and a few
+  others stay as written; the documentation of the function names them.
 - **Routes** — `Score::routes()` and `Score::readings()` expose the repeats,
   endings, jumps and choice points and the readings through them.
 

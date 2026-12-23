@@ -385,7 +385,7 @@ pub(super) fn routed_ties(
     origins: &crate::score::source::Origins,
     out: &mut Vec<Diagnostic>,
 ) {
-    for gap in score.tie_gaps() {
+    for gap in mujson_core::interop::tie_gaps(score) {
         let (code, reason) = if gap.release < gap.continuation {
             (
                 HELD_SOUND_TIE,

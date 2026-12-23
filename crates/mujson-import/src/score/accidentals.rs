@@ -32,7 +32,7 @@ struct Lane {
 // Claims use the order of emitted units, excluding tuplets and spaces. This also
 // addresses anonymous or duplicate-pitch heads without adding any score IDs.
 #[derive(Default)]
-pub(super) struct Claims(BTreeMap<(usize, String), Lane>);
+pub(crate) struct Claims(BTreeMap<(usize, String), Lane>);
 
 impl Claims {
     pub(super) fn observe(
@@ -122,7 +122,7 @@ impl Claims {
         Ok(())
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         self,
         read: Read,
         source: &names::SourceNames<'_>,

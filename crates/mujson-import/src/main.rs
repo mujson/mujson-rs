@@ -19,13 +19,14 @@ const USAGE: &str = "usage: mujson-import FILE [-o OUT]
   --voice-home-staff first|majority
   --analysis-labels drop|text
   --source-without-beams literal|derive
-  --page-texts-from-metadata yes|no";
+  --page-texts-from-metadata yes|no
+  --drop-derived";
 
 const HELP: &str = "\
 mujson-import: convert MusicXML (.musicxml, .xml) or compressed MusicXML (.mxl)
 into a canonical MuJSON score (format version 0).
 
-usage: mujson-import FILE [-o OUT] [OPTION VALUE]...
+usage: mujson-import FILE [-o OUT] [OPTION]...
 
 FILE comes first. The score is written to stdout, or to OUT with -o OUT (OUT
 must not exist). Findings go to stderr, one line each:
@@ -34,7 +35,7 @@ must not exist). Findings go to stderr, one line each:
   SEVERITY CODE POINTER KIND       (notices of the MuJSON checker)
 SEVERITY is error, warning or info.
 
-options (each at most once):
+options (each at most once; the last two stand alone):
   --voice-home-staff first|majority      staff of a voice whose notes are on
                                          several staves (default majority)
   --analysis-labels drop|text            harmonic analysis labels such as Roman
@@ -43,6 +44,15 @@ options (each at most once):
                                          (default literal)
   --page-texts-from-metadata yes|no      page texts from metadata when the source
                                          has no credits (default yes)
+  --drop-derived                         leave out what the source writes and the
+                                         rules of MuJSON give anyway, such as most
+                                         stem directions, beams and sides of marks;
+                                         their number goes to stderr; every list of
+                                         passes (`times`) and the `of` beside it stay
+
+  -h, --help                             print this text
+  -V, --version                          print the version of the program and of the
+                                         format
 
 exit status:
   0   imported
@@ -67,17 +77,21 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         options: ImportOptions::default(),
     };
     let mut seen = BTreeSet::new();
-    let mut pairs = flags.chunks_exact(2);
-    for pair in &mut pairs {
-        let [flag, argument] = pair else {
-            unreachable!("flag and argument");
-        };
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
         let flag = flag
             .to_str()
             .ok_or_else(|| format!("Invalid option {flag:?}"))?;
         if !seen.insert(flag) {
             return Err(format!("Duplicate option {flag}"));
         }
+        if flag == "--drop-derived" {
+            command.options.drop_derived = true;
+            continue;
+        }
+        let argument = flags
+            .next()
+            .ok_or_else(|| format!("Option {flag:?} requires an argument\n{USAGE}"))?;
         let value = argument.to_str();
         match (flag, value) {
             ("-o", _) => command.output = Some(argument.into()),
@@ -111,9 +125,6 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 ))
             }
         }
-    }
-    if let Some(flag) = pairs.remainder().first() {
-        return Err(format!("Option {flag:?} requires an argument\n{USAGE}"));
     }
     Ok(command)
 }
@@ -170,6 +181,9 @@ fn run(command: Command) -> io::Result<u8> {
             notice.kind
         );
     }
+    if command.options.drop_derived {
+        eprintln!("{} derived values left out", result.dropped_values);
+    }
     let bytes = mujson_core::write(&result.score);
     if let Some(path) = command.output {
         let mut file = File::options().write(true).create_new(true).open(path)?;
@@ -185,6 +199,14 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [option] if option == "-h" || option == "--help") {
         println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [option] if option == "-V" || option == "--version") {
+        println!(
+            "mujson-import {} (MuJSON format version {})",
+            env!("CARGO_PKG_VERSION"),
+            mujson_core::FORMAT_VERSION
+        );
         return ExitCode::SUCCESS;
     }
     let command = match parse(&args) {

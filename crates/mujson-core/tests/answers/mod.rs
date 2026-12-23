@@ -71,9 +71,6 @@ fn public(rule: &str, value: &Value) -> Value {
     };
     let rank = |value: &Value| json!({"rank": value[0], "voices": value[1]});
     match rule {
-        "part_notation_policy" => {
-            json!({"stem_policy": value["stem"], "beam_policy": value["beam"]})
-        }
         "voice_rank" | "overlap_voice_rank" if !value.is_null() => rank(value),
         "voice_side" => value
             .as_str()

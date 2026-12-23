@@ -302,7 +302,7 @@ record!(
     staff: String => Ref(STAFF);
     after_graces [default]: Option<bool> => Default("false");
     /// The printed label; omitted, that of `sign`; empty, none.
-    text [default]: Option<String> => Print(true, Auto::Omit, TEXT);
+    text [default]: Option<String> => Print(true, Auto::Omit, TEXT), Stated;
 });
 record!(
     /// A position line: a line at a place of the score, printed only.
@@ -402,7 +402,7 @@ record!(
     /// The first and last measure under the bracket.
     measures: [String; 2] => Range(INVALID_ROUTE_ENDING);
     /// The printed label; omitted, the pass numbers.
-    text [default]: Option<String> => Print(false, Auto::Omit, TEXT);
+    text [default]: Option<String> => Print(false, Auto::Omit, TEXT), Stated;
     /// The passes on which the ending is taken.
     times: Vec<u32> => Times(ROUTE);
 });
@@ -437,7 +437,7 @@ record!(
     /// The global cut where the jump leaves, such as `m8@end`.
     at: String => SPAN_P;
     /// The printed words or sign; omitted, `D.C.` for `start` and `Fine` for `end`.
-    text [default]: Option<String> => Print(false, Auto::Allow, TEXT);
+    text [default]: Option<String> => Print(false, Auto::Allow, TEXT), Stated;
     /// The arrivals at `at` on which the jump is taken, counted from 1.
     times [default]: Option<Vec<u32>> => Times(ROUTE), Default("[1]");
     /// Whether repeats are played again after the return (`con`) or once (`senza`).
