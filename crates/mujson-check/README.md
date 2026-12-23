@@ -7,17 +7,17 @@ Command-line checker and canonical formatter for **MuJSON** score files
 prints exactly the diagnostics and notices the core reports, and `format`
 writes the core's canonical bytes.
 
-## Install from source
+## Install
 
-The program is not yet published on crates.io. It needs Rust 1.85 or later.
-From the root of a clone of the repository:
+With Rust 1.85 or later:
 
 ```console
-$ cargo install --locked --path crates/mujson-check
+$ cargo install --locked mujson-check
 ```
 
-or build it in place with `cargo build --release -p mujson-check` (the binary
-is `target/release/mujson-check`).
+The [releases](https://github.com/mujson/mujson-rs/releases) have the program
+ready built for Windows, macOS and Linux. In a clone of the repository,
+`cargo build --release -p mujson-check` builds `target/release/mujson-check`.
 
 ## Usage
 

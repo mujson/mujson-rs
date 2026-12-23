@@ -18,20 +18,21 @@ Programs and libraries in Rust for [MuJSON](https://github.com/mujson/spec), an 
 | [mujson-check](crates/mujson-check) | The command `mujson-check`: checks a file, and writes it in canonical form. |
 | [mujson-import](crates/mujson-import) | The command and library `mujson-import`: turns MusicXML (`.musicxml`, `.xml`, `.mxl`) into MuJSON. |
 
-**Status.** They read and write format version 0 only, [a draft](https://github.com/mujson/spec#status): it may change without a new number, and later programs need not read it. Keep the MusicXML or other source of a score that you want to keep. The interfaces may change too. The crates are not on crates.io yet.
+**Status.** They read and write format version 0 only, [a draft](https://github.com/mujson/spec#status): it may change without a new number, and later programs need not read it. Keep the MusicXML or other source of a score that you want to keep. The interfaces may change too.
 
 ## Install
 
 With Rust 1.85 or later:
 
 ```console
-$ git clone https://github.com/mujson/mujson-rs
-$ cd mujson-rs
-$ cargo install --locked --path crates/mujson-check
-$ cargo install --locked --path crates/mujson-import
+$ cargo install --locked mujson-check mujson-import
 ```
 
+Without Rust, take the archive for your system from the [releases](https://github.com/mujson/mujson-rs/releases): Windows, macOS and Linux. It contains both programs. The programs are not signed, so Windows and macOS may warn when you first start them.
+
 ## On the command line
+
+The examples use files of this repository.
 
 ```console
 $ mujson-import crates/mujson-import/examples/data/scale.musicxml -o scale.mujson
@@ -49,7 +50,7 @@ error INVALID_ANCHOR_EVENT /music/spans/slur/0/from Name "n1" must identify a pe
 
 ```toml
 [dependencies]
-mujson-core = { git = "https://github.com/mujson/mujson-rs" }
+mujson-core = "0.1"
 ```
 
 ```rust

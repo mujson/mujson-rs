@@ -30,21 +30,22 @@ give anyway.
   notes. Exceeding a limit refuses the source with `XML_RESOURCE_LIMIT`,
   `MXL_RESOURCE_LIMIT` or `RESOURCE_LIMIT`.
 
-## Install from source
+## Install
 
-Not yet published on crates.io; needs Rust 1.85 or later. From the root of a
-clone of the repository:
+With Rust 1.85 or later:
 
 ```console
-$ cargo install --locked --path crates/mujson-import
+$ cargo install --locked mujson-import
 ```
 
-or build in place with `cargo build --release -p mujson-import`. As a library:
+The [releases](https://github.com/mujson/mujson-rs/releases) have the program
+ready built for Windows, macOS and Linux. In a clone of the repository,
+`cargo build --release -p mujson-import` builds it. As a library:
 
 ```toml
 [dependencies]
-mujson-import = { git = "https://github.com/mujson/mujson-rs" }
-mujson-core = { git = "https://github.com/mujson/mujson-rs" }
+mujson-import = "0.1"
+mujson-core = "0.1"
 ```
 
 ## Command line

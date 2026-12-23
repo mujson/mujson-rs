@@ -38,14 +38,14 @@ MusicXML), engrave or lay out pages, play or interpret music, or read the
 separate performance and accompaniment files that refer to a score. A `Score`
 cannot be edited: change the `Document` and check it again.
 
-## Install from source
+## Install
 
-The crate is not yet published on crates.io. It needs Rust 1.85 or later and
-depends only on `serde` and `serde_json`. Use it as a git dependency:
+The crate needs Rust 1.85 or later and depends only on `serde` and
+`serde_json`.
 
 ```toml
 [dependencies]
-mujson-core = { git = "https://github.com/mujson/mujson-rs" }
+mujson-core = "0.1"
 ```
 
 ## Library usage

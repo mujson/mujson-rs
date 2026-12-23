@@ -57,6 +57,6 @@ jobs:
       - run: |
           cd dist
           sha256sum mujson-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "The programs mujson-check and mujson-import. SHA256SUMS has the checksums of the archives." *
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "The programs mujson-check and mujson-import for MuJSON format version 0, a draft. They are not signed, so Windows and macOS may warn when you first start them. SHA256SUMS has the checksums of the archives." *
         env:
           GH_TOKEN: ${{ github.token }}
