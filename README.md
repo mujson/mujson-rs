@@ -1,4 +1,14 @@
-# mujson-rs
+<h1>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/images/mujson-dark.svg">
+  <img src=".github/images/mujson-light.svg" alt="MuJSON" width="220">
+</picture> in Rust
+</h1>
+
+[![Check](https://github.com/mujson/mujson-rs/actions/workflows/check.yml/badge.svg)](https://github.com/mujson/mujson-rs/actions/workflows/check.yml)
+[![Format version: 0, draft](https://img.shields.io/badge/format-version_0_(draft)-8e2a2a)](https://github.com/mujson/spec)
+[![Rust 1.85 or later](https://img.shields.io/badge/rust-1.85+-555)](#install)
+[![Licence: MIT or Apache-2.0](https://img.shields.io/badge/licence-MIT_or_Apache--2.0-555)](#licence)
 
 Programs and libraries in Rust for [MuJSON](https://github.com/mujson/spec), an open format for music scores based on JSON. This is the reference implementation of the format.
 
