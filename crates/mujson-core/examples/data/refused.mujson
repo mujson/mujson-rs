@@ -1,0 +1,11 @@
+{
+  "format_version": 0,
+  "derivation_rules": "standard/1",
+  "music": {
+    "parts": [{"id": "p", "staves": [{"id": "s"}], "voices": [{"id": "v", "staff": "s"}]}],
+    "measures": [
+      {"id": "m1", "time": "3/4", "voices": {"v": [{"note": "G4", "type": "2"}]}}
+    ],
+    "spans": {"slur": [{"from": "n1", "to": "n2"}]}
+  }
+}

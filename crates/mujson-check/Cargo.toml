@@ -1,0 +1,18 @@
+[package]
+name = "mujson-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Command-line checker and canonical formatter for MuJSON music score files"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mujson/mujson-rs"
+readme = "README.md"
+keywords = ["music", "notation", "mujson", "validator", "formatter"]
+categories = ["command-line-utilities", "multimedia"]
+# Not yet on crates.io.
+publish = false
+
+[dependencies]
+mujson-core = { version = "0.1.0", path = "../mujson-core" }
+# preserve_order: the --json output keeps the field order of the core types.
+serde_json = { version = "1.0", features = ["preserve_order"] }

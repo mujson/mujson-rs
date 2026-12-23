@@ -1,0 +1,77 @@
+# mujson-rs
+
+Programs and libraries in Rust for [MuJSON](https://github.com/mujson/spec), an open format for music scores based on JSON. This is the reference implementation of the format.
+
+| Crate | What it is |
+| --- | --- |
+| [mujson-core](crates/mujson-core) | The library: reads and checks a score, derives the values that the file leaves out, walks through its repeats and jumps, and writes the canonical file. |
+| [mujson-check](crates/mujson-check) | The command `mujson-check`: checks a file, and writes it in canonical form. |
+| [mujson-import](crates/mujson-import) | The command and library `mujson-import`: turns MusicXML (`.musicxml`, `.xml`, `.mxl`) into MuJSON. |
+
+**Status.** They read and write format version 0 only, [a draft](https://github.com/mujson/spec#status): it may change without a new number, and later programs need not read it. Keep the MusicXML or other source of a score that you want to keep. The interfaces may change too. The crates are not on crates.io yet.
+
+## Install
+
+With Rust 1.85 or later:
+
+```console
+$ git clone https://github.com/mujson/mujson-rs
+$ cd mujson-rs
+$ cargo install --locked --path crates/mujson-check
+$ cargo install --locked --path crates/mujson-import
+```
+
+## On the command line
+
+```console
+$ mujson-import crates/mujson-import/examples/data/scale.musicxml -o scale.mujson
+info DEFAULTED_VOICE 7:3 Missing voice labels use voice 1.
+info DEFAULTED_STAFF 7:3 Missing staff labels or staff count use staff 1.
+$ mujson-check check scale.mujson
+canonical
+$ mujson-check check crates/mujson-core/examples/data/refused.mujson
+error INVALID_ANCHOR_EVENT /music/spans/slur/0/from Name "n1" must identify a permitted record here
+```
+
+`mujson-check format FILE` prints the canonical form. Both commands have `--help`, and their READMEs describe every option, the exit statuses and the output for programs.
+
+## In a program
+
+```toml
+[dependencies]
+mujson-core = { git = "https://github.com/mujson/mujson-rs" }
+```
+
+```rust
+let bytes = std::fs::read("scale.mujson")?;
+let score = mujson_core::read(&bytes)?.score;
+for number in score.derive(mujson_core::DerivationRule::MeasureNumber) {
+    println!("{} is measure {}", number.address.pointer, number.value);
+}
+std::fs::write("scale.mujson", mujson_core::write(&score))?;
+```
+
+The error of `read` lists what is wrong, with a code and the place in the file.
+
+## Limits
+
+- The programs do not draw or play music, and do not edit scores. `mujson-core` gives what a program needs for that: the values of all rules, and the order of play.
+- The importer reads MusicXML only. It refuses a source that is invalid or uses something that MuJSON cannot write, and says where; it does not guess. It leaves out exact positions, page breaks and playback data.
+- Files are limited to 64 MiB. The READMEs of the crates list the other limits.
+
+## Development
+
+The specification, with its conformance tests and schema, is the submodule `spec`:
+
+```console
+$ git submodule update --init
+$ cargo test
+```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) describes the other checks and the tools in `tools/`.
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. `mujson-core` contains a table of glyph names from SMuFL and the font Bravura, which keep [licences of their own](crates/mujson-core/README.md#third-party-data). The submodule `spec` has [its own licences](https://github.com/mujson/spec#licences).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

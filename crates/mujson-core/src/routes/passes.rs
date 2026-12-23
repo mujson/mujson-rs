@@ -1,0 +1,418 @@
+use super::*;
+use crate::budget::Findings;
+use crate::codes::*;
+use crate::semantic::lyrics;
+use crate::{input::child, ItemIndex, VoiceIndex};
+
+impl RouteModel {
+    pub(super) fn check_times(
+        &mut self,
+        document: &crate::Document,
+        ctx: &mut Context<'_>,
+    ) -> Result<()> {
+        let mut notices = Findings::default();
+        let mut diagnostics = Findings::default();
+        let index = &ctx.index;
+        for (measure, voice, item) in items(index) {
+            let row = document
+                .rhythm_at(&item.pointer)
+                .expect("indexed rhythmic item");
+            let (times, of) = row.passes();
+            let Some(times) = times else { continue };
+            let at = RouteCut {
+                measure,
+                offset: item.onset,
+            };
+            if self.ossias.restricts_times(voice, at, index) {
+                diagnostics.push(Diagnostic::error(
+                    OSSIA_TIMES_NOT_ALLOWED,
+                    &child(item.pointer.as_str(), "times"),
+                    "Choice and decoration items cannot carry times",
+                ));
+            }
+            let owner = self.owner_of(of, at, index);
+            if of.is_some() && owner.is_none() {
+                diagnostics.push(Diagnostic::error(
+                    INVALID_NOTE_REPEAT_OWNER,
+                    &child(item.pointer.as_str(), "of"),
+                    "of must identify a repeat containing this item",
+                ));
+                continue;
+            }
+            let reachable = self.reachable_passes(at, owner, true);
+            let selected: Numbers = times.iter().copied().collect();
+            let representative = item.representative.and_then(|i| item.heads.get(i));
+            let (pointer, name) = representative.map_or_else(
+                || (item.pointer.as_str().to_owned(), None),
+                |head| {
+                    (
+                        head.pointer.clone(),
+                        row.head(head.position.head.unwrap())
+                            .and_then(|head| head.id.map(str::to_owned)),
+                    )
+                },
+            );
+            if !selected.is_subset(&reachable) {
+                notices.push((
+                    NOTE_TIMES_EXCEED_ROUTE,
+                    "note_times_exceed_route",
+                    pointer,
+                    measure,
+                    name,
+                ));
+            }
+            self.item_passes.insert(
+                item.pointer.clone(),
+                super::readings::ItemPasses {
+                    owner,
+                    times: selected,
+                },
+            );
+        }
+        for (i, tremolo) in document
+            .music
+            .spans
+            .iter()
+            .flat_map(|spans| spans.tremolo.iter().flatten())
+            .enumerate()
+        {
+            if tremolo.to.as_deref().is_some_and(|to| {
+                [tremolo.from.as_str(), to].into_iter().any(|name| {
+                    let Some(at) = index.written_position(name) else {
+                        return false;
+                    };
+                    let Some(voice) = index.measures()[at.measure]
+                        .voices
+                        .iter()
+                        .find(|voice| Some(index.rank(&voice.name)) == at.voice)
+                    else {
+                        return false;
+                    };
+                    voice
+                        .items
+                        .get(at.item.unwrap_or(usize::MAX))
+                        .is_some_and(|item| self.item_passes.contains_key(&item.pointer))
+                })
+            }) {
+                diagnostics.push(Diagnostic::error(
+                    INVALID_MEASURED_TREMOLO,
+                    &child("/music/spans/tremolo", i),
+                    "A two-chord tremolo cannot use pass-selected members",
+                ));
+            }
+        }
+        // A jump is reported when, on one of its written arrival numbers, no
+        // reading takes it: the arrival is not reached, or an earlier jump at
+        // the same cut is taken on it.
+        for (i, jump) in self.jumps.iter().enumerate() {
+            let arrivals: Numbers = self
+                .readings()
+                .flat_map(|reading| &reading.jump_arrivals[i])
+                .copied()
+                .collect();
+            if !jump.times.is_subset(&arrivals) {
+                notices.push((
+                    UNREACHABLE_JUMP_POINT,
+                    "jump_times_exceed_route",
+                    jump.pointer.clone(),
+                    jump.from.measure,
+                    jump.id.clone(),
+                ));
+            }
+        }
+        for omission in &self.omissions {
+            if omission.times.as_ref().is_some_and(|times| {
+                !times.is_subset(&self.reachable_passes(
+                    omission.from.incoming(index),
+                    omission.repeat,
+                    true,
+                ))
+            }) {
+                notices.push((
+                    OMISSION_TIMES_EXCEED_ROUTE,
+                    "omission_times_exceed_route",
+                    omission.pointer.clone(),
+                    omission.from.measure,
+                    omission.id.clone(),
+                ));
+            }
+        }
+        for (measure, bar) in document.music.measures.iter().enumerate() {
+            for row in bar
+                .directions
+                .iter()
+                .flat_map(crate::schema::Directions::records)
+            {
+                let at = index.cut_in_measure(measure, row.at);
+                let path = format!(
+                    "/music/measures/{measure}/directions/{}/{}",
+                    row.kind, row.row
+                );
+                self.check_owner_of(
+                    row.of,
+                    at,
+                    index,
+                    INVALID_DIRECTION_PASSES,
+                    &path,
+                    &mut diagnostics,
+                );
+                if let Some(times) = row.times {
+                    let owner = self.owner_of(row.of, at, index);
+                    if (row.of.is_none() || owner.is_some())
+                        && !times
+                            .iter()
+                            .all(|pass| self.reachable_passes(at, owner, false).contains(pass))
+                    {
+                        notices.push((
+                            DIRECTION_TIMES_EXCEED_ROUTE,
+                            "direction_times_exceed_route",
+                            path,
+                            measure,
+                            row.id.map(str::to_owned),
+                        ));
+                    }
+                }
+            }
+        }
+        for (i, row) in document
+            .music
+            .spans
+            .iter()
+            .flat_map(|spans| spans.hairpin.iter().flatten())
+            .enumerate()
+        {
+            let at: RouteCut = index.cut(&row.from).unwrap().into();
+            let path = child("/music/spans/hairpin", i);
+            self.check_owner_of(
+                row.of.as_ref(),
+                at,
+                index,
+                INVALID_HAIRPIN_TIMES,
+                &path,
+                &mut diagnostics,
+            );
+            if let Some(times) = &row.times {
+                let owner = self.owner_of(row.of.as_ref(), at, index);
+                let reachable = self.reachable_passes(at, owner, false);
+                if (row.of.is_none() || owner.is_some())
+                    && !times.iter().all(|pass| reachable.contains(pass))
+                {
+                    notices.push((
+                        DIRECTION_TIMES_EXCEED_ROUTE,
+                        "direction_times_exceed_route",
+                        path,
+                        at.measure,
+                        row.id.clone(),
+                    ));
+                }
+            }
+        }
+        for (code, kind, pointer, measure, name) in notices.finish()? {
+            warning(ctx, code, kind, &pointer, measure, name);
+        }
+        ctx.diagnostics.append(diagnostics);
+        Ok(())
+    }
+
+    /// The route of every combination of route choices, the printed one
+    /// first. Content choices do not change routes, so these reach every pass
+    /// that any reading reaches (choices, Section 1.2).
+    pub(crate) fn readings(&self) -> impl Iterator<Item = &Reading> {
+        std::iter::once(&self.default).chain(self.alternatives.iter().map(|(_, r)| r))
+    }
+
+    /// The passes (of `owner`, or visit ordinals) on which some reading reaches
+    /// the cut; `onset` as in [`Visit::reaches`].
+    pub(crate) fn reachable_passes(
+        &self,
+        at: RouteCut,
+        owner: Option<usize>,
+        onset: bool,
+    ) -> Numbers {
+        self.readings()
+            .flat_map(|reading| reading.reachable_passes(at, owner, onset))
+            .collect()
+    }
+
+    pub(crate) fn check_owner_of(
+        &self,
+        of: Option<&[String; 2]>,
+        at: RouteCut,
+        index: &Index,
+        code: &'static str,
+        path: &str,
+        out: &mut Findings<Diagnostic>,
+    ) {
+        if of.is_some() && self.owner_of(of, at, index).is_none() {
+            Self::owner_error(code, path, out);
+        }
+    }
+
+    fn owner_error(code: &'static str, path: &str, out: &mut Findings<Diagnostic>) {
+        let error = Diagnostic::error(
+            code,
+            &child(path, "of"),
+            "The repeat does not contain this cut",
+        );
+        if !out.iter().any(|existing| existing == &error) {
+            out.push(error);
+        }
+    }
+}
+
+pub(crate) fn items(index: &Index) -> impl Iterator<Item = (usize, &VoiceIndex, &ItemIndex)> {
+    index
+        .measures()
+        .iter()
+        .enumerate()
+        .flat_map(|(measure, bar)| {
+            bar.voices.iter().flat_map(move |voice| {
+                voice
+                    .items
+                    .iter()
+                    .filter(|item| item.grace.is_none() && !item.heads.is_empty())
+                    .map(move |item| (measure, voice, item))
+            })
+        })
+}
+
+/// A lyric line that can be sung, with the measures of its range.
+pub(crate) struct SungLine<'a> {
+    pub(crate) record: &'a crate::schema::LyricLine,
+    /// The position of the line in the list of its part, from 1.
+    pub(crate) position: usize,
+    first: usize,
+    last: usize,
+    pub(crate) group: usize,
+    /// The number of the line in its group.
+    number: u32,
+    pub(crate) role: LineRole,
+    pub(crate) path: String,
+    /// The measures in which a syllable of the line begins.
+    pub(crate) worded: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum LineRole {
+    /// It uses its default round beside another such line of its group.
+    Verse,
+    /// It uses its default round and stands beside no other such line.
+    Alone,
+    /// It has passes of its own.
+    Refrain,
+}
+
+impl SungLine<'_> {
+    fn meets(&self, other: &Self) -> bool {
+        self.first <= other.last && other.first <= self.last
+    }
+}
+
+/// The lyric lines and their roles in a strophic repeat (core, Section 13.5).
+pub(crate) fn sung_lines<'a>(document: &'a crate::Document, index: &Index) -> Vec<SungLine<'a>> {
+    // The passes are not known before the repeat: a later syllable in the voice
+    // ends an extender whatever its passes.
+    let extents = lyrics::extents(document, index, |_, _, _| lyrics::Passes::Every);
+    let numbers = lyrics::Rounds::new(document, index, &vec![vec![]; index.measures().len()]);
+    let mut groups = BTreeMap::new();
+    let mut lines = Vec::new();
+    for (part, i, line) in document.lyric_records() {
+        let path = child(&child("/lyrics", part), i);
+        let worded: BTreeSet<_> = lyrics::singable(line, index)
+            .map(|note| note.cut().measure)
+            .collect();
+        let mut measures = worded.clone();
+        measures.extend(lyrics::extender_measures(&extents, &path));
+        let range = measures.first().copied().zip(measures.last().copied());
+        let Some(((first, last), number)) = range.zip(numbers.number(part, i)) else {
+            continue;
+        };
+        let next = groups.len();
+        let group = *groups.entry(lyrics::group(part, line)).or_insert(next);
+        let default = line.times.as_ref().is_none_or(|times| *times == [number]);
+        let role = if default && line.of.is_none() {
+            LineRole::Alone
+        } else {
+            LineRole::Refrain
+        };
+        lines.push(SungLine {
+            record: line,
+            position: i + 1,
+            first,
+            last,
+            group,
+            number,
+            role,
+            path,
+            worded,
+        });
+    }
+    // A line is a verse only beside another one of its group.
+    let beside = |a: &SungLine<'_>| {
+        a.role != LineRole::Refrain
+            && lines.iter().any(|b| {
+                b.role != LineRole::Refrain
+                    && b.group == a.group
+                    && b.number != a.number
+                    && a.meets(b)
+            })
+    };
+    let beside: Vec<_> = lines.iter().map(beside).collect();
+    for (line, _) in lines.iter_mut().zip(beside).filter(|(_, beside)| *beside) {
+        line.role = LineRole::Verse;
+    }
+    lines
+}
+
+/// Rule `strophic_repeat` (core, Section 13.5).
+pub(super) fn strophic(document: &crate::Document, index: &Index) -> Result<Option<Repeat>> {
+    if document.music.routes.as_ref().is_some_and(|routes| {
+        routes.repeat.as_ref().is_some_and(|rows| !rows.is_empty())
+            || routes.target.as_ref().is_some_and(|rows| !rows.is_empty())
+            || routes.jump.as_ref().is_some_and(|rows| !rows.is_empty())
+    }) {
+        return Ok(None);
+    }
+    let lines = sung_lines(document, index);
+    let role = |role| lines.iter().filter(move |line| line.role == role);
+    let mut verses: Vec<_> = role(LineRole::Verse).collect();
+    verses.sort_by_key(|verse| (verse.first, verse.group));
+    let Some((first, mut last)) = verses.first().map(|verse| (verse.first, verse.last)) else {
+        return Ok(None);
+    };
+    let mut proposals = BTreeMap::new();
+    for verse in &verses {
+        if verse.first > last {
+            return Err(Diagnostic::error(
+                INCONSISTENT_STROPHIC_PASSES,
+                &verse.path,
+                "Disjoint strophic sections",
+            ));
+        }
+        last = last.max(verse.last);
+        let number = proposals.entry(verse.group).or_insert(verse.number);
+        *number = verse.number.max(*number);
+    }
+    let rounds = proposals[&verses[0].group];
+    if let Some(verse) = verses.iter().find(|row| proposals[&row.group] != rounds) {
+        return Err(Diagnostic::error(
+            INCONSISTENT_STROPHIC_PASSES,
+            &verse.path,
+            "Language groups propose different strophic repeat counts",
+        ));
+    }
+    let refrains = role(LineRole::Refrain).filter(|row| proposals.contains_key(&row.group));
+    let (first, last) = refrains.fold((first, last), |(first, last), row| {
+        (first.min(row.first), last.max(row.last))
+    });
+    Ok(Some(Repeat {
+        first,
+        last,
+        rounds,
+        kind: RepeatKind::Fixed,
+        endings: vec![],
+        print_start: default_repeat_print_start(first),
+        id: None,
+        pointer: String::new(),
+    }))
+}

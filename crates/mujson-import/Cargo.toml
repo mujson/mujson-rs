@@ -1,0 +1,22 @@
+[package]
+name = "mujson-import"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Import MusicXML and MXL files into checked MuJSON music scores"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mujson/mujson-rs"
+readme = "README.md"
+keywords = ["music", "musicxml", "notation", "mujson", "converter"]
+categories = ["parser-implementations", "encoding", "multimedia", "command-line-utilities"]
+# Not yet on crates.io.
+publish = false
+
+[dependencies]
+mujson-core = { version = "0.1.0", path = "../mujson-core" }
+roxmltree = "=0.21.1"
+xmlparser = "=0.13.6"
+rc-zip-sync = { version = "=4.4.2", default-features = false, features = ["deflate"] }
+# The ZIP reader exposes its checked local-header parser and checksum.
+winnow = "=0.5.40"
+crc32fast = "=1.5.0"

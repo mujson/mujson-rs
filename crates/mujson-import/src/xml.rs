@@ -1,0 +1,373 @@
+use crate::codes::*;
+use crate::{ImportError, MAX_XML_BYTES};
+use mujson_core::{Diagnostic, Rational, Severity};
+use roxmltree::{Document, Node, ParsingOptions};
+
+pub(crate) type Result<T> = std::result::Result<T, ImportError>;
+
+pub(crate) fn failure(
+    code: &'static str,
+    location: Option<(usize, usize)>,
+    message: impl Into<String>,
+) -> ImportError {
+    ImportError {
+        diagnostics: vec![Diagnostic {
+            origin: mujson_core::DiagnosticOrigin::MusicXml,
+            code,
+            severity: Severity::Error,
+            pointer: String::new(),
+            message: message.into(),
+            location,
+        }],
+    }
+}
+
+pub(crate) fn location(node: Node<'_, '_>) -> (usize, usize) {
+    location_at(node, node.range().start)
+}
+
+pub(crate) fn location_at(node: Node<'_, '_>, offset: usize) -> (usize, usize) {
+    let pos = node.document().text_pos_at(offset);
+    (pos.row as usize, pos.col as usize)
+}
+
+pub(crate) fn at(
+    node: Node<'_, '_>,
+    code: &'static str,
+    message: impl Into<String>,
+) -> ImportError {
+    failure(code, Some(location(node)), message)
+}
+
+pub(crate) fn vocabulary<T: std::str::FromStr>(
+    node: Node<'_, '_>,
+    raw: &str,
+    code: &'static str,
+) -> Result<T> {
+    raw.parse()
+        .map_err(|_| at(node, code, "Value is outside the permitted vocabulary"))
+}
+
+pub(crate) fn notice(
+    node: Node<'_, '_>,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic {
+        origin: mujson_core::DiagnosticOrigin::MusicXml,
+        code,
+        severity: Severity::Info,
+        pointer: String::new(),
+        message: message.into(),
+        location: Some(location(node)),
+    }
+}
+
+pub(crate) fn parse(text: &str) -> Result<(Document<'_>, Option<&str>)> {
+    parse_context(text, MAX_XML_BYTES, 4_000_000, true)
+}
+
+pub(crate) fn parse_bounded(
+    text: &str,
+    byte_limit: usize,
+    node_limit: u32,
+) -> Result<Document<'_>> {
+    Ok(parse_context(text, byte_limit, node_limit, false)?.0)
+}
+
+fn parse_context(
+    text: &str,
+    byte_limit: usize,
+    node_limit: u32,
+    music: bool,
+) -> Result<(Document<'_>, Option<&str>)> {
+    let resource = if music {
+        XML_RESOURCE_LIMIT
+    } else {
+        MXL_RESOURCE_LIMIT
+    };
+    if text.len() > byte_limit {
+        return Err(failure(resource, None, "XML exceeds the byte budget"));
+    }
+    let declaration = crate::declaration::qualify(text, music)?;
+    let document = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            allow_dtd: declaration.is_some(),
+            nodes_limit: node_limit,
+            ..ParsingOptions::default()
+        },
+    )
+    .map_err(|error| {
+        let code = match error {
+            roxmltree::Error::NodesLimitReached
+            | roxmltree::Error::AttributesLimitReached
+            | roxmltree::Error::NamespacesLimitReached => resource,
+            _ => INVALID_XML,
+        };
+        let pos = error.pos();
+        failure(
+            code,
+            Some((pos.row as usize, pos.col as usize)),
+            error.to_string(),
+        )
+    })?;
+    for node in document.descendants().filter(Node::is_element) {
+        if node.ancestors().take(129).count() > 128 {
+            return Err(at(node, resource, "XML nesting exceeds the depth budget"));
+        }
+        if node.tag_name().namespace().is_some() {
+            return Err(at(
+                node,
+                UNSUPPORTED_XML_NAMESPACE,
+                "Unexpected XML namespace",
+            ));
+        }
+    }
+    Ok((document, declaration.and_then(|row| row.version)))
+}
+
+pub(crate) fn elements<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(Node::is_element)
+}
+
+pub(crate) fn children<'a, 'i>(
+    node: Node<'a, 'i>,
+    tag: &'static str,
+) -> impl Iterator<Item = Node<'a, 'i>> {
+    elements(node).filter(move |child| child.has_tag_name(tag))
+}
+
+pub(crate) fn child<'a, 'i>(node: Node<'a, 'i>, tag: &'static str) -> Option<Node<'a, 'i>> {
+    children(node, tag).next()
+}
+
+pub(crate) fn required<'a, 'i>(node: Node<'a, 'i>, tag: &'static str) -> Result<Node<'a, 'i>> {
+    let mut list = children(node, tag);
+    match (list.next(), list.next()) {
+        (Some(child), None) => Ok(child),
+        _ => Err(at(
+            node,
+            INVALID_MUSICXML_SHAPE,
+            format!("Expected one {tag}"),
+        )),
+    }
+}
+
+pub(crate) fn value<'a>(node: Node<'a, '_>, tag: &'static str) -> Option<&'a str> {
+    child(node, tag)
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn decimal(node: Node<'_, '_>, code: &'static str) -> Result<Rational> {
+    decimal_value(node, node.text().unwrap_or(""), code)
+}
+
+pub(crate) fn decimal_value(node: Node<'_, '_>, raw: &str, code: &'static str) -> Result<Rational> {
+    let raw = raw.trim();
+    let invalid = || at(node, code, "Expected a decimal number");
+    let mut unsigned = raw.trim_start_matches(['+', '-']).split('.');
+    let whole = unsigned.next().unwrap_or_default();
+    let fractional = unsigned.next().unwrap_or_default().trim_end_matches('0');
+    let den = u32::try_from(fractional.len())
+        .ok()
+        .and_then(|digits| 10u32.checked_pow(digits))
+        .ok_or_else(invalid)?;
+    if unsigned.next().is_some()
+        || !whole
+            .bytes()
+            .chain(fractional.bytes())
+            .all(|byte| byte.is_ascii_digit())
+        || !raw.bytes().any(|byte| byte.is_ascii_digit())
+        || raw
+            .get(1..)
+            .is_some_and(|tail| tail.starts_with(['+', '-']))
+    {
+        return Err(invalid());
+    }
+    let sign = if raw.starts_with('-') { "-" } else { "" };
+    format!("{sign}0{whole}{fractional}/{den}")
+        .parse()
+        .map_err(|message| at(node, code, message))
+}
+
+pub(crate) fn shape(node: Node<'_, '_>, allowed: &[&str], attributes: &[&str]) -> Result<()> {
+    for child in elements(node) {
+        if !allowed.contains(&child.tag_name().name()) {
+            return Err(at(
+                child,
+                UNSUPPORTED_MUSICXML_ELEMENT,
+                child.tag_name().name(),
+            ));
+        }
+    }
+    for attribute in node.attributes() {
+        if !attributes.contains(&attribute.name()) {
+            return Err(at(node, UNSUPPORTED_MUSICXML_ATTRIBUTE, attribute.name()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn number<T: std::str::FromStr>(
+    node: Node<'_, '_>,
+    tag: &'static str,
+    code: &'static str,
+) -> Result<Option<T>> {
+    child(node, tag)
+        .map(|child| {
+            child
+                .text()
+                .unwrap_or("")
+                .trim()
+                .parse()
+                .map_err(|_| at(child, code, format!("Invalid {tag}")))
+        })
+        .transpose()
+}
+
+pub(crate) fn add(node: Node<'_, '_>, left: Rational, right: Rational) -> Result<Rational> {
+    left.checked_add(right)
+        .map_err(|error| at(node, INVALID_MUSICXML_DURATION, error))
+}
+
+pub(crate) fn sub(node: Node<'_, '_>, left: Rational, right: Rational) -> Result<Rational> {
+    left.checked_sub(right)
+        .map_err(|error| at(node, INVALID_MUSICXML_DURATION, error))
+}
+
+pub(crate) fn mul(node: Node<'_, '_>, left: Rational, right: Rational) -> Result<Rational> {
+    left.checked_mul(right)
+        .map_err(|error| at(node, INVALID_MUSICXML_DURATION, error))
+}
+
+pub(crate) fn div(node: Node<'_, '_>, left: Rational, right: Rational) -> Result<Rational> {
+    left.checked_div(right)
+        .map_err(|error| at(node, INVALID_MUSICXML_DURATION, error))
+}
+
+pub(crate) fn hidden(node: Node<'_, '_>) -> bool {
+    node.ancestors().any(locally_hidden)
+}
+
+pub(crate) fn locally_hidden(node: Node<'_, '_>) -> bool {
+    node.attribute("print-object") == Some("no")
+        || node.attribute("color").is_some_and(|ink| {
+            ink.len() == 9
+                && ink.starts_with("#00")
+                && ink.as_bytes()[3..].iter().all(u8::is_ascii_hexdigit)
+        })
+}
+
+/// An empty printed run can still supply whitespace between other runs.
+pub(crate) fn blank_run(node: Node<'_, '_>, separator: bool) -> bool {
+    !node.has_attribute("smufl")
+        && elements(node).next().is_none()
+        && mujson_core::blank_printed_text(node.text().unwrap_or(""))
+        && !(separator
+            && node
+                .text()
+                .is_some_and(|text| text.chars().all(char::is_whitespace))
+            && (node.prev_sibling_element().is_some() || node.next_sibling_element().is_some()))
+}
+
+pub(crate) fn printed_lyric(note: Node<'_, '_>, lyric: Node<'_, '_>) -> bool {
+    let mut runs = children(lyric, "text").peekable();
+    let ink =
+        runs.peek().is_none() || runs.any(|run| !locally_hidden(run) && !blank_run(run, false));
+    let print = lyric
+        .attribute("print-object")
+        .or_else(|| note.attribute("print-lyric"));
+    ink && print.map_or_else(|| !hidden(lyric), |value| value != "no")
+}
+
+/// A sign on a hidden rest or invisible head can still be printed.
+pub(crate) fn printed_note_sign(note: Node<'_, '_>, sign: Node<'_, '_>) -> bool {
+    sign.ancestors()
+        .take_while(|&row| row != note)
+        .find_map(|row| {
+            if locally_hidden(row) {
+                Some(false)
+            } else if row.attribute("print-object") == Some("yes") {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| child(note, "cue").is_none() || !hidden(note))
+}
+
+pub(crate) fn text(raw: &str) -> String {
+    let mut text = mujson_core::PrintedText::default();
+    text.push_text(raw.trim(), mujson_core::Emphasis::Plain);
+    text.to_string()
+}
+
+/// Compare two source notes' claims, with chord membership handled by the caller.
+pub(crate) fn same_chord_head(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
+    let attributes = |node: Node<'_, '_>| {
+        node.attributes()
+            .filter(|attr| attr.name() != "id")
+            .map(|attr| {
+                (
+                    attr.namespace().map(str::to_owned),
+                    attr.name().to_owned(),
+                    attr.value().to_owned(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if attributes(first) != attributes(second) {
+        return false;
+    }
+    fn claims<'a, 'i>(note: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> + Clone {
+        note.children()
+            .filter(Node::is_element)
+            .filter(|row| !matches!(row.tag_name().name(), "chord" | "pitch" | "staff" | "voice"))
+    }
+    let first = claims(first);
+    let second = claims(second);
+    first.clone().count() == second.clone().count()
+        && first.zip(second).all(|(left, right)| {
+            same_element(left, right)
+                && left
+                    .descendants()
+                    .filter(Node::is_element)
+                    .zip(right.descendants().filter(Node::is_element))
+                    .all(|(a, b)| attributes(a) == attributes(b))
+        })
+}
+
+/// Compare the printed claim, excluding its source identity and placement coordinates.
+pub(crate) fn same_element(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
+    fn ink_attributes<'a, 'i>(
+        node: Node<'a, 'i>,
+    ) -> impl Iterator<Item = (Option<&'a str>, &'i str, &'a str)> {
+        node.attributes()
+            .filter(|attr| {
+                !matches!(
+                    attr.name(),
+                    "id" | "default-x" | "default-y" | "relative-x" | "relative-y"
+                )
+            })
+            .map(|attr| (attr.namespace(), attr.name(), attr.value()))
+    }
+    let same = |a: Node<'_, '_>, b: Node<'_, '_>| {
+        let left = ink_attributes(a);
+        let right = ink_attributes(b);
+        a.tag_name() == b.tag_name()
+            && a.text().map(str::trim) == b.text().map(str::trim)
+            && left.collect::<std::collections::BTreeSet<_>>() == right.collect()
+    };
+    let mut left = first.descendants().filter(Node::is_element);
+    let mut right = second.descendants().filter(Node::is_element);
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) if same(a, b) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}

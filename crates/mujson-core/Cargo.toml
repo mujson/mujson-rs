@@ -1,0 +1,18 @@
+[package]
+name = "mujson-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Read, check, derive and canonically write MuJSON music score files"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mujson/mujson-rs"
+readme = "README.md"
+keywords = ["music", "notation", "score", "mujson", "json"]
+categories = ["parser-implementations", "encoding", "multimedia"]
+# Not yet on crates.io.
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# preserve_order is required: the reader keeps and compares the written order of object fields.
+serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }

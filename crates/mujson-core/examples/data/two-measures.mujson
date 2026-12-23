@@ -1,0 +1,57 @@
+{
+  "format_version": 0,
+  "derivation_rules": "standard/1",
+  "metadata": {"title": "Etude"},
+  "page_texts": [
+    {"id": "title", "role": "title", "text": "Two-beat exercise"}
+  ],
+  "music": {
+    "parts": [
+      {
+        "id": "p",
+        "name": {"value": "Piano"},
+        "staves": [
+          {"id": "s"}
+        ],
+        "voices": [
+          {"id": "v", "staff": "s"}
+        ]
+      }
+    ],
+    "measures": [
+      {
+        "id": "m1",
+        "time": "2/4",
+        "context": {"clef": [{"name": "treble", "staff": "s"}], "key": [{"key": []}]},
+        "voices": {
+          "v": [
+            {"tuplet": "3:2", "items": [
+              {"id": "n1", "note": "C4", "type": "8", "marks": ["staccato"]},
+              {"id": "n2", "note": "D4", "type": "8"},
+              {"id": "n3", "note": "E4", "type": "8"}
+            ]}
+          ]
+        },
+        "directions": {"dynamic": [{"scope": "p", "value": "p"}], "tempo": [{"bpm": 72}]}
+      },
+      {
+        "id": "m2",
+        "voices": {"v": [{"note": "rest", "type": "measure"}]},
+        "barlines": [
+          {"style": "light_heavy"}
+        ]
+      }
+    ],
+    "spans": {"slur": [{"from": "n2", "to": "n3"}]},
+    "routes": {"repeat": [{"measures": ["m1", "m2"]}]}
+  },
+  "appearance": {
+    "page_text": [
+      {"of": "title", "alignment": "center"}
+    ],
+    "stem": [
+      {"of": "n1", "direction": "up"}
+    ]
+  },
+  "lyrics": {"p": [{"words": [[{"note_id": "n2", "text": "La"}]]}]}
+}

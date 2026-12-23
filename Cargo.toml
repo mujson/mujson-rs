@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/mujson-core", "crates/mujson-check", "crates/mujson-import"]
+resolver = "2"

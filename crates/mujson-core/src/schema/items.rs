@@ -1,0 +1,451 @@
+use super::*;
+use crate::codes::*;
+use crate::input::child;
+use crate::scalar::{Auto, PitchKind, Rule::*, STAFF};
+
+const ITEM: &str = INVALID_ITEM;
+const GRACE: &str = UNSUPPORTED_GRACE_CONTENT;
+const MARK: &str = INVALID_MARK;
+const PASS: &str = INVALID_NOTE_TIMES;
+const REPEAT: &str = INVALID_NOTE_REPEAT_OWNER;
+const DOTS: crate::scalar::Rule = Int(0, 8, ITEM);
+
+/// One entry of a voice in a measure.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Item {
+    /// A note, rest or unpitched note.
+    Note(Note),
+    /// A chord: several heads sharing onset and duration.
+    Chord(Chord),
+    /// A tuplet enclosing further items.
+    Tuplet(Tuplet),
+    /// Invisible time with no printed content.
+    Space(Space),
+}
+
+impl Wire for Item {
+    fn compact_len(&self) -> usize {
+        match self {
+            Self::Note(row) => row.compact_len(),
+            Self::Chord(row) => row.compact_len(),
+            Self::Tuplet(row) => row.compact_len(),
+            Self::Space(row) => row.compact_len(),
+        }
+    }
+
+    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+        let fields = decode::object(value, path)?;
+        match (
+            fields.contains_key("note"),
+            fields.contains_key("chord"),
+            fields.contains_key("tuplet"),
+            fields.contains_key("space"),
+        ) {
+            (true, false, false, false) => Note::process(value, path, ctx),
+            (false, true, false, false) => {
+                if crate::order::singleton_chord(fields, path, ctx)? {
+                    Note::process(value, path, ctx)
+                } else {
+                    Chord::process(value, path, ctx)
+                }
+            }
+            (false, false, true, false) => Tuplet::process(value, path, ctx),
+            (false, false, false, true) => Space::process(value, path, ctx),
+            _ => Err(decode::invalid(
+                path,
+                "Expected exactly one of note, chord, tuplet and space",
+            )),
+        }
+    }
+}
+
+/// One grace note or grace chord attached to an item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Grace {
+    /// A single grace note.
+    Note(GraceNote),
+    /// A grace chord.
+    Chord(GraceChord),
+}
+
+impl Wire for Grace {
+    fn compact_len(&self) -> usize {
+        match self {
+            Self::Note(row) => row.compact_len(),
+            Self::Chord(row) => row.compact_len(),
+        }
+    }
+
+    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+        let fields = decode::object(value, path)?;
+        if fields
+            .get("note")
+            .and_then(Value::as_str)
+            .is_some_and(|note| crate::NoteKind::of(note) != crate::NoteKind::Pitched)
+            || fields.contains_key("cue")
+            || fields
+                .get("chord")
+                .and_then(Value::as_array)
+                .is_some_and(|heads| heads.iter().any(|head| head["cue"] == true))
+            || fields.contains_key("graces")
+            || fields.contains_key("tail_graces")
+            || fields.contains_key("times")
+            || fields.contains_key("of")
+            || fields.contains_key("space")
+            || fields.contains_key("tuplet")
+        {
+            return Err(crate::Diagnostic::error(
+                GRACE,
+                path,
+                "Unsupported field on a grace item",
+            ));
+        }
+        let previous = std::mem::replace(&mut ctx.grace, true);
+        let result = match (fields.contains_key("note"), fields.contains_key("chord")) {
+            (true, false) => GraceNote::process(value, path, ctx),
+            (false, true) => GraceChord::process(value, path, ctx),
+            _ => Err(crate::Diagnostic::error(
+                GRACE,
+                path,
+                "Expected a grace note or chord",
+            )),
+        };
+        ctx.grace = previous;
+        result
+    }
+}
+
+record!(
+    /// A note or rest.
+    Note, "$group", Note {
+    id [default]: Option<String>;
+    /// The staff on which the head is written; omitted, the home staff of the voice (rule
+    /// `note_staff`).
+    staff [default]: Option<String> => SamePart(STAFF);
+    /// The concert pitch, such as `C#4`, or `rest` or `snare_drum`.
+    note: String => Pitch(PitchKind::Note);
+    #[serde(rename = "type")]
+    r#type: WrittenValue;
+    dots [default]: Option<u8> => DOTS, Default("0");
+    times [default]: Option<Vec<u32>> => Times(PASS);
+    of [default]: Option<[String; 2]> => Range(REPEAT);
+    /// Whether this is a cue note or cue rest, printed small and silent.
+    cue [default]: Option<bool> => Default("false");
+    /// The articulations, ornaments, technical signs and fermatas.
+    marks [default]: Option<Vec<Mark>> => Empty;
+    fingering [default]: Option<String> => Fingering;
+    #[serde(serialize_with = "crate::layout::optional_items")]
+    graces [default]: Option<Vec<Grace>> => Empty;
+    #[serde(serialize_with = "crate::layout::optional_items")]
+    tail_graces [default]: Option<Vec<Grace>> => Empty;
+});
+record!(
+    /// A chord; with one head it is read as a single note.
+    Chord, "$group" {
+    #[serde(rename = "type")]
+    r#type: WrittenValue;
+    dots [default]: Option<u8> => DOTS, Default("0");
+    times [default]: Option<Vec<u32>> => Times(PASS);
+    of [default]: Option<[String; 2]> => Range(REPEAT);
+    /// The marks of the whole chord: articulations, breaths and fermatas.
+    marks [default]: Option<Vec<Mark>> => Empty;
+    #[serde(serialize_with = "crate::layout::optional_items")]
+    graces [default]: Option<Vec<Grace>> => Empty;
+    /// The heads of the chord.
+    #[serde(serialize_with = "crate::layout::items")]
+    chord: Vec<Head> => Count(2, usize::MAX, INVALID_CHORD);
+    #[serde(serialize_with = "crate::layout::optional_items")]
+    tail_graces [default]: Option<Vec<Grace>> => Empty;
+});
+record!(
+    /// A head of a chord.
+    Head, "$record", Note {
+    id [default]: Option<String>;
+    /// The staff on which the head is written; omitted, the home staff of the voice (rule
+    /// `note_staff`), or in a grace chord the staff of its host (rule `grace_staff`).
+    staff [default]: Option<String> => SamePart(STAFF);
+    /// The concert pitch, such as `C#4`.
+    note: String => Pitch(PitchKind::Pitched);
+    /// Whether this is a cue head, printed small and silent.
+    cue [default]: Option<bool> => Default("false");
+    /// The marks of this head: ornaments and technical signs.
+    marks [default]: Option<Vec<Mark>> => Empty;
+    fingering [default]: Option<String> => Fingering;
+});
+record!(
+    /// A grace note, which takes no musical time.
+    GraceNote, "$record", Note {
+    id [default]: Option<String>;
+    /// The staff on which the head is written; omitted, that of its host (rule `grace_staff`).
+    staff [default]: Option<String> => SamePart(STAFF);
+    /// The concert pitch, such as `C#4`.
+    note: String => Pitch(PitchKind::Pitched);
+    #[serde(rename = "type")]
+    r#type: WrittenValue;
+    dots [default]: Option<u8> => DOTS, Default("0");
+    /// The articulations, ornaments, technical signs and fermatas.
+    marks [default]: Option<Vec<Mark>> => Empty;
+    fingering [default]: Option<String> => Fingering;
+    /// Whether the stem has a slash.
+    slash [default]: Option<bool> => Default("false");
+});
+record!(
+    /// A grace chord, which takes no musical time.
+    GraceChord, "$record" {
+    #[serde(rename = "type")]
+    r#type: WrittenValue;
+    dots [default]: Option<u8> => DOTS, Default("0");
+    /// The marks of the whole chord: articulations, breaths and fermatas.
+    marks [default]: Option<Vec<Mark>> => Empty;
+    /// Whether the stem has a slash.
+    slash [default]: Option<bool> => Default("false");
+    /// The heads of the chord, at least two.
+    chord: Vec<Head> => Count(2, usize::MAX, INVALID_CHORD);
+});
+record!(
+    /// A tuplet.
+    Tuplet, "$group" {
+    /// The ratio `actual:normal`, such as `3:2` for a triplet.
+    tuplet: String => Tuplet;
+    /// The items, which fill the tuplet.
+    #[serde(serialize_with = "crate::layout::items")]
+    items: Vec<Item> => Count(0, 64, INVALID_TUPLET);
+});
+record!(
+    /// Time in a voice in which nothing is printed or played.
+    Space, "$record" {
+    /// The length in quarter notes.
+    space: String => Ratio(true, INVALID_DURATION);
+});
+
+const AUX: &str = "natural flat sharp flat_flat double_sharp";
+const ACCIDENTALS: &str = "sharp natural flat double_sharp flat_flat quarter_flat quarter_sharp three_quarters_flat three_quarters_sharp sharp_down sharp_up natural_down natural_up flat_down flat_up double_sharp_down double_sharp_up flat_flat_down flat_flat_up arrow_down arrow_up triple_sharp triple_flat slash_quarter_sharp slash_sharp slash_flat double_slash_flat sharp_1 sharp_2 sharp_3 sharp_5 flat_1 flat_2 flat_3 flat_4 sori koron";
+
+/// A mark on a note, chord or head: a bare kind name or an object with details.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Mark {
+    /// A mark written as its kind alone, such as `"staccato"`.
+    Bare(MarkKind),
+    /// A mark written as an object with fields.
+    Detail(Box<MarkDetail>),
+}
+/// A mark with details, written as an object with a single key naming the kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkDetail {
+    /// `{"string": ...}`
+    String(StringNumber),
+    /// `{"fermata": ...}`
+    Fermata(Fermata),
+    /// `{"other_articulation": ...}`
+    OtherArticulation(OtherArticulation),
+    /// `{"other_ornament": ...}`
+    OtherOrnament(OtherOrnament),
+    /// `{"trill": ...}`
+    Trill(Trill),
+    /// `{"mordent": ...}`
+    Mordent(Mordent),
+    /// `{"inverted_mordent": ...}`
+    InvertedMordent(Mordent),
+    /// `{"turn": ...}`
+    Turn(Turn),
+    /// `{"inverted_turn": ...}`
+    InvertedTurn(Turn),
+    /// `{"delayed_turn": ...}`
+    DelayedTurn(Turn),
+    /// `{"delayed_inverted_turn": ...}`
+    DelayedInvertedTurn(Turn),
+    /// `{"accidental_mark": ...}`
+    AccidentalMark(AccidentalMark),
+}
+
+impl Mark {
+    /// The mark's kind, whether written bare or with details.
+    pub fn kind(&self) -> MarkKind {
+        match self {
+            Self::Bare(kind) => *kind,
+            Self::Detail(detail) => match detail.as_ref() {
+                MarkDetail::String(_) => MarkKind::String,
+                MarkDetail::Fermata(_) => MarkKind::Fermata,
+                MarkDetail::OtherArticulation(_) => MarkKind::OtherArticulation,
+                MarkDetail::OtherOrnament(_) => MarkKind::OtherOrnament,
+                MarkDetail::Trill(_) => MarkKind::Trill,
+                MarkDetail::Mordent(_) => MarkKind::Mordent,
+                MarkDetail::InvertedMordent(_) => MarkKind::InvertedMordent,
+                MarkDetail::Turn(_) => MarkKind::Turn,
+                MarkDetail::InvertedTurn(_) => MarkKind::InvertedTurn,
+                MarkDetail::DelayedTurn(_) => MarkKind::DelayedTurn,
+                MarkDetail::DelayedInvertedTurn(_) => MarkKind::DelayedInvertedTurn,
+                MarkDetail::AccidentalMark(_) => MarkKind::AccidentalMark,
+            },
+        }
+    }
+
+    pub(crate) fn auxiliary_accidental(&self, lower: bool) -> Option<&str> {
+        let Self::Detail(detail) = self else {
+            return None;
+        };
+        macro_rules! auxiliary {
+            ($row:expr) => {
+                if lower {
+                    $row.lower_accidental.as_deref()
+                } else {
+                    $row.accidental.as_deref()
+                }
+            };
+        }
+        match detail.as_ref() {
+            MarkDetail::Trill(row) => auxiliary!(row),
+            MarkDetail::Mordent(row) | MarkDetail::InvertedMordent(row) => auxiliary!(row),
+            MarkDetail::Turn(row)
+            | MarkDetail::InvertedTurn(row)
+            | MarkDetail::DelayedTurn(row)
+            | MarkDetail::DelayedInvertedTurn(row) => auxiliary!(row),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn articulation_entries(&self) -> Option<usize> {
+        match self {
+            Self::Detail(detail) => match detail.as_ref() {
+                MarkDetail::OtherArticulation(row) => Some(row.texts.len()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+impl Wire for Mark {
+    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+        let failure = || {
+            crate::Diagnostic::error(
+                MARK,
+                path,
+                "Expected a known mark and its applicable parameters",
+            )
+        };
+        let (tag, args) = if let Some(bare) = value.as_str() {
+            if bare
+                .parse::<MarkKind>()
+                .is_ok_and(|kind| !kind.requires_detail())
+            {
+                return Ok(());
+            }
+            return Err(failure());
+        } else {
+            let fields = decode::object(value, path)?;
+            if fields.len() != 1 {
+                return Err(failure());
+            }
+            fields.iter_mut().next().unwrap()
+        };
+        let empty = args.as_object().is_some_and(serde_json::Map::is_empty);
+        let params = &child(path, tag.as_str());
+        let kind: MarkKind = tag.parse().map_err(|()| failure())?;
+        match kind {
+            MarkKind::String => StringNumber::process(args, params, ctx)?,
+            MarkKind::Fermata => Fermata::process(args, params, ctx)?,
+            MarkKind::OtherArticulation => OtherArticulation::process(args, params, ctx)?,
+            MarkKind::OtherOrnament => OtherOrnament::process(args, params, ctx)?,
+            MarkKind::Trill => Trill::process(args, params, ctx)?,
+            MarkKind::Mordent | MarkKind::InvertedMordent => Mordent::process(args, params, ctx)?,
+            MarkKind::Turn
+            | MarkKind::InvertedTurn
+            | MarkKind::DelayedTurn
+            | MarkKind::DelayedInvertedTurn => Turn::process(args, params, ctx)?,
+            MarkKind::AccidentalMark => AccidentalMark::process(args, params, ctx)?,
+            _ if empty => {}
+            _ => return Err(failure()),
+        }
+        if args.as_object().is_some_and(serde_json::Map::is_empty) {
+            if empty {
+                ctx.notice("equivalent_spelling", path);
+            }
+            *value = Value::String(tag.clone());
+        }
+        Ok(())
+    }
+}
+
+record!(
+    /// The parameters of the mark `string`.
+    StringNumber, "$record" {
+    /// The string, counted from 1.
+    number: u32 => Int(1, i64::from(u32::MAX), INVALID_STRING_NUMBER);
+});
+record!(
+    /// The parameters of the mark `fermata`.
+    Fermata, "$record" {
+    /// The shape of the fermata.
+    shape [default]: Option<FermataShape> => Default(FermataShape::Normal.as_str());
+});
+record!(
+    /// The parameters of the mark `other_articulation`.
+    OtherArticulation, "$record" {
+    /// The texts, in printed order.
+    texts: Vec<MarkText> => Count(1, usize::MAX, INVALID_MARK_TEXT);
+});
+record!(
+    /// The parameters of the mark `other_ornament`.
+    OtherOrnament, "$record" {
+    /// The text, printed as written.
+    text: String => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
+});
+record!(
+    /// The parameters of the mark `trill`.
+    Trill, "$record" {
+    lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
+    /// A text printed with the sign; it does not change its meaning.
+    text [default]: Option<String> => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
+    accidental [default]: Option<String> => OneOf(AUX, MARK);
+});
+record!(
+    /// The parameters of a mordent.
+    Mordent, "$record" {
+    /// Whether it is a long mordent.
+    long [default]: Option<bool> => Default("false");
+    lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
+    /// A text printed with the sign; it does not change its meaning.
+    text [default]: Option<String> => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
+    accidental [default]: Option<String> => OneOf(AUX, MARK);
+    /// The side from which the mordent starts.
+    approach [default]: Option<Placement> => Vocabulary(MARK);
+    /// The side on which the mordent ends.
+    departure [default]: Option<Placement> => Vocabulary(MARK);
+});
+record!(
+    /// The parameters of a turn.
+    Turn, "$record" {
+    lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
+    /// A text printed with the sign; it does not change its meaning.
+    text [default]: Option<String> => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
+    accidental [default]: Option<String> => OneOf(AUX, MARK);
+    /// Whether the turn has a vertical stroke.
+    slash [default]: Option<bool> => Default("false");
+});
+record!(
+    /// The parameters of the mark `accidental_mark`.
+    AccidentalMark, "$record" {
+    /// The free-standing accidental.
+    accidental: String => OneOf(ACCIDENTALS, MARK);
+});
+
+/// Plain text of a mark, such as the text of an `other_articulation`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MarkText(
+    /// The text.
+    pub String,
+);
+
+impl Wire for MarkText {
+    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+        String::process(value, path, ctx)?;
+        Plain(false, INVALID_MARK_TEXT).apply(value, path, ctx)?;
+        Ok(())
+    }
+}
