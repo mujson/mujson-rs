@@ -11,27 +11,38 @@ pub(super) struct OverlapHead {
     pub(super) pitch: Option<Pitch>,
 }
 
+/// The rank of a voice, from 1, and the number of voices ranked with it.
 type Rank = (usize, usize);
+/// The main heads other than rests by measure and printed staff.
+pub(super) type Overlap = BTreeMap<(usize, usize), Vec<OverlapHead>>;
+/// The highest written pitch of each voice with heads in an interval.
+pub(super) type Tops = BTreeMap<usize, Option<Pitch>>;
 pub(super) type GraceHeads = BTreeMap<(usize, usize), Vec<(WrittenPosition, Option<Pitch>)>>;
 
 #[derive(Clone, Copy)]
-struct Interval {
-    from: RouteCut,
-    to: RouteCut,
-    through_end: bool,
-    graces: Option<(WrittenPosition, WrittenPosition)>,
+pub(super) struct Interval {
+    pub(super) from: RouteCut,
+    pub(super) to: RouteCut,
+    pub(super) through_end: bool,
+    pub(super) graces: Option<(WrittenPosition, WrittenPosition)>,
 }
 
-fn rank_at(input: &Inputs<'_>, staff: usize, voice: usize, interval: Interval) -> Option<Rank> {
+pub(super) fn tops(
+    index: &crate::Index,
+    overlap: &Overlap,
+    grace_heads: &GraceHeads,
+    staff: usize,
+    interval: Interval,
+) -> Tops {
     let Interval {
         from,
         to,
         through_end,
         graces,
     } = interval;
-    let mut voices = BTreeMap::<_, Option<Pitch>>::new();
+    let mut voices = Tops::new();
     if from > to {
-        return None;
+        return voices;
     }
     for m in from.measure..=to.measure {
         let start = if m == from.measure {
@@ -42,11 +53,10 @@ fn rank_at(input: &Inputs<'_>, staff: usize, voice: usize, interval: Interval) -
         let end = if m == to.measure {
             to.offset
         } else {
-            input.index().measures()[m].length
+            index.measures()[m].length
         };
-        let notation = input.notation();
         if let Some((first, last)) = graces {
-            for &(at, pitch) in notation.graces.get(&(m, staff)).into_iter().flatten() {
+            for &(at, pitch) in grace_heads.get(&(m, staff)).into_iter().flatten() {
                 if phase_key(first) <= phase_key(at)
                     && phase_key(at) <= phase_key(last)
                     && (at.voice != first.voice || grace_key(first) <= grace_key(at))
@@ -57,10 +67,7 @@ fn rank_at(input: &Inputs<'_>, staff: usize, voice: usize, interval: Interval) -
                 }
             }
         }
-        let heads = notation
-            .overlap
-            .get(&(m, staff))
-            .map_or(&[][..], Vec::as_slice);
+        let heads = overlap.get(&(m, staff)).map_or(&[][..], Vec::as_slice);
         let boundary =
             heads.partition_point(|head| head.start < end || head.start == end && through_end);
         for head in &heads[..boundary] {
@@ -70,12 +77,30 @@ fn rank_at(input: &Inputs<'_>, staff: usize, voice: usize, interval: Interval) -
             }
         }
     }
-    let top = voices.get(&voice)?;
-    let index = voices
-        .iter()
-        .filter(|(other, pitch)| (**pitch, Reverse(**other)) > (*top, Reverse(voice)))
-        .count();
-    Some((index, voices.len()))
+    voices
+}
+
+/// Whether `voice` ranks above `other`: by its higher top, among equal ones by
+/// its earlier declaration. Voices without heads in the interval have no rank.
+pub(super) fn outranks(tops: &Tops, voice: usize, other: usize) -> bool {
+    let key = |voice| tops.get(&voice).map(|top| (top, Reverse(voice)));
+    key(voice)
+        .zip(key(other))
+        .is_some_and(|(voice, other)| voice > other)
+}
+
+fn rank_at(input: &Inputs<'_>, staff: usize, voice: usize, interval: Interval) -> Option<Rank> {
+    let notation = input.notation();
+    let tops = tops(
+        input.index(),
+        &notation.overlap,
+        &notation.graces,
+        staff,
+        interval,
+    );
+    tops.get(&voice)?;
+    let above = tops.keys().filter(|&&other| outranks(&tops, other, voice));
+    Some((above.count() + 1, tops.len()))
 }
 
 fn phase_key(at: WrittenPosition) -> (RouteCut, CutSide) {
@@ -108,12 +133,12 @@ pub(super) fn note_overlap(input: &Inputs<'_>, item: &ItemIndex, head: &HeadInde
 }
 
 pub(super) fn side(rank: Option<Rank>, stem: Stem) -> Option<Placement> {
-    let (index, count) = rank?;
+    let (rank, count) = rank?;
     if count < 2 {
         None
-    } else if index == 0 {
+    } else if rank == 1 {
         Some(Placement::Above)
-    } else if index + 1 == count {
+    } else if rank == count {
         Some(Placement::Below)
     } else {
         stem.side()
@@ -139,7 +164,7 @@ pub(in crate::derivations) fn voice_rank(input: &Inputs<'_>) -> Values {
                         voice: voices[voice].to_owned(),
                     }),
                 ),
-                (i, ranks.len()),
+                (i + 1, ranks.len()),
             );
         }
     }

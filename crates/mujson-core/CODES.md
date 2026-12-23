@@ -65,7 +65,7 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_GRACE_GROUP` | error | An invalid grace group, for example `slash` on a whole note or longer value. | core 7.5 |
 | `INVALID_HAIRPIN_SPAN` | error | Invalid hairpin ends or kind. | core 10.1 |
 | `INVALID_HAIRPIN_TIMES` | error | Invalid `times`/`of` on a hairpin. | core 3.8 |
-| `INVALID_ID` | error | An invalid name, including `""`. | core 3.3 |
+| `INVALID_ID` | error | An invalid name, including `""`. | core 3.3, 3.4 |
 | `INVALID_ITEM` | error | An invalid item (written value, all-space tuplet). | core 7.1, 7.4, 3.12 |
 | `INVALID_JSON` | error | Invalid JSON, duplicate keys, a missing required or unknown field, a wrong type or number of elements, `null`. | core 3.1, 3.4, 3.6, 7.1, 7.5, 8.2, 11.2, presentation 2.1, 3.1 |
 | `INVALID_KEY_SIGNATURE` | error | A transposed (written) key beyond 14 sharps or flats. | presentation 5.3 |

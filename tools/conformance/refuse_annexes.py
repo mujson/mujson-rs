@@ -213,7 +213,6 @@ case("8.4", "cross-staff-beam-on-a-percussion-staff", "A cross-staff group stand
 case("8.5", "one-head-in-two-colours", "Heads that are printed as one do not have different colours.", styled(score([bar(**treble(), v="a=C5/4 r/2.", w="b=C5/4 r/2.")], parts=TWO), notehead=[row("a", color="#336699"), row("b", color="#336699")]), replace(f"{A}/notehead/1/color", "#993333"), at=f"{A}/notehead")
 presentation.without("3.1", "A rest does not make a beam deeper for an earlier item through a hook.", "The rule limits how a program computes the capacity of a rest; every file that shows it also breaks a rule on beam depths or hook levels.")
 presentation.without("3.2", "The hook rows of one level of one item agree on the side.", "Two portions of one item with an isolated level each need a chord on two staves inside a beam; the file would be the same as for the depth of the beam (presentation-3.2-two-depths-for-one-item) with another field.")
-presentation.without("6.1", "A direction printed as several lines writes its pins in the rows of the lines.", "Which directions are printed as several lines is a matter of layout.")
 presentation.without("6.5", "A beam does not cross the boundary of an ossia.", "Beams join items of one voice, and a voice belongs to one side; no file can write it.")
 
 # --- choices.md -------------------------------------------------------------------------------
@@ -259,6 +258,7 @@ case("2.5", "open-repeat-inside-another", "An open repeat shares no measure with
 case("2.5", "jump-over-an-open-repeat", "No jump leaves from, arrives at or passes over an open repeat.", OPEN, put(f"{R}/jump", [{"to": "start", "at": "m4@end"}]), at=R)
 TIES = score([bar(v="a=C4/2 b=C4/2"), bar(v="c=C4/2 d=D4/2")], tie=[{"from": "a", "to": "b"}])
 case("3.1", "tie-that-never-connects", "A tie connects in some reading.", TIES, replace(f"{S}/tie/0/to", "c"), at=f"{S}/tie/0", reasons="on the page and in the readings")
+case("3.1", "tie-over-another-attack", "A tie connects in some reading: here another attack of the key stands between its ends, beside a tied note that does not hide it.", score([bar(v="a=C4/4 D4/4 b=C4/2", w="c=C4/4 d=C4/4 r/2", x="r/4 D4/4 r/2")], parts=part(voices=(("v", "s"), ("w", "s"), ("x", "s"))), tie=[{"from": "a", "to": "b"}, {"from": "c", "to": "d"}]), replace(f"{M}/voices/x/1/note", "C4"), at="/music/spans/tie/0", reasons="the printed tie and the held key fail for the one attack")
 case("3.1", "tie-of-cue-notes-that-never-connects", "A tie of cue notes is joined in written order or in some reading.", score([bar(v=[note("a=C4/2", cue=True), note("b=C4/2", cue=True)]), bar(v=[note("c=C4/1", cue=True)])], tie=[{"from": "a", "to": "b"}]), replace(f"{S}/tie/0/to", "c"), at=f"{S}/tie/0")
 case("3.1", "two-ties-to-one-note", "Ties do not compete for a note when one of them has an end with `times`.", score([bar(v=[note("a=C4/1", times=[1])], w="b=C4/1"), bar(v="c=C4/1")], parts=TWO, repeat=[{"measures": ["m1", "m1"]}], tie=[{"from": "b", "to": "c"}]),
      put(f"{S}/tie/0", {"from": "a", "to": "c"}), replace(f"{V}/0/times", [2]), at="/music/measures/1/voices/v/0")

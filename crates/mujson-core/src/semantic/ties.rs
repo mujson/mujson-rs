@@ -164,15 +164,15 @@ impl Attacks {
         Ok(attacks)
     }
 
-    // One key-hold law for measured and grace heads. A continued physical
-    // attack is not a new strike. A later onset cannot bridge a rest or gap.
+    // One key-hold law for measured and grace heads. The attack of a
+    // second end that is tied is not a new strike. A later onset cannot bridge a rest or gap.
     fn connects(
         &self,
         route: &Reading,
         key: Key,
         a: &Sound,
         b: &Sound,
-        incoming: &BTreeSet<(Key, Attack)>,
+        incoming: &BTreeSet<(Attack, HeadVisit)>,
     ) -> bool {
         if a.last >= b.first {
             return false;
@@ -191,7 +191,7 @@ impl Attacks {
             .iter()
             .take_while(|(at, _)| *at < b.first)
             .any(|(at, instance)| {
-                !(*instance == a.instance && *at == a.last) && !incoming.contains(&(key, *at))
+                !(*instance == a.instance && *at == a.last) && !incoming.contains(&(*at, *instance))
             })
         {
             return false;
@@ -393,7 +393,7 @@ pub(super) fn validate_readings(
                     }
                     realized[i] = true;
                     printed[i] = true;
-                    predecessors.insert((tie.key, b.first));
+                    predecessors.insert((b.first, b.instance));
                     edges.entry(a.instance).or_default().push(b.instance);
                     for (incoming, instance) in [(false, a.instance), (true, b.instance)] {
                         let count = connections.entry((instance, incoming)).or_default();

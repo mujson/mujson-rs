@@ -1033,7 +1033,7 @@ impl<'a> Singing<'a> {
             }
         }
         seconds.sort_unstable();
-        let mut continued: BTreeSet<((usize, i32), Attack)> = BTreeSet::new();
+        let mut continued: BTreeSet<(Attack, usize)> = BTreeSet::new();
         let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
         for (_, t, b) in seconds {
             let second = &instances[b];
@@ -1064,9 +1064,7 @@ impl<'a> Singing<'a> {
                 };
                 let between = |at: Attack| after <= at && at < second.first;
                 let struck = strokes[&key(second)].iter().any(|&(at, i)| {
-                    between(at)
-                        && !(i == a && at == first.last)
-                        && !continued.contains(&(key(second), at))
+                    between(at) && !(i == a && at == first.last) && !continued.contains(&(at, i))
                 });
                 if struck
                     || rests
@@ -1082,7 +1080,7 @@ impl<'a> Singing<'a> {
                             .any(|&(x, y)| x <= first.end && second.first.0 <= y)
             });
             if let Some(a) = found {
-                continued.insert((key(second), second.first));
+                continued.insert((second.first, b));
                 next.entry(a).or_default().push(b);
             }
         }

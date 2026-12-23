@@ -63,12 +63,13 @@ fn heights(pitches: impl Iterator<Item = i16>) -> Heights {
 #[derive(Debug)]
 pub(crate) struct Notation {
     beams: beams::Beams,
+    /// The active voices of each staff in the order of `voice_rank`.
     lanes: BTreeMap<LaneKey, Vec<usize>>,
     stems: BTreeMap<String, Stem>,
     defaults: BTreeMap<String, Stem>,
     shared: BTreeMap<String, Stem>,
     shared_rules: Vec<(String, Stem)>,
-    overlap: BTreeMap<(usize, usize), Vec<curves::OverlapHead>>,
+    overlap: curves::Overlap,
     graces: curves::GraceHeads,
 }
 
@@ -151,9 +152,11 @@ impl Notation {
                 .get(head.pointer.as_str())
                 .and_then(|row| row.height)
         };
-        let mut lanes = BTreeMap::<_, Vec<_>>::new();
-        let mut overlap = BTreeMap::<_, Vec<_>>::new();
-        let mut graces = BTreeMap::<_, Vec<_>>::new();
+        let mut lanes = BTreeMap::<LaneKey, Vec<_>>::new();
+        let mut overlap = curves::Overlap::new();
+        let mut graces = curves::GraceHeads::new();
+        // The ossia voices printed on the staff of their host, with their ossia.
+        let mut guests = BTreeMap::<LaneKey, BTreeMap<_, _>>::new();
         for (_, item, head) in input.heads() {
             let at = head.position;
             let staff = printed_staff(input, head);
@@ -166,9 +169,16 @@ impl Notation {
                 continue;
             }
             let rank = at.voice.unwrap();
-            let voices = lanes
-                .entry((at.measure, at.part.unwrap(), staff))
-                .or_default();
+            let lane = (at.measure, at.part.unwrap(), staff);
+            if staff != written_staff(head) {
+                let own = input.staff(written_staff(head));
+                let ossia = own.and_then(|name| input.routes.ossias().group_for_staff(name));
+                guests
+                    .entry(lane)
+                    .or_default()
+                    .insert(rank, ossia.expect("a staff printed on its host"));
+            }
+            let voices = lanes.entry(lane).or_default();
             if !voices.contains(&rank) {
                 voices.push(rank);
             }
@@ -189,6 +199,32 @@ impl Notation {
         }
         for heads in overlap.values_mut() {
             heads.sort_by_key(|head| (head.start, head.end));
+        }
+        // Over the range of its ossia, an ossia voice that outranks every host
+        // voice with notes stands before all host voices; otherwise before the
+        // first that it outranks, or else after them all.
+        for (lane, guests) in &guests {
+            let voices = lanes.get_mut(lane).unwrap();
+            voices.retain(|voice| !guests.contains_key(voice));
+            let hosts = voices.clone();
+            for (&guest, &ossia) in guests {
+                let ossia = &input.routes.ossias().groups()[ossia];
+                let range = curves::Interval {
+                    from: ossia.from,
+                    to: ossia.to,
+                    through_end: false,
+                    graces: None,
+                };
+                let tops = curves::tops(input.index(), &overlap, &graces, lane.2, range);
+                let above = |host: usize| curves::outranks(&tops, guest, host);
+                let above_all = tops.contains_key(&guest)
+                    && hosts
+                        .iter()
+                        .all(|&host| !tops.contains_key(&host) || above(host));
+                let below = hosts.iter().find(|&&host| above_all || above(host));
+                let place = below.and_then(|below| voices.iter().position(|voice| voice == below));
+                voices.insert(place.unwrap_or(voices.len()), guest);
+            }
         }
 
         let mut shared = BTreeMap::new();

@@ -69,7 +69,7 @@ fn public(rule: &str, value: &Value) -> Value {
         }
         None => json!({"clef": null}),
     };
-    let rank = |value: &Value| json!({"rank": value[0].as_u64().unwrap() + 1, "voices": value[1]});
+    let rank = |value: &Value| json!({"rank": value[0], "voices": value[1]});
     match rule {
         "part_notation_policy" => {
             json!({"stem_policy": value["stem"], "beam_policy": value["beam"]})

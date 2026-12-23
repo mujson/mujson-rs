@@ -183,9 +183,9 @@ impl Index {
 pub fn valid(name: &str) -> bool {
     !name.is_empty()
         && name != "score"
-        && !name
-            .chars()
-            .any(|c| c == '@' || c.is_whitespace() || c.is_control())
+        && !name.chars().any(|c| {
+            c == '@' || c.is_whitespace() || c.is_control() || !crate::text::xml_character(c)
+        })
 }
 
 #[derive(Clone, Copy)]

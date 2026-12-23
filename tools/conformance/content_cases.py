@@ -89,6 +89,9 @@ case("tie-from-the-first-note-of-a-tremolo", "The first note ends with its last 
      score([bar(v="a=C4/1 b=E4/1"), bar(v="c=C4/1")], tremolo=[{"from": "a", "to": "b", "slashes": 1}], tie=[{"from": "a", "to": "c"}], lyrics=LA("a")))
 case("tie-broken-by-another-attack", "Another voice of the part strikes the key in the gap, so the tie from `a` joins only on the second pass.", "10.2",
      score([bar(v="a=C4/4 D4/4 b=C4/2", w=["r/4", note("c=C4/4", times=[1]), "r/2"])], parts=TWO, repeat=[{"measures": ["m1", "m1"]}], tie=[{"from": "a", "to": "b"}], lyrics=LA("a")))
+THREE = part(voices=(("v", "s"), ("w", "s"), ("x", "s")))
+case("tie-continued-beside-another-attack", "On the first pass `c` is tied to `d` where a third voice strikes the key. The tied note is no new attack, the third voice is one, so `a` is tied to `b` only on the second pass.", "10.2",
+     score([bar(v="a=C4/4 D4/4 b=C4/2", w="c=C4/4 d=C4/4 r/2", x=["r/4", note("C4/4", times=[1]), "r/2"])], parts=THREE, repeat=[{"measures": ["m1", "m1"]}], tie=[{"from": "a", "to": "b"}, {"from": "c", "to": "d"}], lyrics=LA("a")))
 case("tie-into-another-voice", "A tie may lead into another voice, to a note that begins while the first still sounds.", "10.2", score([bar(v="a=C4/2 b=E4/2", w="r/4 c=C4/2 r/4")], parts=TWO, tie=[{"from": "a", "to": "c"}], lyrics=LA("a")))
 case("tie-of-a-tremolo", "The first note of a tremolo ends with its last stroke, inside the time of the second.", "10.2 10.5", score([bar(v="a=C4/1 b=E4/1"), bar(v="c=E4/1")], tremolo=[{"from": "a", "to": "b", "slashes": 1}], tie=[{"from": "b", "to": "c"}], lyrics=LA("a", "b")))
 # --- lyrics -----------------------------------------------------------------------------------

@@ -1285,7 +1285,7 @@ fn a_slur_ending_on_a_tail_grace_ranks_voices_on_the_left() {
     let score = decode(&document).unwrap().score;
     assert_eq!(
         named_predictions(&score, DerivationRule::OverlapVoiceRank),
-        json!([["curve", [0, 2]]])
+        json!([["curve", [1, 2]]])
     );
     assert_eq!(
         named_predictions(&score, DerivationRule::SlurPlacement),

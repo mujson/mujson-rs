@@ -66,9 +66,11 @@ case("3.4", "boolean-as-string", "A boolean is `true` or `false`.", PLAIN, put(f
 case("3.4", "unknown-word", "An enumeration has only the words of its list.", score([bar(v="C4/1", barlines=[{"style": "light_heavy"}])]), replace(f"{M}/barlines/0/style", "double"), code="INVALID_BARLINE")
 case("3.4", "digits-beyond-ascii", "A number inside a string is written in ASCII digits.", PLAIN, replace(f"{M}/time", "٤/4"), code="INVALID_TIME_SIGNATURE")
 case("3.4", "sign-where-none-is-allowed", "A number inside a string has a sign only where its syntax says so.", PLAIN, replace(f"{M}/time", "+4/4"), code="INVALID_TIME_SIGNATURE")
-case("3.4", "character-outside-xml", "Every string is valid as XML character data.", score([bar(v="C4/1")], metadata={"title": "Study"}), replace("/metadata/title", "Study\u0001"), code="INVALID_SCORE_METADATA")
-case("3.4", "character-outside-xml-in-appearance", "Every string is valid as XML character data, also in `appearance`.",
+case("3.4", "character-outside-xml", "A string has only characters that XML 1.0 allows.", score([bar(v="C4/1")], metadata={"title": "Study"}), replace("/metadata/title", "Study\u0001"), code="INVALID_SCORE_METADATA")
+case("3.4", "character-outside-xml-in-appearance", "A string has only characters that XML 1.0 allows, also in `appearance`.",
      score([bar(v=[tuplet("3:2", "a=C4/8 D4/8 E4/8"), "r/2."])], appearance={"tuplet": [{"of": "a", "depth": 1, "text": "three"}]}), replace("/appearance/tuplet/0/text", "three\u0001"), finder="content reader")
+case("3.4", "character-outside-xml-in-a-name", "A string has only characters that XML 1.0 allows, also in a name.",
+     score([bar(v="a=C4/1")]), replace(f"{V}/0/id", "a\ufffe"), code="INVALID_ID")
 # --- 3.5 and 3.6 ------------------------------------------------------------------------------
 HALF = score([bar(v="C4/2 _1 D4/4")])
 case("3.5", "denominator-zero", "The denominator of a rational is not zero.", HALF, replace(f"{V}/1/space", "1/0"))

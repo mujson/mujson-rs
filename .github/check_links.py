@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 GITHUB = "https://github.com/mujson/"
 
@@ -25,15 +26,16 @@ def lines(text):
             yield number, line
 
 
-def anchors(path):
-    """The anchors that GitHub gives the headings of a file."""
-    found = {}
+def anchors_in_order(path):
+    """The anchors that GitHub gives the headings of a file, in their order. Letters of every script stay."""
+    found, seen = [], {}
     for _, line in lines(path.read_text(encoding="utf-8")):
         if heading := re.match(r"#{1,6} (.*)", line):
             text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[1]).lower()
             anchor = "".join(c for c in text if c.isalnum() or c in " -_").strip().replace(" ", "-")
-            found[anchor] = found.get(anchor, -1) + 1
-    return {f"{anchor}-{i}" if i else anchor for anchor, count in found.items() for i in range(count + 1)}
+            count = seen[anchor] = seen.get(anchor, -1) + 1
+            found.append(f"{anchor}-{count}" if count else anchor)
+    return found
 
 
 class Repository:
@@ -46,7 +48,7 @@ class Repository:
         """What is wrong with a link to a path of the repository, or None."""
         if path not in self.paths:
             return f"no {path.relative_to(self.root) if path.is_relative_to(self.root) else path} in the repository"
-        if anchor and path.suffix == ".md" and anchor not in anchors(path):
+        if anchor and path.suffix == ".md" and unquote(anchor) not in anchors_in_order(path):
             return f"no heading #{anchor}"
         return None
 
