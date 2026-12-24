@@ -7,12 +7,13 @@ pub(crate) use measure::build as build_measures;
 pub(crate) use measure::{default_count, default_groups};
 pub use measure::{BeatGrid, MeasureIndex, MeasureNumbering};
 pub(crate) use rhythm::HeadId;
+pub(crate) use rhythm::{build as build_voices, VoiceOwner};
 pub use rhythm::{GraceAttachment, HeadIndex, ItemIndex, ItemKind, VoiceIndex};
 
 use crate::decode::{Context, Result};
 use crate::names::Index;
 use crate::scalar::{position, Cut, Rational};
-use crate::Diagnostic;
+use crate::Fault;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CutSide {
@@ -70,12 +71,38 @@ pub(crate) struct WrittenRecord {
 /// Musical time has no bound in the format: a value beyond [`Rational`] exceeds
 /// the capacity of this implementation (core, Section 2.5).
 pub(crate) fn time<T>(result: std::result::Result<T, &'static str>, path: &str) -> Result<T> {
-    result.map_err(|message| Diagnostic::error(RESOURCE_LIMIT, path, message))
+    result.map_err(|_| {
+        let message = format!(
+            "A musical time here is beyond the range that this program can hold: fractions with up \
+             to {} above and {} below the line.",
+            i64::MAX,
+            u32::MAX
+        );
+        Fault::new(RESOURCE_LIMIT, path, message)
+    })
 }
 
 impl Index {
     pub fn measures(&self) -> &[MeasureIndex] {
         &self.measures
+    }
+
+    /// A measure in a sentence of a message.
+    pub(crate) fn describe(&self, measure: usize) -> String {
+        let name = self
+            .measures
+            .get(measure)
+            .and_then(|bar| bar.name.as_deref());
+        crate::message::measure(Some(measure), name)
+    }
+
+    /// A range of measures in a sentence of a message.
+    pub(crate) fn describe_range(&self, first: usize, last: usize) -> String {
+        if first == last {
+            self.describe(first)
+        } else {
+            format!("{} to {}", self.describe(first), self.describe(last))
+        }
     }
 
     pub fn written_position(&self, name: &str) -> Option<WrittenPosition> {
@@ -95,11 +122,9 @@ impl Index {
 
     /// Declaration index of a named measure.
     pub fn measure_ordinal(&self, name: &str) -> Option<usize> {
-        self.name(name)?
-            .pointer
-            .strip_prefix("/music/measures/")?
-            .parse()
-            .ok()
+        let entry = self.name(name)?;
+        let measure = entry.kind == crate::RecordKind::Measure;
+        measure.then(|| entry.place.position()).flatten()
     }
 
     pub(crate) fn measure_range(&self, measures: &[String; 2]) -> [usize; 2] {
@@ -179,7 +204,31 @@ impl Index {
     }
 }
 
-pub(crate) fn build(music: &mut crate::schema::Music, ctx: &mut Context<'_>) -> Result<()> {
-    measure::build(&mut music.measures, ctx)?;
-    rhythm::build(music, ctx)
+/// Reports the errors of the measures and of the voices in them.
+pub(crate) fn build(music: &mut crate::schema::Music, ctx: &mut Context<'_>) {
+    measure::build(&mut music.measures, ctx);
+    let owners = music.parts.iter().enumerate().flat_map(|(part, row)| {
+        row.voices
+            .iter()
+            .filter_map(move |voice| Some((part, voice.id.as_deref()?, voice)))
+    });
+    let owners = owners
+        .map(|(part, name, voice)| {
+            let owner = VoiceOwner {
+                part,
+                staff: ctx.index.rank(&voice.staff),
+                voice: ctx.index.rank(name),
+            };
+            (name, owner)
+        })
+        .collect();
+    let tremolos = music
+        .spans
+        .iter()
+        .flat_map(|spans| spans.tremolo.iter().flatten());
+    let halved = tremolos
+        .filter_map(|row| Some([row.from.as_str(), row.to.as_deref()?]))
+        .flatten()
+        .collect();
+    rhythm::build(&mut music.measures, &owners, &halved, ctx);
 }

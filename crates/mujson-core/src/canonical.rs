@@ -6,11 +6,11 @@ mod tables;
 
 use crate::codes::DUPLICATE_SPAN;
 use crate::decode::Wire;
-use crate::decode::{Context, Result};
+use crate::decode::{Context, Refused, Result};
 use crate::index::{CutSide, WrittenPosition};
 use crate::names::Index;
 use crate::scalar::{position, Cut, Rational};
-use crate::{input::child, Diagnostic};
+use crate::{input::child, message, Fault};
 
 type Scope = (Option<usize>, u8, usize);
 
@@ -21,16 +21,18 @@ const SPANS: usize = 7;
 const ROUTES: usize = SPANS + crate::schema::Spans::FIELDS.len();
 const OMISSIONS: usize = ROUTES + crate::schema::Routes::FIELDS.len();
 
-pub(crate) fn normalize_cuts(document: &mut crate::Document, ctx: &mut Context<'_>) -> Result<()> {
+pub(crate) fn normalize_cuts(document: &mut crate::Document, ctx: &mut Context<'_>) {
     for (path, code, keep_zero) in std::mem::take(&mut ctx.cuts) {
         let field = document
             .global_position_mut(&path)
             .expect("position field retains its address");
         let text = field.as_str();
-        let at = ctx
-            .index
-            .cut(text)
-            .ok_or_else(|| Diagnostic::error(code, &path, "Cut exceeds the measure length"))?;
+        let Some(at) = ctx.index.cut(text) else {
+            let (name, cut) = position(text).expect("checked position");
+            let measure = ctx.index.measure_ordinal(name).expect("checked measure");
+            ctx.report(beyond_measure(&ctx.index, code, &path, measure, cut));
+            continue;
+        };
         let (measure, _) = position(text).expect("checked position");
         let (canonical, kind) = if at.offset == ctx.index.measures[at.measure].length {
             (format!("{measure}@end"), "equivalent_spelling")
@@ -42,25 +44,52 @@ pub(crate) fn normalize_cuts(document: &mut crate::Document, ctx: &mut Context<'
             continue;
         };
         if canonical != text {
-            *field = canonical;
-            ctx.notice(kind, &path);
+            let written = std::mem::replace(field, canonical);
+            crate::scalar::spelling_notice(kind, &path, &written, field, ctx);
         }
     }
-    Ok(())
 }
 
+/// The error of a cut after the end of its measure.
+fn beyond_measure(
+    index: &Index,
+    code: &'static str,
+    path: &str,
+    measure: usize,
+    cut: impl std::fmt::Display,
+) -> Fault {
+    let bar = &index.measures[measure];
+    let name = message::measure(Some(measure), bar.name.as_deref());
+    let length = message::quarters(bar.length);
+    let message = format!(
+        "The offset {cut} is after the end of {name}, which is {length} long. Write an offset up to \
+         {}, or \"end\".",
+        bar.length
+    );
+    Fault::new(code, path, message)
+}
+
+/// The checks of the relations between records. `ctx.sound()?` ends a step that the next one builds
+/// on; the checks of one step report their errors together.
 pub(crate) fn finish(
     document: &mut crate::Document,
     ctx: &mut Context<'_>,
-) -> Result<(crate::RouteModel, crate::semantic::lyrics::Extents)> {
-    normalize_cuts(document, ctx)?;
-    local::finish(&document.music.parts, &mut document.music.measures, ctx)?;
+) -> std::result::Result<(crate::RouteModel, crate::semantic::lyrics::Extents), Refused> {
+    normalize_cuts(document, ctx);
+    local::finish(&document.music.parts, &mut document.music.measures, ctx);
+    ctx.sound()?;
     local::order_clefs(&mut document.music.measures, ctx);
-    let tremolos = crate::semantic::spans::written(document, ctx)?;
+    let tremolos = crate::semantic::spans::written(document, ctx);
+    // What follows needs the ends of the spans, which are sound, and not their extents.
+    let errors = ctx.errors();
     crate::appearance::normalize_text(document, ctx);
     crate::semantic::directions::compare_texts(document, ctx);
     crate::semantic::lyrics::normalize(document, ctx);
-    let mut ossias = crate::OssiaModel::build(document, ctx)?;
+    let ossias = crate::OssiaModel::build(document, ctx);
+    let mut ossias = ctx.attempt(ossias).ok_or(Refused)?;
+    if ctx.errors() > errors {
+        return Err(Refused);
+    }
     // Ossia extents determine their final declaration order. Finish the written
     // head table in that order before routes name heads, keeping notice order.
     let notices = std::mem::take(&mut ctx.notices);
@@ -71,26 +100,35 @@ pub(crate) fn finish(
         // Of the rows ordered before, only clefs can stand on an ossia staff.
         local::order_clefs(&mut document.music.measures, ctx);
     }
-    crate::semantic::spans::arpeggios(document, ctx)?;
+    crate::semantic::spans::arpeggios(document, ctx);
     ctx.index.finish_heads();
     ossias.rebase_addresses(document, &ctx.original);
     let mut routes = crate::RouteModel::build(document, ossias, ctx)?;
-    let extents = crate::semantic::check(document, &mut routes, &tremolos, ctx)?;
+    let extents = crate::semantic::check(document, &mut routes, &tremolos, ctx);
+    let extents = ctx.attempt(extents).ok_or(Refused)?;
     routes.canonicalize_repeat_counts(document.music.routes.as_mut(), ctx);
     let music = &mut document.music;
     local::order_directions(&mut music.measures, ctx);
     ctx.notices.append(declaration_notices);
     tables::voices(music, ctx);
-    signatures::check(music, ctx)?;
+    signatures::check(music, ctx);
     tables::music(music, ctx);
-    routes.ossias().check_written_keys(&ctx.index, music)?;
-    crate::derivations::check_written_pitches(music, &ctx.index, &routes)?;
-    finish_appearance(document, &routes, &extents, ctx)?;
+    let keys = routes.ossias().check_written_keys(&ctx.index, music);
+    ctx.attempt(keys);
+    let pitches = crate::derivations::check_written_pitches(music, &ctx.index, &routes);
+    ctx.attempt(pitches);
+    let appearance = finish_appearance(document, &routes, &extents, ctx);
+    ctx.attempt(appearance);
     for double in crate::semantic::spans::doubles(document) {
-        ctx.diagnostics.push(Diagnostic::error(
+        let table = double.table;
+        let error = Fault::new(
             DUPLICATE_SPAN,
-            &format!("/music/spans/{}/{}", double.table, double.row),
-            "The span repeats another one, which has the same fields and appearance",
+            format!("/music/spans/{table}/{}", double.row),
+            "This span is there twice: another one has the same fields and the same look.",
+        );
+        ctx.diagnostics.push(error.with_related(
+            format!("/music/spans/{table}/{}", double.first),
+            "first written here",
         ));
     }
     routes.rebase_addresses(document, &ctx.original);
@@ -106,7 +144,7 @@ fn finish_appearance(
     if ctx.appearance_order.iter().all(|table| table == "global") {
         return Ok(());
     }
-    if ctx.diagnostics.is_empty() {
+    if !ctx.refuses() {
         crate::appearance::check(document, routes, extents, ctx)?;
     }
     if let Some(appearance) = &mut document.appearance {
@@ -136,7 +174,14 @@ fn sorted<T, K: Ord>(
 ) {
     let keys: Vec<_> = rows.iter().map(|row| key(row, &ctx.index)).collect();
     if !keys.iter().is_sorted() {
-        ctx.notice("record_order", path);
+        ctx.notice(
+            "record_order",
+            path,
+            format_args!(
+                "The canonical form writes the entries of {} in another order.",
+                message::place(path)
+            ),
+        );
         let mut order: Vec<_> = (0..rows.len()).collect();
         order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
         ctx.reorder_records(path, &order);

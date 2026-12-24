@@ -1,7 +1,7 @@
 use super::*;
 use crate::codes::*;
 use crate::schema::{self, JumpDestination, Rounds, ScoreBoundary, VariableRounds};
-use crate::{input::child, ItemKind};
+use crate::{input::child, message, ItemKind};
 
 pub(super) struct Topology {
     pub(super) repeats: Vec<Repeat>,
@@ -13,7 +13,13 @@ pub(super) struct Topology {
 }
 
 impl Topology {
-    pub(super) fn build(document: &crate::Document, index: &Index) -> Result<Self> {
+    /// The errors of single records are reported together; those that compare the repeats come
+    /// after them.
+    pub(super) fn build(
+        document: &crate::Document,
+        index: &Index,
+    ) -> std::result::Result<Self, Vec<Fault>> {
+        let mut errors = Vec::new();
         let routes = document.music.routes.as_ref();
         let authored_repeats = routes
             .and_then(|rows| rows.repeat.as_deref())
@@ -29,12 +35,14 @@ impl Topology {
             .as_ref()
             .and_then(|row| row.repeat.as_deref())
             .unwrap_or_default();
-        let mut repeats = authored_repeats
-            .iter()
-            .enumerate()
-            .map(|(i, row)| repeat(index, i, row, pins))
-            .collect::<Result<Vec<_>>>()?;
-        let derived = super::passes::strophic(document, index)?;
+        let mut repeats = Vec::new();
+        for (i, row) in authored_repeats.iter().enumerate() {
+            match repeat(index, i, row, pins) {
+                Ok(repeat) => repeats.push(repeat),
+                Err(error) => errors.push(error),
+            }
+        }
+        let derived = super::passes::strophic(document, index).map_err(|error| vec![error])?;
         let mut strophic = None;
         if let Some(repeat) = derived {
             strophic = Some(repeats.len());
@@ -44,11 +52,12 @@ impl Topology {
             + authored_targets.len()
             + authored_jumps.len();
         if count > 16_384 * 8 || index.measures().len() > 16_384 {
-            return Err(Diagnostic::error(
+            return Err(vec![Fault::new(
                 RESOURCE_LIMIT,
                 "",
-                "Route topology exceeds measure capacity",
-            ));
+                "The score has more measures, repeats or jumps than this program can follow: up to \
+                 16384 measures.",
+            )]);
         }
         repeats.sort_by_key(|r| (r.first, std::cmp::Reverse(r.last)));
         let mut containing = vec![vec![]; index.measures().len()];
@@ -62,14 +71,26 @@ impl Topology {
                 stack.pop();
             }
             if let Some(parent) = stack.last().map(|&j| &repeats[j]) {
-                if repeat.last > parent.last
-                    || [repeat.first, repeat.last] == [parent.first, parent.last]
-                {
-                    return Err(Diagnostic::error(
-                        INVALID_REPEAT,
-                        &child(&repeat.pointer, "measures"),
-                        "Repeat intervals cross or duplicate each other",
+                let this = index.describe_range(repeat.first, repeat.last);
+                let around = index.describe_range(parent.first, parent.last);
+                let mut error = |message| {
+                    let error =
+                        Fault::new(INVALID_REPEAT, child(&repeat.pointer, "measures"), message);
+                    errors.push(error.with_related(
+                        child(&parent.pointer, "measures"),
+                        format!("the repeat of {around}"),
                     ));
+                };
+                if [repeat.first, repeat.last] == [parent.first, parent.last] {
+                    error(format!("This repeat of {this} is there twice."));
+                    continue;
+                }
+                if repeat.last > parent.last {
+                    error(format!(
+                        "This repeat of {this} crosses the one of {around}. One repeat must lie inside \
+                         the other, or after it."
+                    ));
+                    continue;
                 }
                 // The repeats further out hold the parent in one part, and
                 // so this one too.
@@ -78,21 +99,19 @@ impl Topology {
                     let inside = ending.first <= repeat.first && repeat.last <= ending.last;
                     !apart && !inside
                 }) {
-                    return Err(Diagnostic::error(
-                        INVALID_REPEAT,
-                        &child(&repeat.pointer, "measures"),
-                        "A repeat crosses an ending boundary of the repeat around it",
+                    error(format!(
+                        "This repeat of {this} crosses the start or the end of an ending of the repeat \
+                         around it."
                     ));
+                    continue;
                 }
             }
             stack.push(i);
             memberships += repeat.last - repeat.first + 1;
             if memberships > PROOF_BUDGET {
-                return Err(Diagnostic::error(
-                    RESOURCE_LIMIT,
-                    &repeat.pointer,
-                    "Repeat membership exceeds configured capacity",
-                ));
+                let message =
+                    "The repeats inside one another are more than this program can follow.";
+                return Err(vec![Fault::new(RESOURCE_LIMIT, &repeat.pointer, message)]);
             }
             for owners in &mut containing[repeat.first..=repeat.last] {
                 owners.push(i);
@@ -102,7 +121,7 @@ impl Topology {
         let mut targets = BTreeMap::new();
         for (i, row) in authored_targets.iter().enumerate() {
             let at = index.cut(&row.at).expect("checked route cut").into();
-            check_cut(index, at, &child("/music/routes/target", i))?;
+            errors.extend(check_cut(index, at, &child("/music/routes/target", i)));
             if let Some(id) = row.id.as_deref() {
                 targets.insert(id, at);
             }
@@ -117,7 +136,7 @@ impl Topology {
         for (i, row) in authored_jumps.iter().enumerate() {
             let pointer = child("/music/routes/jump", i);
             let from = index.cut(&row.at).expect("checked route cut").into();
-            check_cut(index, from, &pointer)?;
+            errors.extend(check_cut(index, from, &pointer));
             let to = match &row.to {
                 JumpDestination::Boundary(ScoreBoundary::Start) => Some(RouteCut::default()),
                 JumpDestination::Boundary(ScoreBoundary::End) => None,
@@ -126,16 +145,25 @@ impl Topology {
             let returns = to.is_some_and(|to| to <= from);
             let optional = row.optional == Some(true);
             let con_replica = row.replica == Some(crate::schema::RepeatReplica::Con);
-            if optional && (returns || row.text.is_none() || con_replica) {
-                return Err(Diagnostic::error(INVALID_CHOICE, &pointer,
-                    "An optional jump requires printed text and a forward destination without replaying repeats"));
-            }
-            if !returns && con_replica {
-                return Err(Diagnostic::error(
-                    INVALID_ROUTE,
-                    &pointer,
-                    "Only a backward jump may replay repeats",
-                ));
+            let wrong = if optional && returns {
+                Some("This jump is optional and goes back. An optional jump is a cut and goes forward.")
+            } else if optional && row.text.is_none() {
+                Some("\"text\" is missing. An optional jump needs a printed text, which tells the player.")
+            } else if con_replica && !returns {
+                Some(
+                    "This jump goes forward and has \"replica\": \"con\". Only a jump back can play the \
+                     repeats again.",
+                )
+            } else {
+                None
+            };
+            if let Some(message) = wrong {
+                let code = if optional {
+                    INVALID_CHOICE
+                } else {
+                    INVALID_ROUTE
+                };
+                errors.push(Fault::new(code, &pointer, message));
             }
             if let Some(to) = to {
                 cuts[to.measure].push(to.offset);
@@ -155,6 +183,9 @@ impl Topology {
                     |times| times.iter().copied().collect(),
                 ),
             });
+        }
+        if !errors.is_empty() {
+            return Err(errors);
         }
         for cuts in &mut cuts {
             cuts.sort_unstable();
@@ -211,25 +242,23 @@ impl Topology {
     }
 }
 
-fn check_cut(index: &Index, at: RouteCut, pointer: &str) -> Result<()> {
-    for item in index.measures()[at.measure]
-        .voices
-        .iter()
-        .flat_map(|voice| &voice.items)
-    {
-        if item.onset < at.offset
+fn check_cut(index: &Index, at: RouteCut, pointer: &str) -> Option<Fault> {
+    let bar = &index.measures()[at.measure];
+    let items = bar.voices.iter().flat_map(|voice| &voice.items);
+    let crossing = items.into_iter().find(|item| {
+        item.onset < at.offset
             && at.offset < item.end
             && (item.kind == ItemKind::Tuplet
                 || item.heads.iter().any(|head| head.kind != RecordKind::Rest))
-        {
-            return Err(Diagnostic::error(
-                CROSSED_ROUTE_CUT,
-                pointer,
-                "A note, chord or tuplet crosses the route cut",
-            ));
-        }
-    }
-    Ok(())
+    })?;
+    let message = format!(
+        "This place, {} after the start of {}, is in the middle of a note, chord or tuplet. A jump \
+         can only leave or arrive between two items.",
+        message::quarters(at.offset),
+        index.describe(at.measure)
+    );
+    let error = Fault::new(CROSSED_ROUTE_CUT, pointer, message);
+    Some(error.with_related(&crossing.pointer, "crosses this place"))
 }
 
 fn repeat(
@@ -258,10 +287,15 @@ fn repeat(
                 }]),
             ),
             (RepeatKind::Open, _) | (_, schema::Ending::Open(_)) => {
-                return Err(Diagnostic::error(
+                let message = if kind == RepeatKind::Open {
+                    "This repeat is open. Its endings have \"when\" and not \"times\"."
+                } else {
+                    "This repeat is not open. Its endings have \"times\" and not \"when\"."
+                };
+                return Err(Fault::new(
                     INVALID_ROUTE_ENDING,
-                    &child(&endings_path, i),
-                    "Ending selector does not match repeat kind",
+                    child(&endings_path, i),
+                    message,
                 ));
             }
             (_, schema::Ending::Counted(row)) => {
@@ -275,16 +309,34 @@ fn repeat(
     let mut covered = Numbers::new();
     let mut previous = None;
     for (i, ending) in &endings {
-        if ending.first < first
-            || ending.last > last
-            || previous.is_some_and(|prior| prior + 1 != ending.first)
-            || !ending.times.iter().all(|n| covered.insert(*n))
-        {
-            return Err(Diagnostic::error(
-                INVALID_ROUTE_ENDING,
-                &child(&endings_path, i),
-                "Ending group must be contiguous with disjoint pass sets",
-            ));
+        let here = index.describe_range(ending.first, ending.last);
+        let mut other = None;
+        let message = if ending.first < first || ending.last > last {
+            Some(format!(
+                "This ending, {here}, is not inside its repeat, {}.",
+                index.describe_range(first, last)
+            ))
+        } else if let Some(prior) = previous.filter(|prior| prior + 1 != ending.first) {
+            Some(format!(
+                "This ending, {here}, must begin right after the one before it, which ends with {}.",
+                index.describe(prior)
+            ))
+        } else {
+            let twice = ending.times.iter().find(|&&pass| !covered.insert(pass));
+            twice.map(|pass| {
+                let taken = endings
+                    .iter()
+                    .find(|(_, ending)| ending.times.contains(pass));
+                other = taken.map(|(j, _)| child(&endings_path, j));
+                format!("Pass {pass} already has another ending of this repeat.")
+            })
+        };
+        if let Some(message) = message {
+            let mut error = Fault::new(INVALID_ROUTE_ENDING, child(&endings_path, i), message);
+            if let Some(other) = other {
+                error = error.with_related(other, "the other ending");
+            }
+            return Err(error);
         }
         previous = Some(ending.last);
     }
@@ -294,40 +346,50 @@ fn repeat(
         _ => None,
     };
     let implied = covered.last().copied();
-    if explicit
+    if let Some((explicit, implied)) = explicit
         .zip(implied)
-        .is_some_and(|(explicit, implied)| explicit != implied)
+        .filter(|(explicit, implied)| explicit != implied)
     {
-        return Err(Diagnostic::error(
+        let message = format!(
+            "\"rounds\" is {explicit}, and the endings go up to pass {implied}. The two must agree."
+        );
+        return Err(Fault::new(
             INVALID_ROUTE,
-            &child(&pointer, "rounds"),
-            "Repeat rounds contradict the ending times",
+            child(&pointer, "rounds"),
+            message,
         ));
     }
     let rounds = explicit.or(implied).unwrap_or(DEFAULT_REPEAT_ROUNDS);
-    if previous.is_some_and(|end| end != last) {
-        return Err(Diagnostic::error(
-            INVALID_ROUTE_ENDING,
-            &endings_path,
-            "The last ending must end at the repeat end",
-        ));
+    if let Some(end) = previous.filter(|&end| end != last) {
+        let message = format!(
+            "The last ending ends with {}, and the repeat with {}. The two must end together.",
+            index.describe(end),
+            index.describe(last)
+        );
+        return Err(Fault::new(INVALID_ROUTE_ENDING, &endings_path, message));
     }
     if !endings.is_empty() && covered.len() as u64 != u64::from(rounds) {
-        return Err(Diagnostic::error(
-            INVALID_ROUTE_ENDING,
-            &endings_path,
-            "Ending numbers must cover every repeat pass",
-        ));
+        let missing = (1..=rounds).filter(|pass| !covered.contains(pass)).take(7);
+        let message = format!(
+            "The repeat is played {rounds} times, and no ending is for {}.",
+            message::passes(missing)
+        );
+        return Err(Fault::new(INVALID_ROUTE_ENDING, &endings_path, message));
     }
     if kind == RepeatKind::Optional && rounds != DEFAULT_REPEAT_ROUNDS
         || kind == RepeatKind::Open
             && !endings.is_empty()
             && (endings.len() != 2 || endings[0].times != Numbers::from([1]))
     {
-        return Err(Diagnostic::error(
+        return Err(Fault::new(
             INVALID_ROUTE_ENDING,
             &endings_path,
-            "Invalid endings for variable repeat",
+            if kind == RepeatKind::Open {
+                "An open repeat has no endings or two: first the one for \"again\", then the one for \
+                 leaving it."
+            } else {
+                "An optional repeat is played once or twice. Its endings are for passes 1 and 2."
+            },
         ));
     }
     let print_start = pins

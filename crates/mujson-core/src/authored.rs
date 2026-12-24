@@ -1,11 +1,11 @@
 //! Admission for a program-built document. Field and record rules are shared
 //! with the reader, without constructing a wire document or parsing JSON text.
-use crate::codes::*;
 use crate::decode::{self, Context, Result, Wire};
-use crate::input::{child, Source};
+use crate::input::Source;
+use crate::path::Path;
 use crate::scalar::Rule;
 use crate::schema::{Appearance, Document, Item, NamedRows};
-use crate::{Diagnostic, Read, Refusal, FORMAT_VERSION};
+use crate::{Read, Refusal, FORMAT_VERSION};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -25,8 +25,10 @@ pub(crate) fn check_with_paths(
 pub(crate) fn check_with_rewritings(
     document: Document,
 ) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
-    let mut source = Source::default();
-    source.authored_bytes = true;
+    let source = Source {
+        authored_bytes: true,
+        ..Source::default()
+    };
     check_from(document, source, crate::MAX_DOCUMENT_BYTES)
 }
 
@@ -37,76 +39,93 @@ fn check_from(
 ) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
     check_tuplet_depth(&document)?;
     if document.compact_len() > budget {
-        return Err(
-            Diagnostic::error(RESOURCE_LIMIT, "", "Document exceeds the byte budget").into(),
-        );
+        return Err(crate::input::too_long(budget).into());
     }
     // Preserve the reader's synthesized location if a hand-built name-keyed
     // table repeats a key.
     if duplicate_keys(&document) {
         let wire = serde_json::to_vec(&document)
-            .map_err(|error| decode::invalid("", error.to_string()))?;
+            .map_err(|error| decode::invalid(&Path::default(), error.to_string()))?;
         return crate::admit(&wire, false, budget).map(|read| (read, Default::default()));
     }
     if document.format_version != FORMAT_VERSION {
-        return Err(Diagnostic::error(
-            UNSUPPORTED_VERSION,
-            "/format_version",
-            format!("Unsupported format version {}", document.format_version),
-        )
-        .into());
+        return Err(decode::other_version(document.format_version).into());
     }
     let mut ctx = Context::new(source);
+    let root = Path::default();
+    let music = root.field("music");
     let mut rules = Value::String(std::mem::take(&mut document.derivation_rules));
-    Rule::Rules.apply(&mut rules, "/derivation_rules", &mut ctx)?;
+    let result = Rule::Rules.apply(&mut rules, &root.field("derivation_rules"), &mut ctx);
+    ctx.attempt(result);
     document.derivation_rules = rules.as_str().unwrap().into();
-    normalize_optional(&mut document.metadata, "/metadata", &mut ctx)?;
+    normalize_optional(&mut document.metadata, &root.field("metadata"), &mut ctx)?;
     if let Some(page_texts) = &mut document.page_texts {
-        normalize_list(page_texts, "/page_texts", &mut ctx)?;
+        normalize_list(page_texts, &root.field("page_texts"), &mut ctx)?;
         if page_texts.is_empty() {
             document.page_texts = None;
         }
     }
-    normalize_list(&mut document.music.parts, "/music/parts", &mut ctx)?;
-    normalize_list(&mut document.music.measures, "/music/measures", &mut ctx)?;
-    normalize_optional(&mut document.music.spans, "/music/spans", &mut ctx)?;
-    normalize_optional(&mut document.music.routes, "/music/routes", &mut ctx)?;
+    normalize_list(&mut document.music.parts, &music.field("parts"), &mut ctx)?;
+    normalize_list(
+        &mut document.music.measures,
+        &music.field("measures"),
+        &mut ctx,
+    )?;
+    normalize_optional(&mut document.music.spans, &music.field("spans"), &mut ctx)?;
+    normalize_optional(&mut document.music.routes, &music.field("routes"), &mut ctx)?;
     if let Some(omissions) = &mut document.music.omissions {
-        normalize_list(omissions, "/music/omissions", &mut ctx)?;
+        normalize_list(omissions, &music.field("omissions"), &mut ctx)?;
         if omissions.is_empty() {
             document.music.omissions = None;
         }
     }
     if let Some(appearance) = document.appearance.take() {
-        let value = normalize_wire(&appearance, "/appearance", &mut ctx)?;
-        if let Some(fields) = value.as_object().filter(|fields| !fields.is_empty()) {
-            ctx.appearance_order.extend(fields.keys().cloned());
-            document.appearance = Some(from_wire::<Appearance>(value, "/appearance")?);
+        let value = normalize_wire(&appearance, &root.field("appearance"), &mut ctx)?;
+        match value {
+            Some(Value::Object(fields)) if fields.is_empty() => {}
+            Some(value) => {
+                let fields = value.as_object().into_iter().flatten();
+                ctx.appearance_order
+                    .extend(fields.map(|(key, _)| key.clone()));
+                document.appearance =
+                    Some(from_wire::<Appearance>(value, &root.field("appearance"))?);
+            }
+            None => document.appearance = Some(appearance),
         }
     }
-    normalize_optional(&mut document.lyrics, "/lyrics", &mut ctx)?;
+    normalize_optional(&mut document.lyrics, &root.field("lyrics"), &mut ctx)?;
+    if ctx.refuses() {
+        let file = serde_json::to_value(&document)
+            .map_err(|error| decode::invalid(&Path::default(), error.to_string()))?;
+        crate::partial::check(file, &mut ctx);
+        return Err(ctx.refusal());
+    }
     decode::finish_with_paths(document, ctx, budget)
 }
 
 fn normalize_list<T: Wire + Serialize>(
     rows: &mut [T],
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
     for (i, row) in rows.iter_mut().enumerate() {
-        let path = child(path, i);
-        *row = from_wire(normalize_wire(row, &path, ctx)?, &path)?;
+        let path = path.entry(i);
+        if let Some(wire) = normalize_wire(row, &path, ctx)? {
+            *row = from_wire(wire, &path)?;
+        }
     }
     Ok(())
 }
 
 fn normalize_optional<T: Wire + Serialize>(
     row: &mut Option<T>,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
     if let Some(value) = row {
-        let mut wire = normalize_wire(value, path, ctx)?;
+        let Some(mut wire) = normalize_wire(value, path, ctx)? else {
+            return Ok(());
+        };
         *row = if Rule::Empty.apply(&mut wire, path, ctx)? {
             None
         } else {
@@ -116,18 +135,21 @@ fn normalize_optional<T: Wire + Serialize>(
     Ok(())
 }
 
+/// None when the record has errors, which are reported; it then stays as it was.
 fn normalize_wire<T: Wire + Serialize>(
     record: &T,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
+    let before = ctx.errors();
     let mut value =
         serde_json::to_value(record).map_err(|error| decode::invalid(path, error.to_string()))?;
-    T::process(&mut value, path, ctx).map_err(|error| ctx.source_error(error))?;
-    Ok(value)
+    let result = T::process(&mut value, path, ctx);
+    ctx.attempt(result);
+    Ok((ctx.errors() == before).then_some(value))
 }
 
-fn from_wire<T: Wire>(wire: Value, path: &str) -> Result<T> {
+fn from_wire<T: Wire>(wire: Value, path: &Path) -> Result<T> {
     serde_json::from_value(wire).map_err(|error| decode::invalid(path, error.to_string()))
 }
 
@@ -146,19 +168,19 @@ fn duplicate_keys(document: &Document) -> bool {
 
 fn check_tuplet_depth(document: &Document) -> Result<()> {
     const FIRST_ITEM_DEPTH: usize = 6;
-    fn check_leaf(value: &Value, path: &str, depth: usize) -> Result<()> {
+    fn check_leaf(value: &Value, path: &Path, depth: usize) -> Result<()> {
         if depth >= Source::MAX_DEPTH {
-            return Err(depth_error(path));
+            return Err(crate::input::too_deep(path));
         }
         match value {
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    check_leaf(value, &child(path, key), depth + 1)?;
+                    check_leaf(value, &path.key(key.as_str()), depth + 1)?;
                 }
             }
             Value::Array(values) => {
                 for (i, value) in values.iter().enumerate() {
-                    check_leaf(value, &child(path, i), depth + 1)?;
+                    check_leaf(value, &path.entry(i), depth + 1)?;
                 }
             }
             _ => {}
@@ -166,24 +188,16 @@ fn check_tuplet_depth(document: &Document) -> Result<()> {
         Ok(())
     }
 
-    fn depth_error(path: &str) -> Diagnostic {
-        Diagnostic::error(
-            RESOURCE_LIMIT,
-            path,
-            "JSON nesting exceeds the reading budget",
-        )
-    }
-
-    fn walk(rows: &[Item], path: &str, depth: usize) -> Result<()> {
+    fn walk(rows: &[Item], path: &Path, depth: usize) -> Result<()> {
         for (i, row) in rows.iter().enumerate() {
             if depth >= Source::MAX_DEPTH {
-                return Err(depth_error(&child(path, i)));
+                return Err(crate::input::too_deep(&path.entry(i)));
             }
             if let Item::Tuplet(tuplet) = row {
-                walk(&tuplet.items, &child(&child(path, i), "items"), depth + 2)?;
+                walk(&tuplet.items, &path.entry(i).field("items"), depth + 2)?;
             } else if depth > Source::MAX_DEPTH - 16 {
                 // All remaining record variants have fixed structural depth.
-                let path = child(path, i);
+                let path = path.entry(i);
                 let node = serde_json::to_value(row)
                     .map_err(|error| decode::invalid(&path, error.to_string()))?;
                 check_leaf(&node, &path, depth)?;
@@ -191,9 +205,10 @@ fn check_tuplet_depth(document: &Document) -> Result<()> {
         }
         Ok(())
     }
+    let measures = Path::default().field("music").field("measures");
     for (measure, bar) in document.music.measures.iter().enumerate() {
         for (voice, items) in bar.voices.iter().flat_map(|rows| &rows.0) {
-            let path = child(&format!("/music/measures/{measure}/voices"), voice);
+            let path = measures.entry(measure).field("voices").key(voice.as_str());
             walk(items, &path, FIRST_ITEM_DEPTH)?;
         }
     }

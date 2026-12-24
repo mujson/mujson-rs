@@ -256,8 +256,10 @@ impl OssiaModel {
                             continue;
                         }
                         self.written_key_at(staff, part, at, &transposition).map_err(|code| {
-                                crate::Diagnostic::error(code, &format!("/music/measures/{measure}/context/{table}/{i}"),
-                                    "The written key cannot be expressed in the supported signature range")
+                                crate::Fault::new(code, format!("/music/measures/{measure}/context/{table}/{i}"),
+                                    "This key signature cannot be written for the transposition of the \
+                                     part: it would need more than 7 accidentals, or it is not a major \
+                                     or minor one.")
                             })?;
                     }
                 }

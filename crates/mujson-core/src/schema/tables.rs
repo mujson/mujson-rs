@@ -1,9 +1,6 @@
 use super::*;
 use crate::codes::*;
-use crate::{
-    input::child,
-    names::{Owner, RecordKind, Target},
-};
+use crate::names::{Owner, RecordKind, Target};
 
 /// A JSON object keyed by declared score names, in declaration order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,7 +50,7 @@ fn named_len<T: Wire>(rows: &NamedRows<T>) -> usize {
 
 fn table<T: Wire>(
     value: &mut Value,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
     target: Target,
 ) -> Result<()> {
@@ -61,13 +58,13 @@ fn table<T: Wire>(
     let voices = target.kinds == [RecordKind::Voice];
     let mut empty = Vec::new();
     for (name, list) in rows.iter_mut() {
-        let path = child(path, name);
+        let path = ctx.source.key(path, name);
         ctx.reference(name, &path, target, Owner::Any);
         let part = ctx.index.name(name).and_then(|entry| entry.part);
         let previous = std::mem::replace(&mut ctx.part, part);
         let result = T::process(list, &path, ctx);
+        ctx.attempt_records::<T>(result, list, &path);
         ctx.part = previous;
-        result?;
         if list.as_array().is_some_and(Vec::is_empty) {
             ctx.notice(
                 if voices {
@@ -76,6 +73,10 @@ fn table<T: Wire>(
                     "empty_collection"
                 },
                 &path,
+                format_args!(
+                    "The list of {} is empty and can be left out.",
+                    crate::message::quote(name)
+                ),
             );
             empty.push(name.clone());
         }
@@ -84,7 +85,11 @@ fn table<T: Wire>(
         rows.shift_remove(&name);
     }
     if !voices && !rows.keys().map(|name| ctx.index.rank(name)).is_sorted() {
-        ctx.notice("record_order", path);
+        ctx.notice(
+            "record_order",
+            path,
+            format_args!("The parts are in another order here than in \"parts\"."),
+        );
         let mut ordered: Vec<_> = std::mem::take(rows).into_iter().collect();
         ordered.sort_by_key(|(name, _)| ctx.index.rank(name));
         rows.extend(ordered);
@@ -93,11 +98,13 @@ fn table<T: Wire>(
 }
 
 impl Wire for NamedRows<Vec<Item>> {
+    const KINDS: Kinds = Vec::<Item>::KINDS;
+
     fn compact_len(&self) -> usize {
         named_len(self)
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         table::<Vec<Item>>(
             value,
             path,
@@ -107,11 +114,13 @@ impl Wire for NamedRows<Vec<Item>> {
     }
 }
 impl Wire for NamedRows<Vec<LyricLine>> {
+    const KINDS: Kinds = Vec::<LyricLine>::KINDS;
+
     fn compact_len(&self) -> usize {
         named_len(self)
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         table::<Vec<LyricLine>>(
             value,
             path,

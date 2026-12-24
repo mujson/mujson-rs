@@ -3,7 +3,9 @@
 //! A thin command over `mujson-core`; run `mujson-check --help` for usage, output
 //! formats and exit statuses.
 #![warn(missing_docs)]
-use mujson_core::{Diagnostic, Notice, Read, Refusal, Severity, MAX_DOCUMENT_BYTES};
+use mujson_core::{
+    Diagnostic, DiagnosticOrigin, Notice, Read, Refusal, Severity, MAX_DOCUMENT_BYTES,
+};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Write};
@@ -28,8 +30,9 @@ commands:
   check FILE        Read and check FILE; print every diagnostic and notice on stdout,
                     and for an accepted file whether it is canonical.
     --json          Print one JSON object {\"diagnostics\": [...], \"notices\": [...]}
-                    on one line instead of text lines, with \"canonical\": true or
-                    false for an accepted file.
+                    on one line instead of text, with \"canonical\": true or false for
+                    an accepted file, and with \"omitted\": N when N further errors
+                    were found and left out.
   format FILE       Check FILE and write its canonical form to stdout. A refused file or
                     one declaring unknown derivation rules is not written; its findings
                     go to stderr.
@@ -45,11 +48,15 @@ commands:
   -h, --help        Print this text.
   -V, --version     Print the version of the program and of the format.
 
-text output, one line per finding:
-  SEVERITY CODE POINTER [(LINE:COLUMN)] MESSAGE        (diagnostics)
-  SEVERITY CODE KIND POINTER [measure=ID] [event=ID]   (notices)
+text output, for each finding:
+  SEVERITY[CODE]: MESSAGE             (a notice: SEVERITY[CODE KIND]: MESSAGE)
+    --> FILE:LINE:COLUMN POINTER
+      WHAT IS THERE                   (for each related place)
+      --> FILE:LINE:COLUMN POINTER
 and for an accepted file the last line `canonical` or `not canonical`.
-SEVERITY is error, warning or info; POINTER is a JSON pointer into FILE.
+SEVERITY is error, warning or info; POINTER is a JSON pointer into FILE. The
+independent errors of a file are printed together, at most 100. Some errors are
+found only when others have been repaired.
 
 exit status:
   0   accepted with at most info notices (format: written)
@@ -115,14 +122,6 @@ fn parse(args: &[OsString]) -> Result<Command, &'static str> {
     }
 }
 
-fn severity_name(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Error => "error",
-        Severity::Warning => "warning",
-        Severity::Info => "info",
-    }
-}
-
 fn severity_exit(severity: Severity) -> u8 {
     match severity {
         Severity::Error => 2,
@@ -140,64 +139,68 @@ fn read(path: &Path) -> Result<(Read, bool), Refusal> {
                 .read_to_end(&mut bytes)
         })
         .map_err(|error| {
-            Refusal::from(Diagnostic {
-                origin: mujson_core::DiagnosticOrigin::File,
-                code: FILE_IO,
-                severity: Severity::Error,
-                pointer: String::new(),
-                message: format!("{}: {error}", path.display()),
-                location: None,
-            })
+            let message = format!("{}: {error}", path.display());
+            let error = Diagnostic::new(FILE_IO, Severity::Error, "", message);
+            Refusal::from(error.with_origin(DiagnosticOrigin::File))
         })?;
-    let read = mujson_core::read(&bytes)?;
+    let mut read = mujson_core::read(&bytes)?;
+    mujson_core::locate(&bytes, &mut read.notices);
     let canonical = mujson_core::write(&read.score) == bytes;
     Ok((read, canonical))
 }
 
-fn report(
+fn print_refusal(
     mut out: impl Write,
     json: bool,
-    diagnostics: &[Diagnostic],
+    file: &Path,
+    refusal: &Refusal,
+) -> io::Result<u8> {
+    let Refusal {
+        diagnostics,
+        omitted,
+        ..
+    } = refusal;
+    if json {
+        let mut value = serde_json::json!({"diagnostics": diagnostics, "notices": []});
+        if *omitted > 0 {
+            value["omitted"] = (*omitted).into();
+        }
+        writeln!(out, "{value}")?;
+    } else {
+        let file = file.display().to_string();
+        for diagnostic in diagnostics {
+            writeln!(out, "{}\n", diagnostic.display(&file))?;
+        }
+        let shown = match diagnostics.len() {
+            1 => "1 error".into(),
+            count => format!("{count} errors"),
+        };
+        match omitted {
+            0 => writeln!(out, "{shown}")?,
+            _ => writeln!(out, "{shown} shown, {omitted} more left out")?,
+        }
+    }
+    out.flush()?;
+    Ok(2)
+}
+
+fn print_notices(
+    mut out: impl Write,
+    json: bool,
+    file: &Path,
     notices: &[Notice],
     canonical: Option<bool>,
 ) -> io::Result<u8> {
     if json {
-        let mut value = serde_json::json!({"diagnostics": diagnostics, "notices": notices});
+        let mut value = serde_json::json!({"diagnostics": [], "notices": notices});
         if let Some(canonical) = canonical {
             value["canonical"] = canonical.into();
         }
-        serde_json::to_writer(&mut out, &value)?;
-        writeln!(out)?;
+        writeln!(out, "{value}")?;
     } else {
-        for diagnostic in diagnostics {
-            write!(
-                out,
-                "{} {} {}",
-                severity_name(diagnostic.severity),
-                diagnostic.code,
-                diagnostic.pointer
-            )?;
-            if let Some((line, column)) = diagnostic.location {
-                write!(out, " ({line}:{column})")?;
-            }
-            writeln!(out, " {}", diagnostic.message)?;
-        }
+        let file = file.display().to_string();
         for notice in notices {
-            write!(
-                out,
-                "{} {} {} {}",
-                severity_name(notice.severity),
-                notice.code,
-                notice.kind,
-                notice.pointer
-            )?;
-            if let Some(measure) = &notice.measure {
-                write!(out, " measure={measure}")?;
-            }
-            if let Some(event) = &notice.event {
-                write!(out, " event={event}")?;
-            }
-            writeln!(out)?;
+            writeln!(out, "{}\n", notice.display(&file))?;
         }
         match canonical {
             Some(true) => writeln!(out, "canonical")?,
@@ -206,32 +209,22 @@ fn report(
         }
     }
     out.flush()?;
-    Ok(diagnostics
-        .iter()
-        .map(|row| row.severity)
-        .chain(notices.iter().map(|row| row.severity))
-        .map(severity_exit)
-        .max()
-        .unwrap_or(0))
+    let exits = notices.iter().map(|row| severity_exit(row.severity));
+    Ok(exits.max().unwrap_or(0))
 }
 
 fn format(command: Output, input: &Path, drop_derived: bool) -> io::Result<u8> {
     let read = match read(input) {
         Ok((read, _)) => read,
-        Err(refusal) => return report(io::stderr().lock(), false, &refusal.diagnostics, &[], None),
+        Err(refusal) => return print_refusal(io::stderr().lock(), false, input, &refusal),
     };
     if let Some(notice) = read
         .notices
         .iter()
         .find(|notice| notice.code == mujson_core::codes::UNKNOWN_DERIVATION_RULES)
     {
-        report(
-            io::stderr().lock(),
-            false,
-            &[],
-            std::slice::from_ref(notice),
-            None,
-        )?;
+        let notices = std::slice::from_ref(notice);
+        print_notices(io::stderr().lock(), false, input, notices, None)?;
         return Ok(2);
     }
     let mut score = read.score;
@@ -294,9 +287,9 @@ fn run(command: Command) -> io::Result<u8> {
         Command::Check { input, json } => match read(&input) {
             Ok((read, canonical)) => {
                 let out = io::stdout().lock();
-                report(out, json, &[], &read.notices, Some(canonical))
+                print_notices(out, json, &input, &read.notices, Some(canonical))
             }
-            Err(refusal) => report(io::stdout().lock(), json, &refusal.diagnostics, &[], None),
+            Err(refusal) => print_refusal(io::stdout().lock(), json, &input, &refusal),
         },
         Command::Format {
             input,

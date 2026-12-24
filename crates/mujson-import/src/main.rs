@@ -3,7 +3,6 @@
 //! A thin command over the `mujson-import` library; run `mujson-import --help`
 //! for usage, options and exit statuses.
 #![warn(missing_docs)]
-use mujson_core::{Diagnostic, Severity};
 use mujson_import::{
     import_musicxml_bytes_with_options, AnalysisLabels, ImportOptions, PageTextsFromMetadata,
     SourceWithoutBeams, VoiceHomeStaff, MAX_XML_BYTES,
@@ -29,11 +28,13 @@ into a canonical MuJSON score (format version 0).
 usage: mujson-import FILE [-o OUT] [OPTION]...
 
 FILE comes first. The score is written to stdout, or to OUT with -o OUT (OUT
-must not exist). Findings go to stderr, one line each:
-  SEVERITY CODE LOCATION MESSAGE   (source findings and refusals; LOCATION is
-                                   LINE:COLUMN in the source, or a JSON pointer)
-  SEVERITY CODE POINTER KIND       (notices of the MuJSON checker)
-SEVERITY is error, warning or info.
+must not exist). Findings go to stderr, each as:
+  SEVERITY[CODE]: MESSAGE             (a notice of the MuJSON checker:
+                                      SEVERITY[CODE KIND]: MESSAGE)
+    --> FILE:LINE:COLUMN POINTER
+SEVERITY is error, warning or info; POINTER is a JSON pointer into the score
+made from FILE. A finding without a place in FILE has only the pointer. Related
+places follow in the same form, indented.
 
 options (each at most once; the last two stand alone):
   --voice-home-staff first|majority      staff of a voice whose notes are on
@@ -129,38 +130,20 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
     Ok(command)
 }
 
-fn severity(value: Severity) -> &'static str {
-    match value {
-        Severity::Error => "error",
-        Severity::Warning => "warning",
-        Severity::Info => "info",
-    }
-}
-
-fn diagnostic(row: &Diagnostic) {
-    let mut location = row.pointer.clone();
-    if let Some((line, column)) = row.location {
-        location = format!("{line}:{column}");
-    }
-    eprintln!(
-        "{} {} {} {}",
-        severity(row.severity),
-        row.code,
-        location,
-        row.message
-    );
-}
-
 fn run(command: Command) -> io::Result<u8> {
     let mut bytes = Vec::new();
-    File::open(command.input)?
+    File::open(&command.input)?
         .take(MAX_XML_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
+    let file = command.input.display().to_string();
     let result = match import_musicxml_bytes_with_options(&bytes, command.options) {
         Ok(result) => result,
         Err(error) => {
             for row in &error.diagnostics {
-                diagnostic(row);
+                eprintln!("{}\n", row.display(&file));
+            }
+            if error.omitted > 0 {
+                eprintln!("{} more errors left out", error.omitted);
             }
             return Ok(if error.code().starts_with("UNSUPPORTED_") {
                 3
@@ -170,16 +153,10 @@ fn run(command: Command) -> io::Result<u8> {
         }
     };
     for notice in &result.source_notices {
-        diagnostic(notice);
+        eprintln!("{}\n", notice.display(&file));
     }
     for notice in &result.core_notices {
-        eprintln!(
-            "{} {} {} {}",
-            severity(notice.severity),
-            notice.code,
-            notice.pointer,
-            notice.kind
-        );
+        eprintln!("{}\n", notice.display(mujson_core::interop::MADE));
     }
     if command.options.drop_derived {
         eprintln!("{} derived values left out", result.dropped_values);

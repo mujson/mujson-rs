@@ -330,14 +330,14 @@ pub(crate) fn ornament_stack_groups(input: &Inputs<'_>) -> Vec<crate::interop::O
 
 pub(in crate::derivations) fn mark_stacks(
     input: &Inputs<'_>,
-    faults: &mut Vec<crate::Diagnostic>,
+    faults: &mut Vec<crate::Fault>,
 ) -> Values {
     let mut result = Vec::new();
     for ((unit, _), group) in stack_groups(input) {
         let pins: Vec<_> = group.iter().map(|row| row.pin).collect();
         let (ranks, invalid) = super::presentation::ranks(&pins);
         for (i, reason) in invalid {
-            faults.push(crate::Diagnostic::error(
+            faults.push(crate::Fault::new(
                 INVALID_MARK_ORDER,
                 group[i].style_path.as_deref().unwrap(),
                 reason,

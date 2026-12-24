@@ -1,11 +1,11 @@
 use crate::codes::*;
-use crate::decode::{Context, Result};
-use crate::input::child;
+use crate::decode::{Context, Result, Wire};
 use crate::order::string;
+use crate::path::Path;
 use crate::printed_text::{
     dynamic_mismatch, ending_text_mismatch, route_text_mismatch, PrintedText,
 };
-use crate::{Diagnostic, RouteModel};
+use crate::{message, Fault, RouteModel};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 type Fields = Map<String, Value>;
@@ -13,7 +13,7 @@ type Fields = Map<String, Value>;
 pub(crate) fn inscription(
     kind: crate::order::RecordClass,
     fields: &mut Fields,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
     let text = string(fields, "text").map(|text| PrintedText::parse(text).expect("checked text"));
@@ -25,11 +25,17 @@ pub(crate) fn inscription(
     };
     if kind == crate::order::RecordClass::Tempo {
         for field in ["beat", "equals"] {
-            if string(fields, field).is_some_and(|s| s.len() - s.trim_end_matches('.').len() > 2) {
-                return Err(Diagnostic::error(
+            let dots = |s: &str| s.len() - s.trim_end_matches('.').len();
+            if let Some(value) = string(fields, field).filter(|value| dots(value) > 2) {
+                let message = format!(
+                    "The note value {} has {} dots. In a metronome mark it has at most 2.",
+                    message::quote(value),
+                    dots(value)
+                );
+                ctx.report(Fault::new(
                     INVALID_SCORE_TEMPO_POINT,
-                    &child(path, field),
-                    "A metronome beat admits at most two augmentation dots",
+                    path.field(field),
+                    message,
                 ));
             }
         }
@@ -39,48 +45,69 @@ pub(crate) fn inscription(
     } else {
         INVALID_SCORE_TEMPO_POINT
     };
-    if returns && (automatic || text.is_none())
-        || !returns && !automatic && (text.is_none() || kind == crate::order::RecordClass::Dynamic)
-        || kind == crate::order::RecordClass::Tempo
-            && fields.contains_key("bpm")
-            && fields.contains_key("equals")
-        || kind == crate::order::RecordClass::Tempo && fields.contains_key("beat") && !automatic
-    {
-        return Err(Diagnostic::error(
-            code,
-            path,
-            "Contradictory value, return, beat or text fields",
-        ));
+    let dynamic = kind == crate::order::RecordClass::Dynamic;
+    let contradiction = if returns && automatic {
+        Some(if dynamic {
+            "A dynamic has either \"value\" or \"return_to\", and this one has both."
+        } else {
+            "A tempo with \"return_to\" takes its speed from the tempo it names. It cannot have \
+             \"bpm\" or \"equals\"."
+        })
+    } else if returns && text.is_none() {
+        Some("\"text\" is missing. A return needs the printed words, such as \"a tempo\".")
+    } else if !returns && !automatic && dynamic {
+        Some("This dynamic has no \"value\", such as \"mf\", and no \"return_to\". It needs one of them.")
+    } else if !returns && !automatic && text.is_none() {
+        Some("This tempo is empty. It needs \"bpm\", \"equals\" or \"text\".")
+    } else if !dynamic && fields.contains_key("bpm") && fields.contains_key("equals") {
+        Some("A metronome mark has either \"bpm\" or \"equals\", and this one has both.")
+    } else if !dynamic && fields.contains_key("beat") && !automatic {
+        Some("\"beat\" is the note value that \"bpm\" or \"equals\" measures, and neither is written.")
+    } else {
+        None
+    };
+    if let Some(message) = contradiction {
+        return Err(Fault::new(code, path, message));
     }
     if let Some(text) = text {
-        let text_path = child(path, "text");
+        let text_path = path.field("text");
         if text.has_auto() && !automatic {
-            return Err(Diagnostic::error(
-                PRINTED_TEXT_AUTO_UNAVAILABLE,
-                &text_path,
-                "This direction has no default for ${auto}",
-            ));
+            let why = if dynamic {
+                "a dynamic without \"value\" has none"
+            } else {
+                "a tempo without \"bpm\" or \"equals\" has none"
+            };
+            return Err(crate::scalar::no_default_text(&text_path, why));
         }
         if text.is_auto() {
             fields.shift_remove("text");
-            ctx.notice("equivalent_spelling", &text_path);
+            crate::scalar::default_text(&text_path, ctx);
         } else if kind == crate::order::RecordClass::Tempo && automatic && !text.has_auto() {
-            return Err(Diagnostic::error(
+            return Err(Fault::new(
                 code,
                 &text_path,
-                "A metronome inscription must include ${auto}",
+                "This tempo has a metronome mark, and its text does not show it. Write \"${auto}\" in the \
+                 text where the mark is printed.",
             ));
         }
     }
     Ok(())
 }
 
-pub(crate) fn figure(fields: &mut Fields, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+pub(crate) fn figure(fields: &mut Fields, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
     if fields.is_empty() {
-        return Err(Diagnostic::error(
+        return Err(Fault::new(
             INVALID_FIGURED_BASS,
             path,
-            "A figure requires an inscription or extender",
+            format!(
+                "This figure is empty. Write at least one of {}.",
+                message::join(
+                    crate::schema::Figure::FIELDS
+                        .iter()
+                        .map(|field| message::quote(field)),
+                    "and"
+                )
+            ),
         ));
     }
     let prefix = string(fields, "prefix").unwrap_or_default();
@@ -106,7 +133,14 @@ pub(crate) fn figure(fields: &mut Fields, path: &str, ctx: &mut Context<'_>) -> 
                 fields.insert(key.into(), Value::String(value));
             }
         }
-        ctx.notice("equivalent_spelling", path);
+        ctx.notice(
+            "equivalent_spelling",
+            path,
+            format_args!(
+                "Digits next to the number belong to it. The canonical form writes them in \
+                 \"number\" and not in \"prefix\" or \"suffix\"."
+            ),
+        );
     }
     Ok(())
 }
@@ -133,7 +167,16 @@ pub(crate) fn compare_texts(document: &crate::Document, ctx: &mut Context<'_>) {
                 .is_some_and(|text| ending_text_mismatch(text, &ending.times))
             {
                 ctx.measure = Some(ending.measures[0].clone());
-                ctx.notice(KIND, &format!("/music/routes/repeat/{i}/endings/{j}/text"));
+                ctx.notice(
+                    KIND,
+                    format!("/music/routes/repeat/{i}/endings/{j}/text"),
+                    format_args!(
+                        "The printed text {} names other passes than \"times\": this ending is \
+                         played on {}.",
+                        message::quote(ending.text.as_deref().unwrap_or_default()),
+                        message::passes(ending.times.iter().copied())
+                    ),
+                );
                 ctx.measure = None;
             }
         }
@@ -148,7 +191,23 @@ pub(crate) fn compare_texts(document: &crate::Document, ctx: &mut Context<'_>) {
             .as_ref()
             .is_some_and(|text| route_text_mismatch(text, &row.to))
         {
-            ctx.notice(KIND, &format!("/music/routes/jump/{i}/text"));
+            let to = match &row.to {
+                crate::schema::JumpDestination::Boundary(crate::schema::ScoreBoundary::Start) => {
+                    "to the start"
+                }
+                crate::schema::JumpDestination::Boundary(crate::schema::ScoreBoundary::End) => {
+                    "to the end"
+                }
+                crate::schema::JumpDestination::Target(_) => "to a target",
+            };
+            ctx.notice(
+                KIND,
+                format!("/music/routes/jump/{i}/text"),
+                format_args!(
+                    "The printed text {} is the usual one of another jump. This one goes {to}.",
+                    message::quote(row.text.as_deref().unwrap_or_default())
+                ),
+            );
         }
     }
     for (m, bar) in document.music.measures.iter().enumerate() {
@@ -163,7 +222,12 @@ pub(crate) fn compare_texts(document: &crate::Document, ctx: &mut Context<'_>) {
             }) {
                 ctx.notice(
                     KIND,
-                    &format!("/music/measures/{m}/directions/dynamic/{i}/text"),
+                    format!("/music/measures/{m}/directions/dynamic/{i}/text"),
+                    format_args!(
+                        "The printed text {} shows another dynamic than the value {}.",
+                        message::quote(row.text.as_deref().unwrap_or_default()),
+                        message::quote(row.value.as_deref().unwrap_or_default())
+                    ),
                 );
             }
         }
@@ -175,7 +239,12 @@ pub(crate) fn compare_texts(document: &crate::Document, ctx: &mut Context<'_>) {
             {
                 ctx.notice(
                     KIND,
-                    &format!("/music/measures/{m}/directions/harmony/{i}/text"),
+                    format!("/music/measures/{m}/directions/harmony/{i}/text"),
+                    format_args!(
+                        "The printed text {} reads as another chord than the value {}.",
+                        message::quote(row.text.as_deref().unwrap_or_default()),
+                        message::quote(&row.value)
+                    ),
                 );
             }
         }
@@ -232,16 +301,7 @@ pub(crate) fn returns(document: &crate::Document, routes: &RouteModel, ctx: &mut
                 .expect("indexed direction")
                 .into();
             let at = index.cut_in_measure(measure, row.at);
-            let earlier = from < at
-                || from == at
-                    && name
-                        .pointer
-                        .rsplit('/')
-                        .next()
-                        .unwrap()
-                        .parse::<usize>()
-                        .unwrap()
-                        < i;
+            let earlier = from < at || from == at && name.place.position().unwrap() < i;
             let from_passes = previous.times.unwrap_or_default();
             let to_passes = row.times.unwrap_or_default();
             let from_owner = routes.owner_of(previous.of, from, index);
@@ -272,11 +332,21 @@ pub(crate) fn returns(document: &crate::Document, routes: &RouteModel, ctx: &mut
                     })
                 });
             if !available {
-                ctx.diagnostics.push(Diagnostic::error(
+                let target = message::quote(target);
+                let message = if !earlier {
+                    format!("{target} does not stand before this return. A return goes to an earlier {}.", name.kind.noun())
+                } else if previous.scope != row.scope {
+                    format!("{target} has another \"scope\" than this return. The two must have the same.")
+                } else {
+                    format!("On no way through the score is {target} played before this return.")
+                };
+                let error = Fault::new(
                     INVALID_STATE_RETURN,
-                    &format!("/music/measures/{measure}/directions/{kind}/{i}/return_to"),
-                    "Return requires an earlier reachable state directive in the same scope",
-                ));
+                    format!("/music/measures/{measure}/directions/{kind}/{i}/return_to"),
+                    message,
+                );
+                ctx.diagnostics
+                    .push(error.with_related(name.place.clone(), format!("{target} is here")));
             }
         }
     }

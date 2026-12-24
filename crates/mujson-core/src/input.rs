@@ -1,11 +1,14 @@
 //! Strict JSON with source spellings and RFC 6901 pointers.
+use crate::budget::Findings;
 use crate::codes::*;
-use crate::{Diagnostic, Refusal};
+use crate::path::{Lines, Path};
+use crate::{message, Diagnostic, Fault, Index, Refusal};
 use serde::de::{MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 pub(crate) fn child(parent: &str, key: impl fmt::Display) -> String {
     format!(
@@ -14,68 +17,14 @@ pub(crate) fn child(parent: &str, key: impl fmt::Display) -> String {
     )
 }
 
-/// Sparse provenance for paths whose array slots move during normalization.
-#[derive(Default)]
-pub(crate) struct OriginalPaths(BTreeMap<String, String>);
-
-impl OriginalPaths {
-    pub(crate) fn resolve(&self, pointer: &str) -> String {
-        let mut prefix = pointer;
-        loop {
-            if let Some(original) = self.0.get(prefix) {
-                return format!("{original}{}", &pointer[prefix.len()..]);
-            }
-            let Some((parent, _)) = prefix.rsplit_once('/') else {
-                return pointer.to_owned();
-            };
-            prefix = parent;
-        }
-    }
-
-    pub(crate) fn resolve_with_fields(&self, fields: &Self, pointer: &str) -> String {
-        fields.resolve(&self.resolve(pointer))
-    }
-
-    pub(crate) fn moved(&mut self, current: &str, original: &str) {
-        self.0.insert(current.into(), original.into());
-    }
-
-    pub(crate) fn reorder(&mut self, path: &str, order: &[usize]) {
-        let mut paths = Vec::new();
-        for (new, &old) in order.iter().enumerate() {
-            let from = child(path, old);
-            let to = child(path, new);
-            paths.push((to.clone(), self.resolve(&from)));
-            let prefix = format!("{from}/");
-            paths.extend(
-                self.0
-                    .range(prefix.clone()..)
-                    .take_while(|(key, _)| key.starts_with(&prefix))
-                    .map(|(key, original)| {
-                        (format!("{to}{}", &key[from.len()..]), original.clone())
-                    }),
-            );
-        }
-        let prefix = format!("{path}/");
-        let previous: Vec<_> = self
-            .0
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&prefix))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in previous {
-            self.0.remove(&key);
-        }
-        self.0.extend(paths);
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Source<'a> {
-    text: &'a str,
+    pub(crate) text: &'a str,
     pub(crate) authored_bytes: bool,
     // The spellings of the tempi and of the numbers the parser reads as floats.
-    pub(crate) numbers: BTreeMap<String, &'a str>,
+    pub(crate) numbers: BTreeMap<Path, &'a str>,
+    /// Long keys, each once, so that the paths of the numbers need not compare their text.
+    pub(crate) keys: BTreeSet<Arc<str>>,
 }
 
 impl<'a> Source<'a> {
@@ -86,95 +35,196 @@ impl<'a> Source<'a> {
             text,
             authored_bytes: true,
             numbers: BTreeMap::new(),
+            keys: BTreeSet::new(),
         };
         let raw: &RawValue = serde_json::from_str(text).map_err(|error| {
-            let mut diagnostic = Diagnostic::error(INVALID_JSON, "", error.to_string());
-            diagnostic.location = Some((error.line(), error.column()));
-            Refusal::from(diagnostic)
+            let at = match error.is_eof() {
+                true => text.len(),
+                false => Lines::of(text.as_bytes()).offset(error.line(), error.column()),
+            };
+            located(not_json(text, &Path::default(), &error), text, at)
         })?;
-        let value = source.node(raw.get(), "", 0)?;
+        let mut errors = Findings::default();
+        let value = source.node(raw.get(), &Path::default(), 0, &mut errors);
+        if !errors.is_empty() {
+            return Err(Fault::select(errors, text, &Index::default()));
+        }
         Ok((value, source))
     }
 
-    fn node(&mut self, raw: &'a str, path: &str, depth: usize) -> Result<Value, Refusal> {
-        let invalid = |message| {
-            let mut diagnostic = Diagnostic::error(INVALID_JSON, path, message);
-            diagnostic.location = Some(self.location(raw));
-            Refusal::from(diagnostic)
-        };
-        if depth >= Self::MAX_DEPTH {
-            return Err(Diagnostic::error(
-                RESOURCE_LIMIT,
-                path,
-                "JSON nesting exceeds the reading budget",
-            )
-            .into());
+    /// The place of a key that the author chose.
+    pub(crate) fn key(&mut self, path: &Path, key: &str) -> Path {
+        const LONG: usize = 256;
+        if key.len() < LONG {
+            return path.key(key);
         }
-        if raw.starts_with('{') {
-            let Fields(fields) =
-                serde_json::from_str(raw).map_err(|error| invalid(format!("{error}")))?;
-            let mut names = BTreeSet::new();
-            for (key, value) in &fields {
-                if !names.insert(key) {
-                    let mut diagnostic = Diagnostic::error(
-                        INVALID_JSON,
-                        &child(path, key),
-                        format!("Duplicate JSON key {key:?}"),
-                    );
-                    diagnostic.location = Some(self.location(value.get()));
-                    return Err(diagnostic.into());
-                }
-            }
-            let mut map = Map::with_capacity(fields.len());
-            for (key, value) in fields {
-                let value = self.node(value.get(), &child(path, &key), depth + 1)?;
-                map.insert(key, value);
-            }
-            Ok(Value::Object(map))
-        } else if raw.starts_with('[') {
-            let items: Vec<&RawValue> =
-                serde_json::from_str(raw).map_err(|error| invalid(format!("{error}")))?;
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, value)| self.node(value.get(), &child(path, i), depth + 1))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
-        } else {
-            let value: Value = serde_json::from_str(raw).map_err(|error| {
-                // A valid JSON number that the parser cannot represent exceeds
-                // the capacity of this reader (core, Section 2.5); it is not invalid JSON.
-                if json_number(raw) {
-                    Refusal::from(Diagnostic::error(
-                        RESOURCE_LIMIT,
-                        path,
-                        "Number exceeds the capacity of this reader",
-                    ))
-                } else {
-                    invalid(format!("{error}"))
-                }
-            })?;
-            if value.is_number() && (path.ends_with("/bpm") || value.is_f64()) {
-                self.numbers.insert(path.into(), raw);
-            }
-            // The integer zero, which the JSON parser reads as a float.
-            Ok(if raw == "-0" { Value::from(0) } else { value })
+        if let Some(known) = self.keys.get(key) {
+            return path.key(known.clone());
         }
+        let key: Arc<str> = key.into();
+        self.keys.insert(key.clone());
+        path.key(key)
     }
 
-    fn location(&self, raw: &str) -> (usize, usize) {
-        let prefix = &self.text.as_bytes()[..raw.as_ptr() as usize - self.text.as_ptr() as usize];
-        let line = 1 + prefix.iter().filter(|&&byte| byte == b'\n').count();
-        let column = 1 + prefix
-            .rsplit(|&byte| byte == b'\n')
-            .next()
-            .unwrap_or_default()
-            .len();
-        (line, column)
+    /// The value, or null after an error. Of a repeated key the first value is read.
+    fn node(
+        &mut self,
+        raw: &'a str,
+        path: &Path,
+        depth: usize,
+        errors: &mut Findings<Fault>,
+    ) -> Value {
+        let text = self.text;
+        let offset = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
+        let mut refuse = |error: Fault| {
+            errors.push(error.with_offsets(vec![offset(raw)]));
+            Value::Null
+        };
+        if depth >= Self::MAX_DEPTH {
+            return refuse(too_deep(path));
+        }
+        if raw.starts_with('{') {
+            let fields = match serde_json::from_str(raw) {
+                Ok(Fields(fields)) => fields,
+                Err(error) => return refuse(not_json(raw, path, &error)),
+            };
+            let written = fields.len();
+            let mut map = Map::with_capacity(written);
+            for (key, value) in fields {
+                let path = self.key(path, &key);
+                let value = self.node(value.get(), &path, depth + 1, errors);
+                map.entry(key).or_insert(value);
+            }
+            if map.len() < written {
+                let Fields(fields) = serde_json::from_str(raw).expect("read before");
+                let mut places = BTreeMap::<_, Vec<_>>::new();
+                for (key, value) in &fields {
+                    places.entry(key).or_default().push(offset(value.get()));
+                }
+                for (key, places) in places.into_iter().filter(|(_, places)| places.len() > 1) {
+                    let times = match places.len() {
+                        2 => "twice".into(),
+                        times => format!("{times} times"),
+                    };
+                    let field = message::quote(key);
+                    let message = format!("This object has the field {field} {times}.");
+                    let path = path.key(key.as_str());
+                    let error = Fault::new(INVALID_JSON, &path, message)
+                        .with_related(&path, "first written here");
+                    errors.push(error.with_offsets(vec![places[1], places[0]]));
+                }
+            }
+            Value::Object(map)
+        } else if raw.starts_with('[') {
+            let items: Vec<&RawValue> = match serde_json::from_str(raw) {
+                Ok(items) => items,
+                Err(error) => return refuse(not_json(raw, path, &error)),
+            };
+            let items = items.into_iter().enumerate();
+            let items =
+                items.map(|(i, value)| self.node(value.get(), &path.entry(i), depth + 1, errors));
+            Value::Array(items.collect())
+        } else {
+            let value: Value = match serde_json::from_str(raw) {
+                Ok(value) => value,
+                // A valid JSON number that the parser cannot represent exceeds
+                // the capacity of this reader (core, Section 2.5); it is not invalid JSON.
+                Err(_) if json_number(raw) => {
+                    let raw: String = raw.chars().take(40).collect();
+                    let message =
+                        format!("The number {raw} is beyond the range that this program can hold.");
+                    return refuse(Fault::new(RESOURCE_LIMIT, path, message));
+                }
+                Err(error) => return refuse(not_json(raw, path, &error)),
+            };
+            let bpm = path
+                .split()
+                .is_some_and(|(_, step)| step.text() == Some("bpm"));
+            if value.is_number() && (bpm || value.is_f64()) {
+                self.numbers.insert(path.clone(), raw);
+            }
+            // The integer zero, which the JSON parser reads as a float.
+            if raw == "-0" {
+                Value::from(0)
+            } else {
+                value
+            }
+        }
     }
 }
 
-struct Fields<'a>(Vec<(String, &'a RawValue)>);
+fn located(error: Fault, text: &str, offset: usize) -> Refusal {
+    let place = Lines::of(text.as_bytes()).place(offset);
+    Diagnostic::from(error).with_location(place).into()
+}
+
+pub(crate) fn too_deep(path: &Path) -> Fault {
+    let message = format!(
+        "This value lies {} levels deep in lists and objects, which is more than this program reads.",
+        Source::MAX_DEPTH + 1
+    );
+    Fault::new(RESOURCE_LIMIT, path, message)
+}
+
+pub(crate) fn too_long(budget: usize) -> Fault {
+    let message =
+        format!("The score is longer than {budget} bytes, the most that this program reads.");
+    Fault::new(RESOURCE_LIMIT, Path::default(), message)
+}
+
+pub(crate) fn not_utf8(bytes: &[u8], error: std::str::Utf8Error) -> Refusal {
+    let at = error.valid_up_to();
+    let message = format!(
+        "The file is not UTF-8 text: the byte 0x{:02X} at offset {at} belongs to no character.",
+        bytes[at]
+    );
+    let error = Fault::new(INVALID_ENCODING, Path::default(), message);
+    let place = Lines::of(bytes).place(at);
+    Diagnostic::from(error).with_location(place).into()
+}
+
+/// The error of the JSON parser, with the text at which it stopped.
+fn not_json(text: &str, path: &Path, error: &serde_json::Error) -> Fault {
+    let said = error.to_string();
+    let said = said.split(" at line ").next().unwrap_or_default();
+    let message = if text.starts_with('\u{feff}') {
+        "The file begins with a byte order mark. Save it as UTF-8 without one.".into()
+    } else if error.is_eof() {
+        "The file ends before its JSON is complete.".into()
+    } else {
+        let meaning = match said {
+            "expected value" => {
+                "a value must stand here, such as a string, a number, a list or an object"
+            }
+            "key must be a string" => "the name of a field must stand here, in double quotes",
+            "trailing characters" => "nothing may follow the end of the file's object",
+            "trailing comma" => "no comma may follow the last entry",
+            "expected `:`" => "a colon must follow the name of a field",
+            "expected `,` or `}`" => "a comma or the closing brace must stand here",
+            "expected `,` or `]`" => "a comma or the closing bracket must stand here",
+            "control character (\\u0000-\\u001F) found while parsing a string" => {
+                "a string cannot contain a line break or another control character"
+            }
+            other => other,
+        };
+        let line = text.split('\n').nth(error.line().saturating_sub(1));
+        let from = error.column().saturating_sub(1);
+        let rest = line.and_then(|line| {
+            let from = (0..=from.min(line.len())).rfind(|&i| line.is_char_boundary(i))?;
+            Some(line[from..].trim_end())
+        });
+        match rest.filter(|rest| !rest.is_empty()) {
+            Some(rest) => {
+                let rest: String = rest.chars().take(20).collect();
+                format!("This is not JSON, at {}: {meaning}.", message::quote(&rest))
+            }
+            None => format!("This is not JSON: {meaning}."),
+        }
+    };
+    Fault::new(INVALID_JSON, path, message)
+}
+
+pub(crate) struct Fields<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

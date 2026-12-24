@@ -205,6 +205,10 @@ impl Origins {
         let Some(site) = site else { return };
         diagnostic.origin = mujson_core::DiagnosticOrigin::MusicXml;
         diagnostic.location = Some(site.location.in_source(root));
+        for related in &mut diagnostic.related {
+            let site = self.site(&related.pointer);
+            related.location = site.map(|site| site.location.in_source(root));
+        }
         // A refused tie is a fault of the source, with a code of the importer.
         if diagnostic.pointer.starts_with("/music/spans/tie/")
             && matches!(diagnostic.code, INVALID_PRINTED_TIE | INVALID_TIE)

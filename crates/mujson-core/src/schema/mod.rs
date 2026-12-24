@@ -10,7 +10,8 @@
 //! A program can build a [`Document`] and pass it to [`check`](crate::check) to
 //! obtain a checked [`Score`](crate::Score).
 use crate::decode::{self, Context, Result, Wire};
-use crate::names::RecordKind;
+use crate::names::{Kinds, RecordKind};
+use crate::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -184,6 +185,8 @@ macro_rules! record {
 
         impl Wire for $name {
             const FIELDS: &'static [&'static str] = &[$(record!(@field $field)),*];
+            const OWN: Kinds = Kinds::NONE $(.and(Kinds::of(RecordKind::$kind)))?;
+            const KINDS: Kinds = Self::OWN $(.and(<$type as Wire>::KINDS))*;
 
             fn compact_len(&self) -> usize {
                 decode::object_len([$(
@@ -199,19 +202,39 @@ macro_rules! record {
                 }
             }
 
-            fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+            fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
                 let fields = decode::object(value, path)?;
                 let kind = None $(.or(Some(RecordKind::$kind)))?;
                 let class = record_class!($name);
                 let previous = crate::order::enter(class, fields, ctx);
                 let result = (|| {
-                    let original = decode::validate_keys(fields, Self::FIELDS, path)?;
+                    let before = ctx.errors();
+                    let mut original = None;
+                    if fields.keys().all(|key| Self::FIELDS.contains(&key.as_str())) {
+                        original = decode::written_order(fields, Self::FIELDS);
+                    } else {
+                        decode::unknown_fields::<Self>(fields, path, ctx);
+                    }
                     crate::appearance::check_source_row(fields, path)?;
                     crate::order::required_content(class, fields, path)?;
-                    decode::declare(fields, kind, path, ctx)?;
-                    $(decode::field::<$type>(fields, record!(@field $field), &[$($($rule),+)?], path, ctx)?;)*
-                    crate::order::record(class, fields, path, ctx)?;
-                    decode::field_order::<Self>(fields, original, class, path, ctx);
+                    let declared = decode::declare(fields, kind, path, ctx);
+                    let declared = ctx.attempt(declared).is_some();
+                    $({
+                        const FIELD: decode::Field = decode::Field {
+                            name: record!(@field $field),
+                            about: record!(@describe $field [$($optional)?] $($doc)*),
+                        };
+                        let result = decode::field::<$type>(fields, &FIELD, &[$($($rule),+)?], path, ctx);
+                        ctx.attempt(result);
+                    })*
+                    // These checks compare the fields, so they need all of them.
+                    if ctx.errors() == before {
+                        crate::order::record(class, fields, path, ctx)?;
+                        decode::field_order::<Self>(fields, original, class, path, ctx);
+                    }
+                    if ctx.errors() != before {
+                        decode::doubt_record::<Self>(fields, declared, path, ctx);
+                    }
                     Ok(())
                 })();
                 crate::order::leave(previous, ctx);
@@ -247,9 +270,6 @@ macro_rules! record {
 // Keep the checked JSON vocabulary, Serde spelling and Rust variants together.
 macro_rules! wire_enum {
     ($(#[$enum_attr:meta])* $name:ident, $code:expr, {$($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)?}) => {
-        wire_enum!($(#[$enum_attr])* $name, $code, "Value is outside the permitted vocabulary", { $($(#[$attr])* $variant => $text),+ });
-    };
-    ($(#[$enum_attr:meta])* $name:ident, $code:expr, $message:literal, {$($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)?}) => {
         #[doc = concat!("The `", stringify!($name), "` vocabulary: a string value in the file.")]
         #[doc = ""]
         $(#[$enum_attr])*
@@ -259,6 +279,8 @@ macro_rules! wire_enum {
         }
 
         impl $name {
+            pub(crate) const WORDS: &'static [&'static str] = &[$($text),+];
+
             /// The value as written in the file.
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
@@ -273,14 +295,16 @@ macro_rules! wire_enum {
         }
 
         impl Wire for $name {
-            fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+            const WORDS: &'static [&'static str] = Self::WORDS;
+
+            fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
                 Self::process_field(value, path, ctx, None)
             }
 
-            fn process_field(value: &mut Value, path: &str, ctx: &mut Context<'_>, vocabulary: Option<&'static str>) -> Result<()> {
+            fn process_field(value: &mut Value, path: &Path, ctx: &mut Context<'_>, vocabulary: Option<&'static str>) -> Result<()> {
                 String::process(value, path, ctx)?;
                 value.as_str().and_then(|value| value.parse::<Self>().ok())
-                    .ok_or_else(|| crate::Diagnostic::error(vocabulary.unwrap_or($code), path, $message))?;
+                    .ok_or_else(|| crate::scalar::not_allowed(vocabulary.unwrap_or($code), path, value, Self::WORDS))?;
                 Ok(())
             }
 
@@ -292,7 +316,7 @@ macro_rules! wire_enum {
         #[cfg(test)]
         impl crate::json_schema::Describe for $name {
             fn describe(schema: &mut crate::json_schema::Schema) -> Value {
-                schema.vocabulary(stringify!($name), &[$($text),+])
+                schema.vocabulary(stringify!($name), Self::WORDS)
             }
         }
     };

@@ -1,9 +1,9 @@
 //! Record checks and normalization that do not need the written index.
 use crate::codes::*;
 use crate::decode::{Context, Result};
-use crate::input::child;
+use crate::path::{Moved, Path};
 use crate::printed_text::PrintedText;
-use crate::Diagnostic;
+use crate::{message, Fault};
 use serde_json::{Map, Value};
 
 type Fields = Map<String, Value>;
@@ -85,17 +85,14 @@ pub(crate) fn leave(location: Location, ctx: &mut Context<'_>) {
     }
 }
 
-pub(crate) fn required_content(kind: RecordClass, fields: &Fields, path: &str) -> Result<()> {
-    let missing = match kind {
-        Head if string(fields, "note")
-            .is_some_and(|note| crate::NoteKind::of(note) != crate::NoteKind::Pitched) =>
-        {
-            Some((INVALID_CHORD, "A chord requires pitched heads"))
-        }
-        _ => None,
-    };
-    if let Some((code, message)) = missing {
-        return Err(Diagnostic::error(code, path, message));
+pub(crate) fn required_content(kind: RecordClass, fields: &Fields, path: &Path) -> Result<()> {
+    let note = string(fields, "note").unwrap_or("C4");
+    if kind == Head && crate::NoteKind::of(note) != crate::NoteKind::Pitched {
+        let message = format!(
+            "{} cannot be a head of a chord. The heads of a chord are pitched notes.",
+            message::quote(note)
+        );
+        return Err(Fault::new(INVALID_CHORD, path, message));
     }
     Ok(())
 }
@@ -106,7 +103,7 @@ pub(crate) fn required_content(kind: RecordClass, fields: &Fields, path: &str) -
 pub(crate) fn record(
     kind: RecordClass,
     fields: &mut Fields,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
     remove_empty_tables(kind, fields);
@@ -134,13 +131,14 @@ pub(crate) fn record(
             OmissionRange | OmissionHeads => INVALID_CHOICE,
             _ => INVALID_DIRECTION_PASSES,
         };
-        return Err(Diagnostic::error(
+        ctx.report(Fault::new(
             code,
-            &child(path, "of"),
-            "An explicit repeat owner requires times",
+            path.field("of"),
+            "\"of\" names the repeat whose passes \"times\" counts, and there is no \"times\". \
+             Write \"times\", or leave \"of\" out.",
         ));
     }
-    crate::semantic::marks::check(fields, kind, path, ctx)?;
+    crate::semantic::marks::check(fields, kind, path, ctx);
     match kind {
         Repeat => {
             let measures = fields["measures"].as_array().expect("checked range");
@@ -151,16 +149,17 @@ pub(crate) fn record(
         Jump => jump_text(fields, path, ctx)?,
         OssiaStyle
             if string(fields, "side").and_then(|side| side.parse().ok())
-                == Some(crate::schema::OssiaSide::SameStaff)
-                && ["print_clef", "print_key", "barline_link"]
-                    .iter()
-                    .any(|field| fields.contains_key(*field)) =>
+                == Some(crate::schema::OssiaSide::SameStaff) =>
         {
-            return Err(Diagnostic::error(
-                INVALID_OSSIA_TARGET,
-                path,
-                "A same-staff ossia uses the host's signatures and barlines",
-            ));
+            let own = ["print_clef", "print_key", "barline_link"];
+            if let Some(field) = own.iter().find(|&&field| fields.contains_key(field)) {
+                let message = format!(
+                    "An ossia with \"side\": \"same_staff\" is printed on the staff of its host and \
+                     cannot have {}.",
+                    message::quote(field)
+                );
+                return Err(Fault::new(INVALID_OSSIA_TARGET, path, message));
+            }
         }
         Dynamic | Tempo => crate::semantic::directions::inscription(kind, fields, path, ctx)?,
         Clef => {
@@ -168,23 +167,22 @@ pub(crate) fn record(
                 == Some(crate::schema::ClefKind::Percussion)
                 && fields.contains_key("octave")
             {
-                return Err(Diagnostic::error(
+                return Err(Fault::new(
                     INVALID_CONTEXT,
-                    &child(path, "octave"),
-                    "Percussion clef cannot carry an octave displacement",
+                    path.field("octave"),
+                    "A percussion clef has no pitches and cannot have \"octave\".",
                 ));
             }
         }
-        FiguredBass
-            if !fields["figures"]
-                .as_array()
-                .is_some_and(|figures| (1..=64).contains(&figures.len())) =>
-        {
-            return Err(Diagnostic::error(
-                INVALID_FIGURED_BASS,
-                path,
-                "Expected 1 to 64 figures",
-            ));
+        FiguredBass => {
+            let count = fields["figures"].as_array().map_or(0, Vec::len);
+            if !(1..=64).contains(&count) {
+                let message = format!(
+                    "This figured bass has {}. It must have 1 to 64.",
+                    message::count(count, "figure", "figures")
+                );
+                return Err(Fault::new(INVALID_FIGURED_BASS, path, message));
+            }
         }
         Figure => crate::semantic::directions::figure(fields, path, ctx)?,
         Chord | GraceChord | GraceNote | Note
@@ -194,14 +192,15 @@ pub(crate) fn record(
                     != Some(crate::NoteKind::Rest) =>
         {
             let pointer = if fields.contains_key("chord") {
-                child(&child(path, "chord"), 0)
+                path.field("chord").entry(0)
             } else {
-                child(path, "type")
+                path.field("type")
             };
-            return Err(Diagnostic::error(
+            return Err(Fault::new(
                 INVALID_REST_NOTATION,
                 &pointer,
-                "Only a measured rest has a measure value",
+                "Only a rest can have the value \"measure\". Write the value of the note, such as \"4\" for a \
+                 quarter note.",
             ));
         }
         _ => {}
@@ -212,7 +211,11 @@ pub(crate) fn record(
     ) && string(fields, "at") == Some("0")
     {
         fields.shift_remove("at");
-        ctx.notice("zero_position_offset", &child(path, "at"));
+        ctx.notice(
+            "zero_position_offset",
+            path.field("at"),
+            format_args!("\"at\" is 0, the start of the measure. It can be left out."),
+        );
     }
     Ok(())
 }
@@ -257,24 +260,36 @@ pub(crate) fn idless(row: &Value) -> Vec<u8> {
 
 pub(crate) fn singleton_chord(
     fields: &mut Fields,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
-) -> Result<bool> {
+) -> Result<Option<Path>> {
     let Some(heads) = fields.get("chord").and_then(Value::as_array) else {
-        return Ok(false);
+        return Ok(None);
     };
     if heads.len() != 1 {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut head = heads[0].as_object().cloned().ok_or_else(|| {
-        crate::decode::invalid(&child(&child(path, "chord"), 0), "Expected a chord head")
-    })?;
-    let head_path = child(&child(path, "chord"), 0);
+    let head_path = path.field("chord").entry(0);
+    let mut head = heads[0].clone();
+    let head = crate::decode::object(&mut head, &head_path)?;
     use crate::{decode::Wire, schema};
-    crate::decode::validate_keys(fields, schema::Chord::FIELDS, path)?;
-    crate::decode::validate_keys(&head, schema::Head::FIELDS, &head_path)?;
-    required_content(Head, &head, &head_path)?;
+    // What is reported here is taken away, so that the note is not refused for it again.
+    crate::decode::unknown_fields::<schema::Chord>(fields, path, ctx);
+    fields.retain(|key, _| schema::Chord::FIELDS.contains(&key.as_str()));
+    crate::decode::unknown_fields::<schema::Head>(head, &head_path, ctx);
+    head.retain(|key, _| schema::Head::FIELDS.contains(&key.as_str()));
+    required_content(Head, head, &head_path)?;
+    for (fields, path) in [(&*fields, path), (&*head, &head_path)] {
+        if let Some(marks) = fields.get("marks").filter(|marks| !marks.is_array()) {
+            return Err(crate::decode::wrong_type(
+                &path.field("marks"),
+                marks,
+                "a list",
+            ));
+        }
+    }
     let mut normalized = Fields::new();
+    let mut moved = Vec::new();
     for key in [
         "id",
         "staff",
@@ -298,23 +313,31 @@ pub(crate) fn singleton_chord(
                     .shift_remove(key)
                     .and_then(|list| list.as_array().cloned());
                 let combined = left.zip(right).map(|(mut left, right)| {
+                    moved.push(Moved {
+                        field: key,
+                        from_entry: Some(left.len()),
+                        written: head_path.field(key),
+                    });
                     for i in 0..right.len() {
                         ctx.original_fields.moved(
-                            &child(&child(path, key), left.len() + i),
-                            &child(&child(&head_path, key), i),
+                            &path.field(key).entry(left.len() + i),
+                            head_path.field(key).entry(i),
                         );
                     }
                     left.extend(right);
                     Value::Array(left)
                 });
-                Some(combined.ok_or_else(|| {
-                    crate::decode::invalid(&child(path, key), "Expected marks arrays")
-                })?)
+                Some(combined.expect("lists of marks"))
             }
             _ => {
                 if let Some(value) = head.shift_remove(key) {
-                    ctx.original_fields
-                        .moved(&child(path, key), &child(&head_path, key));
+                    let written = head_path.field(key);
+                    ctx.original_fields.moved(&path.field(key), written.clone());
+                    moved.push(Moved {
+                        field: key,
+                        from_entry: None,
+                        written,
+                    });
                     Some(value)
                 } else {
                     fields.shift_remove(key)
@@ -325,16 +348,21 @@ pub(crate) fn singleton_chord(
             normalized.insert(key.into(), value);
         }
     }
+    let note = path.with_moved(moved);
     fields.shift_remove("chord");
     normalized.extend(std::mem::take(fields));
     let event = std::mem::replace(&mut ctx.event, string(&normalized, "id").map(str::to_owned));
-    ctx.notice("singleton_list", path);
+    ctx.notice(
+        "singleton_list",
+        path,
+        format_args!("This chord has one head. The canonical form writes it as a note."),
+    );
     ctx.event = event;
     *fields = normalized;
-    Ok(true)
+    Ok(Some(note))
 }
 
-fn jump_text(fields: &mut Fields, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+fn jump_text(fields: &mut Fields, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
     let default = match fields.get("to").and_then(Value::as_str) {
         Some("start") => Some("D.C."),
         Some("end") => Some("Fine"),
@@ -342,24 +370,24 @@ fn jump_text(fields: &mut Fields, path: &str, ctx: &mut Context<'_>) -> Result<(
     };
     let text = string(fields, "text");
     if text.is_none() && (default.is_none() || fields.contains_key("optional")) {
-        return Err(Diagnostic::error(
+        return Err(Fault::new(
             INVALID_ROUTE,
-            &child(path, "text"),
-            "This jump requires explicit printed text",
+            path.field("text"),
+            "\"text\" is missing. Only a jump to the start or the end that is not optional has a \
+             default text.",
         ));
     }
     let text = text.map(|text| PrintedText::parse(text).expect("checked text"));
     if default.is_none() && text.as_ref().is_some_and(PrintedText::has_auto) {
-        return Err(Diagnostic::error(
-            PRINTED_TEXT_AUTO_UNAVAILABLE,
-            &child(path, "text"),
-            "This jump has no default inscription",
+        return Err(crate::scalar::no_default_text(
+            path.field("text"),
+            "a jump to a target has none",
         ));
     }
     if text.is_some_and(|text| text.is_auto()) && fields.get("optional") != Some(&Value::Bool(true))
     {
         fields.shift_remove("text");
-        ctx.notice("equivalent_spelling", &child(path, "text"));
+        crate::scalar::default_text(path.field("text"), ctx);
     }
     Ok(())
 }

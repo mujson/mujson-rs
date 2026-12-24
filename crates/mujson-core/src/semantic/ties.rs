@@ -4,8 +4,10 @@ use crate::codes::*;
 use crate::decode::Result;
 use crate::index::{time, HeadId};
 use crate::input::child;
-use crate::routes::{HeadVisit, RouteCut, TieGap, TiePredecessors};
-use crate::{Diagnostic, Index, Rational, Reading, ReadingView, RecordKind, RouteModel};
+use crate::routes::{HeadVisit, RouteCut, TieGap, TiePredecessors, Warning};
+use crate::{
+    message, Fault, Index, Rational, Reading, ReadingView, RecordKind, Related, RouteModel,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +19,7 @@ struct Tie<'a> {
     from: Head<'a>,
     to: Head<'a>,
     from_name: &'a str,
+    to_name: &'a str,
     pointer: String,
     cue: bool,
     key: Key,
@@ -117,10 +120,10 @@ impl Attacks {
                             charge += 1;
                         }
                         if charge > 4_194_304 {
-                            return Err(Diagnostic::error(
+                            return Err(Fault::new(
                                 RESOURCE_LIMIT,
                                 "/music/spans/tie",
-                                "Tie attacks exceed the reading budget",
+                                "The ways through this score have more notes than this program can check for ties.",
                             ));
                         }
                         if endpoints.contains(&instance.1) {
@@ -220,7 +223,7 @@ impl Attacks {
 }
 
 pub(super) struct TieReadingResult {
-    pub notices: Vec<(String, usize, String)>,
+    pub notices: Vec<Warning>,
     pub connections: Vec<TiePredecessors>,
     pub gaps: Vec<TieGap>,
 }
@@ -237,10 +240,10 @@ fn retain_reading(
     for (&from, ends) in edges.iter().chain(cue_edges) {
         for &to in ends {
             *remaining_edges = remaining_edges.checked_sub(1).ok_or_else(|| {
-                Diagnostic::error(
+                Fault::new(
                     RESOURCE_LIMIT,
                     "/music/spans/tie",
-                    "Retained tie connections exceed the reading budget",
+                    "The ways through this score have more tied notes than this program can hold.",
                 )
             })?;
             incoming.entry(to).or_default().push(from);
@@ -255,7 +258,7 @@ pub(super) fn validate_readings(
     tremolos: &Tremolos,
     lyrics: &[lyrics::Line<'_>],
     index: &Index,
-    out: &mut Findings<Diagnostic>,
+    out: &mut Findings<Fault>,
 ) -> Result<TieReadingResult> {
     let conditional = routes.has_alternate_content();
     let conditioned = |head: Head<'_>| {
@@ -288,19 +291,38 @@ pub(super) fn validate_readings(
             continue;
         }
         if from.head.id == to.head.id {
-            diagnostics.push(Diagnostic::error(
+            diagnostics.push(Fault::new(
                 INVALID_TIE,
                 &pointer,
-                "A tie joins two different heads",
+                "This tie begins and ends at one note. It must join two different ones.",
             ));
             continue;
         }
         let compatible = physical_key(to) == Some(key) && from.head.cue == to.head.cue;
         if !compatible {
-            diagnostics.push(printed_error(&pointer));
-            if !cue {
-                diagnostics.push(sound_error(&pointer, conditional));
-            }
+            let names = [from_name, to_name].map(message::quote);
+            let message = if from.head.position.part != to.head.position.part {
+                format!(
+                    "{} and {} are in two parts. A tie joins notes of one part.",
+                    names[0], names[1]
+                )
+            } else if from.head.cue != to.head.cue {
+                format!(
+                    "Only one of {} and {} is a cue note. A tie joins two of a kind.",
+                    names[0], names[1]
+                )
+            } else {
+                format!(
+                    "{} and {} have different pitches, {} and {}. A tie joins two notes of the same \
+                     pitch.",
+                    names[0],
+                    names[1],
+                    from.head.pitch.map_or_else(String::new, |pitch| pitch.spelling()),
+                    to.head.pitch.map_or_else(String::new, |pitch| pitch.spelling())
+                )
+            };
+            let error = Fault::new(INVALID_PRINTED_TIE, &pointer, message);
+            diagnostics.push(at_notes(error, [(from, from_name), (to, to_name)]));
             continue;
         }
         endpoints.extend([from.head.id, to.head.id]);
@@ -308,6 +330,7 @@ pub(super) fn validate_readings(
             from,
             to,
             from_name,
+            to_name,
             pointer,
             cue,
             key,
@@ -404,10 +427,15 @@ pub(super) fn validate_readings(
             }
             for ((instance, _), (count, conditioned)) in connections {
                 if count > 1 && conditioned {
-                    diagnostics.push(Diagnostic::error(
+                    diagnostics.push(Fault::new(
                         TIE_TIMES_AMBIGUOUS,
                         &Head::indexed(index, instance.1).head.pointer,
-                        format!("Competing tie endpoints on visit {}", instance.0),
+                        format!(
+                            "Several ties begin or end at this note at once, in {} (measure {} of the \
+                             music as played). On each pass a note has at most one tie on each side.",
+                            index.describe(reading.route.visits[instance.0 - 1].measure),
+                            instance.0
+                        ),
                     ));
                 }
             }
@@ -429,21 +457,45 @@ pub(super) fn validate_readings(
     for (i, tie) in ties.iter().enumerate() {
         let decoration = tie.from.head.position.staff == tie.to.head.position.staff
             && routes.ossias().voice_is_decoration(&tie.from.voice.name);
-        let unrealized_pass = [tie.from, tie.to]
+        let mut unplayed = [tie.from, tie.to]
             .into_iter()
-            .any(|head| routes.has_item_passes(head.host()) && !performed.contains(&head.head.id));
+            .filter(|head| {
+                routes.has_item_passes(head.host()) && !performed.contains(&head.head.id)
+            })
+            .peekable();
+        let unrealized_pass = unplayed.peek().is_some();
         if !printed[i] && !realized[i] && !unrealized_pass {
-            diagnostics.push(printed_error(&tie.pointer));
-        }
-        if !realized[i] && !tie.cue && !decoration {
+            diagnostics.push(unconnected(
+                tie,
+                INVALID_PRINTED_TIE,
+                "A tie joins a note to the next one of its pitch.",
+            ));
+        } else if !realized[i] && !tie.cue && !decoration {
             if unrealized_pass {
-                notices.push((
-                    tie.pointer.clone(),
-                    tie.from.cut().measure,
-                    tie.from_name.to_owned(),
-                ));
+                let related = unplayed
+                    .map(|head| Related::new(&head.head.pointer, "this note is never played"));
+                notices.push(Warning {
+                    code: TIE_TIMES_EXCEED_ROUTE,
+                    kind: "tie_times_exceed_route",
+                    pointer: tie.pointer.clone(),
+                    measure: tie.from.cut().measure,
+                    event: Some(tie.from_name.to_owned()),
+                    message: "This tie never sounds: one of its notes is played on certain passes \
+                              only, and the music never comes there on any of them."
+                        .into(),
+                    related: related.collect(),
+                });
             } else {
-                diagnostics.push(sound_error(&tie.pointer, conditional));
+                diagnostics.push(unconnected(
+                    tie,
+                    if conditional {
+                        TIE_TIMES_NO_CONNECTION
+                    } else {
+                        INVALID_TIE
+                    },
+                    "On every way through the score something is played between them, or one of them \
+                     is not reached.",
+                ));
             }
         }
     }
@@ -455,21 +507,24 @@ pub(super) fn validate_readings(
     })
 }
 
-fn printed_error(path: &str) -> Diagnostic {
-    Diagnostic::error(INVALID_PRINTED_TIE, path,
-        "Printed ties require same-key pitched heads connected at a written boundary or along a route")
+fn unconnected(tie: &Tie<'_>, code: &'static str, reason: &str) -> Fault {
+    let message = format!(
+        "{} does not go on into {}. {reason}",
+        message::quote(tie.from_name),
+        message::quote(tie.to_name)
+    );
+    let notes = [(tie.from, tie.from_name), (tie.to, tie.to_name)];
+    at_notes(Fault::new(code, &tie.pointer, message), notes)
 }
 
-fn sound_error(path: &str, conditional: bool) -> Diagnostic {
-    Diagnostic::error(
-        if conditional {
-            TIE_TIMES_NO_CONNECTION
-        } else {
-            INVALID_TIE
-        },
-        path,
-        "The tie never connects its two heads in a reading",
-    )
+/// The error with the places of the two notes of a tie.
+fn at_notes(error: Fault, notes: [(Head<'_>, &str); 2]) -> Fault {
+    notes.into_iter().fold(error, |error, (note, name)| {
+        error.with_related(
+            &note.head.pointer,
+            format!("{} is here", message::quote(name)),
+        )
+    })
 }
 
 fn cue_connections(
@@ -516,6 +571,6 @@ mod tests {
         assert_eq!(budget, 1);
         let error = retain_reading(&edges, &cue_edges, &mut budget).unwrap_err();
         assert_eq!(error.code, RESOURCE_LIMIT);
-        assert_eq!(error.pointer, "/music/spans/tie");
+        assert_eq!(error.place.to_string(), "/music/spans/tie");
     }
 }

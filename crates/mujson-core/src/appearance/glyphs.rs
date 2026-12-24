@@ -105,10 +105,11 @@ pub(super) fn check(
     input: &Inputs<'_>,
     index: &Index,
     notices: &mut crate::budget::Findings<(String, String)>,
-) -> Result<()> {
+    errors: &mut Vec<Fault>,
+) {
     let mut sides = None;
     let mut accidentals = None;
-    for row in styles {
+    let mut check = |row: &Row<'_>| -> Result<()> {
         let document = input.document;
         let mut glyph = None;
         let mut same_glyph = false;
@@ -122,7 +123,7 @@ pub(super) fn check(
                     style.with_natural != Some(true) || matches!(alter, Some(-1 | 1)),
                     INVALID_ACCIDENTAL_WITH_NATURAL,
                     "with_natural",
-                    "A cancellation requires a written sharp or flat",
+                    "\"with_natural\" is only for a note with one sharp or one flat, and this one has none.",
                 )?;
                 if let Some(glyph) = &style.smufl {
                     row.require(
@@ -132,7 +133,11 @@ pub(super) fn check(
                                 .is_some_and(|base| equivalent(base, glyph)),
                         INVALID_ACCIDENTAL_SMUFL,
                         "smufl",
-                        "The glyph must denote the written accidental",
+                        format!(
+                            "The glyph {} does not show the accidental of this note. \"smufl\" chooses \
+                             another drawing of the same sign.",
+                            message::quote(glyph)
+                        ),
                     )?;
                 }
                 let printed = accidentals.get_or_insert_with(|| {
@@ -251,25 +256,31 @@ pub(super) fn check(
             }
             _ => false,
         };
-        if glyph.is_some() {
+        if let Some(glyph) = glyph {
             row.require(
                 same_glyph,
                 INVALID_APPEARANCE_SMUFL,
                 "smufl",
-                "The glyph must denote the same printed symbol",
+                format!(
+                    "The glyph {} shows another sign than the one written at {}. \"smufl\" chooses \
+                     another drawing of the same sign.",
+                    message::quote(glyph),
+                    message::quote(row.of)
+                ),
             )?;
         }
         if hidden {
             notices.push((row.at.clone(), row.of.to_owned()));
         }
-    }
+        Ok(())
+    };
+    errors.extend(styles.iter().filter_map(|row| check(row).err()));
     if styles
         .iter()
         .any(|row| matches!(row.style, NoteheadStyle(_) | EventStyle(_)))
     {
-        check_shared_heads(styles, input)?;
+        errors.extend(check_shared_heads(styles, input).err());
     }
-    Ok(())
 }
 
 fn check_shared_heads(styles: &[Row<'_>], input: &Inputs<'_>) -> Result<()> {
@@ -296,7 +307,8 @@ fn check_shared_heads(styles: &[Row<'_>], input: &Inputs<'_>) -> Result<()> {
                 return Err(row.expect("styled head").error(
                     SHARED_NOTEHEAD_STYLE_CONFLICT,
                     "",
-                    "Shared noteheads need matching colors and brackets",
+                    "This notehead is printed for two voices at once. Its colour and brackets must be the same \
+                     in both.",
                 ));
             }
         }

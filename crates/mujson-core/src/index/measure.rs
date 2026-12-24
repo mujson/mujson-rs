@@ -1,10 +1,10 @@
 use super::{time, WrittenPosition, WrittenRecord};
 use crate::codes::*;
-use crate::decode::{Context, Result};
+use crate::decode::Context;
 use crate::input::child;
 use crate::scalar::{Meter, Rational};
 use crate::schema::Measure;
-use crate::Diagnostic;
+use crate::{message, Fault};
 use std::sync::Arc;
 
 use super::VoiceIndex;
@@ -90,7 +90,16 @@ impl MeasureNumbering {
     }
 }
 
-pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) -> Result<()> {
+/// The numbers of a measure that its fields give.
+struct Extent {
+    meter: Arc<Meter>,
+    length: Rational,
+    grid: Option<BeatGrid>,
+}
+
+/// Lays out the measures and reports their errors. A measure whose length is not known gets one
+/// that nothing may rely on, and is in `ctx.unsound_measures`.
+pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) {
     let mut meter = None;
     let mut previous_groups: Arc<[u16]> = Arc::from([]);
     let mut start = Rational::ZERO;
@@ -102,92 +111,147 @@ pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) -> Result<()> {
             previous_groups = default_groups(&parsed);
             meter = Some(parsed);
         }
-        let meter = meter.clone().ok_or_else(|| {
-            Diagnostic::error(
-                INVALID_TIME_SIGNATURE,
-                &path,
-                "The first measure requires time",
-            )
-        })?;
-        let nominal = meter.nominal_length();
-        let length = row
-            .length
-            .as_deref()
-            .map(|value| value.parse().expect("checked duration"))
-            .or(nominal)
-            .ok_or_else(|| {
-                Diagnostic::error(INVALID_DURATION, &path, "Free measure requires length")
-            })?;
-        let short = nominal.is_some_and(|nominal| length < nominal);
-        if row.align.is_some() && !short {
-            return Err(Diagnostic::error(
-                INVALID_DURATION,
-                &child(&path, "align"),
-                "Only a short measure is aligned right",
-            ));
-        }
-        let right = row.align == Some(crate::schema::MeasureAlignment::Right);
-        if nominal.is_none() && row.grouping.is_some() {
-            return Err(Diagnostic::error(
-                INVALID_METER_GROUPING,
-                &child(&path, "grouping"),
-                "A beat grouping needs a meter",
-            ));
-        }
-        let grid = match nominal.zip(meter.finest_unit()) {
-            Some((nominal, finest)) => {
-                let unit = Rational::new(4, finest.into()).expect("validated denominator");
-                let groups = if let Some(groups) = &row.grouping {
-                    let total = groups.iter().map(|&group| i64::from(group)).sum::<i64>();
-                    if groups.contains(&0)
-                        || time(unit.checked_mul(Rational::new(total, 1).unwrap()), &path)?
-                            != nominal
-                    {
-                        return Err(Diagnostic::error(
-                            INVALID_METER_GROUPING,
-                            &child(&path, "grouping"),
-                            "Grouping must partition the nominal meter in the finest beat unit",
-                        ));
-                    }
-                    Arc::from(groups.as_slice())
-                } else {
-                    previous_groups.clone()
-                };
-                let phase = if right {
-                    time(nominal.checked_sub(length), &path)?
-                } else {
-                    Rational::ZERO
-                };
-                Some(BeatGrid {
-                    unit,
-                    groups,
-                    phase,
-                })
+        let known = !ctx.unsound_measures.contains(&ordinal);
+        let extent = known.then(|| extent(row, meter.as_ref(), &previous_groups, &path, ctx));
+        let extent = extent.flatten().unwrap_or_else(|| {
+            ctx.unsound_measures.insert(ordinal);
+            let meter = Meter::parse("4/4").expect("a meter");
+            Extent {
+                length: meter.nominal_length().expect("a counted meter"),
+                meter: Arc::new(meter),
+                grid: None,
             }
-            None => None,
-        };
+        });
+        // One report is enough for the measures without a time signature at the start.
+        if meter.is_none() {
+            ctx.unsound_measures.insert(ordinal + 1);
+        }
         let number = numbering.advance(row);
         ctx.index.measures.push(MeasureIndex {
             name: row.id.clone(),
-            meter,
+            meter: extent.meter,
             start,
-            length,
+            length: extent.length,
             number,
-            grid,
+            grid: extent.grid,
             voices: Vec::new(),
         });
         ctx.index.remember_name(
             row.id.as_deref(),
             WrittenRecord {
                 start: WrittenPosition::at(ordinal, Rational::ZERO),
-                end: Some(WrittenPosition::at(ordinal, length)),
+                end: Some(WrittenPosition::at(ordinal, extent.length)),
                 row: (0, ordinal),
             },
         );
-        start = time(start.checked_add(length), "")?;
+        match time(start.checked_add(extent.length), "") {
+            Ok(end) => start = end,
+            Err(error) => {
+                ctx.report_written(error);
+                break;
+            }
+        }
     }
     ctx.measure = None;
-    Ok(())
+}
+
+/// None, after a report, when the length is not known.
+fn extent(
+    row: &Measure,
+    meter: Option<&Arc<Meter>>,
+    previous_groups: &Arc<[u16]>,
+    path: &str,
+    ctx: &mut Context<'_>,
+) -> Option<Extent> {
+    let missing = |code, message| Fault::new(code, path, message);
+    let Some(meter) = meter.cloned() else {
+        ctx.report_written(missing(
+            INVALID_TIME_SIGNATURE,
+            "\"time\" is missing. The first measure needs a time signature, such as \"4/4\".",
+        ));
+        return None;
+    };
+    let nominal = meter.nominal_length();
+    let written = row.length.as_deref();
+    let written = written.map(|value| value.parse().expect("checked duration"));
+    let Some(length) = written.or(nominal) else {
+        ctx.report_written(missing(
+            INVALID_DURATION,
+            "\"length\" is missing. A measure without a meter (\"senza_misura\") needs its length in \
+             quarter notes.",
+        ));
+        return None;
+    };
+    if row.align.is_some() && nominal.is_none_or(|nominal| length >= nominal) {
+        let of_meter = nominal.map_or_else(
+            || "has no meter".into(),
+            |nominal| format!("of {meter} has {nominal}"),
+        );
+        let message = format!(
+            "This measure is {} long, and a full one {of_meter}. Only a measure shorter than a full \
+             one has \"align\".",
+            message::quarters(length),
+        );
+        ctx.report_written(Fault::new(INVALID_DURATION, child(path, "align"), message));
+    }
+    let Some((nominal, finest)) = nominal.zip(meter.finest_unit()) else {
+        if row.grouping.is_some() {
+            ctx.report_written(Fault::new(
+                INVALID_METER_GROUPING,
+                child(path, "grouping"),
+                "A measure without a meter (\"senza_misura\") has no beats to group.",
+            ));
+        }
+        return Some(Extent {
+            meter,
+            length,
+            grid: None,
+        });
+    };
+    let unit = Rational::new(4, finest.into()).expect("validated denominator");
+    let groups = match &row.grouping {
+        Some(groups) => {
+            let total = groups.iter().map(|&group| i64::from(group)).sum::<i64>();
+            let units = nominal.checked_div(unit).ok().and_then(Rational::whole);
+            if groups.contains(&0) || units != Some(total) {
+                let sum = groups.iter().map(u16::to_string).collect::<Vec<_>>();
+                let message = format!(
+                    "The beat groups {} make {total}. They must fill the time signature {meter}, \
+                     which has {} units of 1/{finest}, and none may be 0.",
+                    sum.join("+"),
+                    units.unwrap_or_default(),
+                );
+                ctx.report_written(Fault::new(
+                    INVALID_METER_GROUPING,
+                    child(path, "grouping"),
+                    message,
+                ));
+            }
+            Arc::from(groups.as_slice())
+        }
+        None => previous_groups.clone(),
+    };
+    let right = row.align == Some(crate::schema::MeasureAlignment::Right);
+    let phase = if right {
+        match time(nominal.checked_sub(length), path) {
+            Ok(phase) => phase,
+            Err(error) => {
+                ctx.report_written(error);
+                return None;
+            }
+        }
+    } else {
+        Rational::ZERO
+    };
+    Some(Extent {
+        meter,
+        length,
+        grid: Some(BeatGrid {
+            unit,
+            groups,
+            phase,
+        }),
+    })
 }
 
 pub(crate) fn default_groups(meter: &Meter) -> Arc<[u16]> {

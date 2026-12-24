@@ -1,10 +1,10 @@
 //! Structural checks that compare item positions with written staff state.
 use super::{local, WrittenPosition, ZERO};
 use crate::codes::*;
-use crate::decode::{Context, Result};
+use crate::decode::Context;
 use crate::index::ItemIndex;
 use crate::schema::Music;
-use crate::{input::child, Diagnostic, RecordKind};
+use crate::{input::child, message, Fault, RecordKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Changes = BTreeMap<usize, BTreeMap<WrittenPosition, bool>>;
@@ -16,7 +16,7 @@ fn effective(rows: &Changes, owner: usize, at: WrittenPosition) -> Option<bool> 
         .map(|(_, value)| *value)
 }
 
-pub(super) fn check(music: &Music, ctx: &mut Context<'_>) -> Result<()> {
+pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
     let mut clefs = Changes::new();
     let mut transposes = Changes::new();
     let rows = &music.measures;
@@ -77,11 +77,16 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) -> Result<()> {
                         i,
                     )
                 });
-                return Err(Diagnostic::error(
-                    PERCUSSION_HAS_KEY,
-                    &path,
-                    "A percussion clef cannot carry a staff key signature",
-                ));
+                let message = format!(
+                    "Staff {} has a percussion clef at this place and cannot have a key signature.",
+                    message::quote(name)
+                );
+                let key = format!("/music/measures/{measure}/context/key/{i}");
+                let mut error = Fault::new(PERCUSSION_HAS_KEY, &path, message);
+                if key != path {
+                    error = error.with_related(key, "the key signature");
+                }
+                ctx.report(error);
             }
         }
     }
@@ -95,18 +100,33 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) -> Result<()> {
                         members.entry(parent).or_default().push(item);
                     }
                 }
+            }
+            // The clefs of a tuplet with this error are part of it.
+            let mut faulty = BTreeSet::new();
+            for (&tuplet, items) in &members {
+                if let Some(message) = tuplet_scope(items, &clefs, &staves) {
+                    let path = &voice.items[tuplet].pointer;
+                    let error = Fault::new(UNSUPPORTED_TUPLET_SCOPE, path, message);
+                    ctx.diagnostics.push(error);
+                    faulty.insert(tuplet);
+                }
+            }
+            for item in &voice.items {
                 for head in &item.heads {
                     let at = head.position;
                     let staff = at.staff.unwrap();
                     let unpitched = head.kind == RecordKind::Unpitched;
                     if unpitched && effective(&transposes, at.part.unwrap(), at) == Some(true) {
-                        ctx.diagnostics.push(Diagnostic::error(
+                        ctx.diagnostics.push(Fault::new(
                             UNPITCHED_HAS_TRANSPOSE,
                             item.pointer.as_str(),
-                            "Unpitched notes cannot use part transposition",
+                            "This part is transposed here, and an unpitched note cannot be. End the transposition \
+                             before it.",
                         ));
                     }
-                    if head.kind == RecordKind::Rest {
+                    if head.kind == RecordKind::Rest
+                        || item.tuplets.iter().any(|tuplet| faulty.contains(tuplet))
+                    {
                         continue;
                     }
                     if let Some(percussion) = effective(&clefs, staff, at) {
@@ -119,46 +139,47 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) -> Result<()> {
                             let path = staves
                                 .get(&staff)
                                 .map_or_else(|| item.pointer.as_str(), |(_, path)| path);
-                            ctx.diagnostics.push(Diagnostic::error(
-                                code,
-                                path,
-                                "The clef and rhythmic head require the same pitch kind",
-                            ));
+                            let message = if unpitched {
+                                "This staff has an unpitched note under a clef for pitches. It needs \
+                                 the clef \"percussion\" there."
+                            } else {
+                                "This staff has a pitched note under a percussion clef. It needs a \
+                                 clef for pitches there."
+                            };
+                            let error = Fault::new(code, path, message);
+                            ctx.diagnostics
+                                .push(error.with_related(&head.pointer, "the first such note"));
                         }
                     }
                 }
             }
-            for (&tuplet, items) in &members {
-                tuplet_scope(&voice.items[tuplet].pointer, items, &clefs, &staves)?;
-            }
         }
     }
-    Ok(())
 }
 
+/// Why the format does not support a tuplet on several staves.
 fn tuplet_scope(
-    path: &str,
     items: &[&ItemIndex],
     clefs: &Changes,
     declarations: &BTreeMap<usize, (usize, String)>,
-) -> Result<()> {
+) -> Option<&'static str> {
     let staves: BTreeSet<_> = items
         .iter()
         .flat_map(|item| &item.heads)
         .map(|head| head.position.staff.unwrap())
         .collect();
     if staves.len() < 2 {
-        return Ok(());
+        return None;
     }
-    let invalid = |message| Diagnostic::error(UNSUPPORTED_TUPLET_SCOPE, path, message);
     let ordinals: Vec<_> = staves
         .iter()
         .filter_map(|staff| declarations.get(staff).map(|row| row.0))
         .collect();
     if staves.len() != 2 || !matches!(ordinals.as_slice(), [left, right] if *right == *left + 1) {
-        return Err(invalid(
-            "Cross-staff tuplets require two adjacent main staves",
-        ));
+        return Some(
+            "This tuplet has notes on several staves. They must be two staves next to each other \
+             that are no ossia.",
+        );
     }
     for item in items {
         let first = item.heads[0].position.staff.unwrap();
@@ -168,10 +189,11 @@ fn tuplet_scope(
                 || head.kind == RecordKind::Unpitched
                 || effective(clefs, first, at) != Some(false)
         }) {
-            return Err(invalid(
-                "Cross-staff tuplets require complete note or rest onsets on pitched staves",
-            ));
+            return Some(
+                "This tuplet has notes on two staves. Each chord in it must be on one staff, and \
+                 both staves need clefs for pitches.",
+            );
         }
     }
-    Ok(())
+    None
 }

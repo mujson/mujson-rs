@@ -1,14 +1,46 @@
-//! Schema traversal, source notices and deferred reference resolution.
+//! The way from the JSON value of a file to a checked score, and what it reports.
+//!
+//! The checks run in stages. A stage goes through all its records and reports each error it finds;
+//! the next one can then rely on what it checked.
+//!
+//! 1. The records: the fields, values and names that stand in each record (this module and
+//!    [`crate::schema`]).
+//! 2. The names: every reference leads to a record of a permitted kind ([`crate::names`]).
+//! 3. The time: the length of each measure and what its voices hold ([`crate::index`]).
+//! 4. The relations: spans, directions, lyrics, ossias, routes, choices and appearance, in the
+//!    order of [`crate::canonical::finish`].
+//!
+//! An error must not bring others with it: a name is not unknown because its record is broken, and
+//! a voice with a broken item has no wrong length. So the names and the time of a file with errors
+//! are checked only in the parts that no error touches ([`crate::partial`]). They depend on few
+//! other records, and which ones is easy to say. A relation can depend on nearly everything:
+//! whether a tie connects follows from the repeats, the choices and the notes between. The
+//! relations are therefore checked only in a file without errors in the first three stages, and
+//! there in steps, each of which needs those before. The price is that some errors are reported
+//! only when others have been repaired.
+//!
+//! A valid file goes the same way as before the first error of an invalid one: messages are made,
+//! similar names looked for and places in the text found only when there is something to report.
 use crate::budget::Findings;
 use crate::codes::*;
-use crate::input::{child, OriginalPaths, Source};
-use crate::names::{self, Index, Owner, RecordKind, Reference, Target};
-use crate::{schema::Document, Diagnostic, Notice, Read, Refusal, Score, Severity, FORMAT_VERSION};
+use crate::input::Source;
+use crate::names::{self, Doubtful, Index, Kinds, Owner, RecordKind, Reference, Target};
+use crate::path::{OriginalPaths, Path, Place};
+use crate::scalar::Rule;
+use crate::{
+    message, partial, schema::Document, Fault, Notice, Read, Refusal, Related, Score, Severity,
+    FORMAT_VERSION,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-pub(crate) type Result<T> = std::result::Result<T, Diagnostic>;
+pub(crate) type Result<T> = std::result::Result<T, Fault>;
+
+/// The errors are in the [`Context`], and what comes next cannot rely on this part of the score.
+#[derive(Debug)]
+pub(crate) struct Refused;
 
 pub(crate) fn document(
     mut value: Value,
@@ -18,20 +50,33 @@ pub(crate) fn document(
     let mut ctx = Context::new(source);
     if let Some(version) = value.get("format_version").and_then(Value::as_u64) {
         if version != u64::from(FORMAT_VERSION) {
-            return Err(Diagnostic::error(
-                UNSUPPORTED_VERSION,
-                "/format_version",
-                format!("Unsupported format version {version}"),
-            )
-            .into());
+            ctx.report(other_version(version));
+            return Err(ctx.refusal());
         }
     }
-    Document::process(&mut value, "", &mut ctx).map_err(|error| ctx.source_error(error))?;
+    let result = Document::process(&mut value, &Path::default(), &mut ctx);
+    ctx.attempt(result);
+    if ctx.refuses() {
+        partial::check(value, &mut ctx);
+        return Err(ctx.refusal());
+    }
     if let Some(appearance) = value["appearance"].as_object() {
         ctx.appearance_order.extend(appearance.keys().cloned());
     }
-    let document = serde_json::from_value(value).map_err(|error| invalid("", error.to_string()))?;
+    let document = serde_json::from_value(value)
+        .map_err(|error| invalid(&Path::default(), error.to_string()))?;
     finish(document, ctx, budget)
+}
+
+pub(crate) fn other_version(version: impl std::fmt::Display) -> Fault {
+    let message = format!(
+        "The file has format version {version}. This program reads version {FORMAT_VERSION} only."
+    );
+    Fault::new(
+        UNSUPPORTED_VERSION,
+        Path::default().field("format_version"),
+        message,
+    )
 }
 
 pub(crate) fn finish(
@@ -47,32 +92,34 @@ pub(crate) fn finish_with_paths(
     mut ctx: Context<'_>,
     budget: usize,
 ) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
-    ctx.check_references()
-        .map_err(|error| ctx.source_error(error))?;
-    for (empty, path) in [
-        (document.music.parts.is_empty(), "/music/parts"),
-        (document.music.measures.is_empty(), "/music/measures"),
-    ] {
-        if empty {
-            let message = "At least one Part and measure are needed";
-            return Err(Diagnostic::error(INVALID_SCORE, path, message).into());
-        }
+    // Without parts or measures every name is missing.
+    ctx.check_content([
+        document.music.parts.is_empty(),
+        document.music.measures.is_empty(),
+    ]);
+    if ctx.refuses() {
+        return Err(ctx.refusal());
     }
-    crate::index::build(&mut document.music, &mut ctx)?;
-    let (routes, lyric_extents) = crate::canonical::finish(&mut document, &mut ctx)
-        .map_err(|error| ctx.source_error(error))?;
-    ctx.resolve_findings();
-    let diagnostics = ctx.diagnostics.finish()?;
-    if !diagnostics.is_empty() {
-        return Err(Refusal { diagnostics });
+    ctx.check_references();
+    if ctx.refuses() {
+        let music = serde_json::to_value(&document.music).expect("records serialize");
+        partial::check_measures(&music, &mut ctx);
+        return Err(ctx.refusal());
     }
-    if crate::layout::size(&document).map_err(|error| invalid("", error.to_string()))? > budget {
-        return Err(Diagnostic::error(
-            RESOURCE_LIMIT,
-            "",
-            "Canonical document exceeds the byte budget",
-        )
-        .into());
+    crate::index::build(&mut document.music, &mut ctx);
+    if ctx.refuses() {
+        return Err(ctx.refusal());
+    }
+    let finished = crate::canonical::finish(&mut document, &mut ctx);
+    let (routes, lyric_extents) = match finished {
+        Ok(finished) if !ctx.refuses() => finished,
+        _ => return Err(ctx.refusal()),
+    };
+    if crate::layout::size(&document)
+        .map_err(|error| invalid(&Path::default(), error.to_string()))?
+        > budget
+    {
+        return Err(crate::input::too_long(budget).into());
     }
     let read = Read {
         score: Score {
@@ -103,7 +150,7 @@ pub(crate) struct Context<'a> {
     pub(crate) repeats: BTreeSet<[String; 2]>,
     pub(crate) appearance_order: Vec<String>,
     pub(crate) cuts: Vec<(String, &'static str, bool)>,
-    pub(crate) diagnostics: Findings<Diagnostic>,
+    pub(crate) diagnostics: Findings<Fault>,
     resolved_findings: usize,
     pub(crate) notices: Findings<Notice>,
     field_orders: BTreeSet<std::any::TypeId>,
@@ -112,6 +159,10 @@ pub(crate) struct Context<'a> {
     pub(crate) event: Option<String>,
     pub(crate) part: Option<usize>,
     pub(crate) grace: bool,
+    /// The names that the errors so far leave in doubt.
+    pub(crate) doubtful: Doubtful,
+    /// In a file with errors, the measures whose length is not known.
+    pub(crate) unsound_measures: BTreeSet<usize>,
     /// The written fields with a relative default and the rules that give it (none where the
     /// specification states it without a rule),
     /// when they are asked for.
@@ -141,62 +192,176 @@ impl<'a> Context<'a> {
             event: None,
             part: None,
             grace: false,
+            doubtful: Doubtful::default(),
+            unsound_measures: BTreeSet::new(),
             relative_defaults: None,
         }
     }
 
     /// Collects what the records of a checked document hold.
     pub(crate) fn read_again(&mut self, mut document: Value) {
-        Document::process(&mut document, "", self).expect("a checked document");
+        Document::process(&mut document, &Path::default(), self).expect("a checked document");
+        assert!(!self.refuses(), "a checked document");
     }
 
-    pub(crate) fn relative_default(&mut self, path: &str, rules: &'static [crate::DerivationRule]) {
+    pub(crate) fn relative_default(
+        &mut self,
+        path: &Path,
+        rules: &'static [crate::DerivationRule],
+    ) {
         if let Some(fields) = &mut self.relative_defaults {
-            fields.push((path.into(), rules));
+            fields.push((path.to_string(), rules));
         }
     }
 
-    pub(crate) fn check_references(&self) -> Result<()> {
-        for reference in &self.references {
-            reference.check(&self.index)?;
+    /// Checks every reference that no earlier error can have spoilt.
+    pub(crate) fn check_references(&mut self) {
+        let sound_repeats = !self.diagnostics.iter().any(|error| {
+            let path = error.place.path();
+            let steps = path.steps();
+            let key = |i: usize| steps.get(i).and_then(|step| step.text());
+            key(0) == Some("music") && (steps.len() == 1 || key(1) == Some("routes"))
+        });
+        for reference in std::mem::take(&mut self.references) {
+            if self.refuses() && reference.uncertain(&self.index, &self.doubtful) {
+                continue;
+            }
+            let result = reference.check(&self.index);
+            self.attempt(result);
         }
-        for range in &self.ranges {
-            range.check(&self.index, &self.repeats)?;
+        for range in std::mem::take(&mut self.ranges) {
+            let result = range.check(&self.index, sound_repeats.then_some(&self.repeats));
+            self.attempt(result);
         }
-        Ok(())
     }
 
-    pub(crate) fn notice(&mut self, kind: &'static str, path: &str) {
-        self.notice_original(kind, &self.source_pointer(path));
+    /// Reports a score without parts or measures.
+    pub(crate) fn check_content(&mut self, empty: [bool; 2]) {
+        for (empty, (list, what)) in empty
+            .into_iter()
+            .zip([("parts", "part"), ("measures", "measure")])
+        {
+            if empty {
+                let message = format!("The score has no {what}. It needs at least one.");
+                self.report(Fault::new(
+                    INVALID_SCORE,
+                    Path::default().field("music").field(list),
+                    message,
+                ));
+            }
+        }
     }
 
-    pub(crate) fn source_pointer(&self, pointer: &str) -> String {
-        self.original
-            .resolve_with_fields(&self.original_fields, pointer)
+    /// Whether there is an error so far.
+    pub(crate) fn refuses(&self) -> bool {
+        !self.diagnostics.is_empty()
     }
 
-    pub(crate) fn source_error(&self, mut error: Diagnostic) -> Diagnostic {
-        error.pointer = self.source_pointer(&error.pointer);
-        error
+    /// The number of errors so far. A check that relies on others compares it with an earlier one.
+    pub(crate) fn errors(&self) -> usize {
+        self.diagnostics.found()
     }
 
-    pub(crate) fn reorder_records(&mut self, path: &str, order: &[usize]) {
+    /// Reports an error whose pointers are the present addresses of the records.
+    pub(crate) fn report(&mut self, error: Fault) {
         self.resolve_findings();
-        self.original.reorder(path, order);
+        let error = self.source_error(error);
+        self.report_written(error);
     }
 
-    fn resolve_findings(&mut self) {
-        // Pending diagnostics refer to the current slots. Pin them before
-        // shuffling rows, and finish any remaining diagnostics at admission.
-        for error in self.diagnostics.iter_mut().skip(self.resolved_findings) {
-            error.pointer = self
-                .original
-                .resolve_with_fields(&self.original_fields, &error.pointer);
-        }
+    /// Reports an error whose places are those of the input as written.
+    pub(crate) fn report_written(&mut self, error: Fault) {
+        self.resolve_findings();
+        self.diagnostics.push(error);
         self.resolved_findings = self.diagnostics.len();
     }
 
-    pub(crate) fn notice_original(&mut self, kind: &'static str, path: &str) {
+    /// The value of a check, or none after its error has been reported.
+    pub(crate) fn attempt<T>(&mut self, result: Result<T>) -> Option<T> {
+        result.map_err(|error| self.report(error)).ok()
+    }
+
+    /// [`Context::attempt`] for a value that should be or hold records.
+    pub(crate) fn attempt_records<T: Wire>(
+        &mut self,
+        result: Result<()>,
+        value: &Value,
+        path: &Path,
+    ) {
+        if result.is_err() {
+            self.doubt::<T>(value, path);
+        }
+        self.attempt(result);
+    }
+
+    /// The part that a record at this place belongs to.
+    pub(crate) fn part_of(&self, path: &Path) -> Option<usize> {
+        path.part().or(self.part)
+    }
+
+    /// Takes note of the names in a value that was not read to its end.
+    fn doubt<T: Wire>(&mut self, value: &Value, path: &Path) {
+        let part = self.part_of(path);
+        if holds_records(value) {
+            self.doubtful.records(value, T::KINDS, part);
+        } else {
+            self.doubtful.lose(T::KINDS, part);
+        }
+    }
+
+    /// The first error so far, for a caller that shows one.
+    pub(crate) fn first_error(&mut self) -> Result<()> {
+        self.resolve_findings();
+        self.diagnostics.iter().next().cloned().map_or(Ok(()), Err)
+    }
+
+    /// Ends a step whose results the next one needs.
+    pub(crate) fn sound(&self) -> std::result::Result<(), Refused> {
+        if self.refuses() {
+            Err(Refused)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn refusal(&mut self) -> Refusal {
+        self.resolve_findings();
+        let errors = std::mem::take(&mut self.diagnostics);
+        Fault::select(errors, self.source.text, &self.index)
+    }
+
+    /// Reports another writing than the canonical one, or a finding about the content.
+    pub(crate) fn notice(
+        &mut self,
+        kind: &'static str,
+        place: impl Into<Place>,
+        message: std::fmt::Arguments<'_>,
+    ) {
+        self.notice_with(kind, place, message, None);
+    }
+
+    /// The same with a related place, whose pointer is a present address.
+    pub(crate) fn notice_with(
+        &mut self,
+        kind: &'static str,
+        place: impl Into<Place>,
+        message: std::fmt::Arguments<'_>,
+        related: Option<(&str, &str)>,
+    ) {
+        let written = |place| written(&self.original, &self.original_fields, &place);
+        let place = written(place.into());
+        let related = related.map(|(pointer, text)| (written(pointer.into()), text));
+        self.notice_written(kind, place, message, related);
+    }
+
+    /// The same with places in the input as written.
+    pub(crate) fn notice_written(
+        &mut self,
+        kind: &'static str,
+        place: Place,
+        message: std::fmt::Arguments<'_>,
+        related: Option<(Place, &str)>,
+    ) {
         let code = match kind {
             "unknown_derivation_rules" => UNKNOWN_DERIVATION_RULES,
             "printed_text_value_mismatch" => PRINTED_TEXT_VALUE_MISMATCH,
@@ -207,7 +372,11 @@ impl<'a> Context<'a> {
         if code == NONCANONICAL_INPUT && !self.source.authored_bytes {
             return;
         }
-        self.notices.push(Notice {
+        let names = [&self.measure, &self.event].into_iter().flatten();
+        let length = place.length()
+            + related.as_ref().map_or(0, |(place, _)| place.length())
+            + names.map(String::len).sum::<usize>();
+        self.notices.push_with(length, || Notice {
             code,
             severity: if kind == "unknown_derivation_rules" {
                 Severity::Warning
@@ -215,10 +384,44 @@ impl<'a> Context<'a> {
                 Severity::Info
             },
             kind,
-            pointer: path.into(),
+            pointer: place.to_string(),
             measure: self.measure.clone(),
             event: self.event.clone(),
+            message: message.to_string(),
+            location: None,
+            related: related
+                .iter()
+                .map(|(place, text)| Related::new(place.to_string(), *text))
+                .collect(),
         });
+    }
+
+    pub(crate) fn source_pointer(&self, pointer: &str) -> String {
+        self.original
+            .resolve_with_fields(&self.original_fields, pointer)
+    }
+
+    fn source_error(&self, mut error: Fault) -> Fault {
+        for place in error.places_mut() {
+            *place = written(&self.original, &self.original_fields, place);
+        }
+        error
+    }
+
+    pub(crate) fn reorder_records(&mut self, path: &str, order: &[usize]) {
+        self.resolve_findings();
+        self.original.reorder(&Place::from(path).path(), order);
+    }
+
+    fn resolve_findings(&mut self) {
+        // Pending diagnostics refer to the current slots. Pin them before
+        // shuffling rows, and finish any remaining diagnostics at admission.
+        for error in self.diagnostics.iter_mut().skip(self.resolved_findings) {
+            for place in error.places_mut() {
+                *place = written(&self.original, &self.original_fields, place);
+            }
+        }
+        self.resolved_findings = self.diagnostics.len();
     }
 
     pub(crate) fn locate_appearance_notices(&mut self, appearance: &crate::schema::Appearance) {
@@ -250,10 +453,10 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub(crate) fn reference(&mut self, name: &str, path: &str, target: Target, owner: Owner) {
+    pub(crate) fn reference(&mut self, name: &str, path: &Path, target: Target, owner: Owner) {
         self.references.push(Reference {
             name: name.into(),
-            pointer: path.into(),
+            path: path.clone(),
             target,
             owner,
         });
@@ -263,6 +466,12 @@ impl<'a> Context<'a> {
 pub(crate) trait Wire: DeserializeOwned + serde::Serialize {
     const FIELDS: &'static [&'static str] = &[];
     const OPTIONAL: bool = false;
+    /// The kinds that the record itself can have.
+    const OWN: Kinds = Kinds::NONE;
+    /// The kinds of the records with names that the value is or holds.
+    const KINDS: Kinds = Kinds::NONE;
+    /// The words of a vocabulary.
+    const WORDS: &'static [&'static str] = &[];
 
     fn compact_len(&self) -> usize {
         // Used for small wire unions whose representation is defined by serde.
@@ -275,15 +484,24 @@ pub(crate) trait Wire: DeserializeOwned + serde::Serialize {
         false
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()>;
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()>;
 
     fn process_field(
         value: &mut Value,
-        path: &str,
+        path: &Path,
         ctx: &mut Context<'_>,
         _: Option<&'static str>,
     ) -> Result<()> {
         Self::process(value, path, ctx)
+    }
+}
+
+/// Whether a value that is not as it should be can still be read as records with names.
+fn holds_records(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Array(rows) => rows.iter().any(Value::is_object),
+        _ => false,
     }
 }
 
@@ -331,17 +549,18 @@ fn list_len<T: Wire>(items: &[T]) -> usize {
 
 impl<T: Wire> Wire for Option<T> {
     const OPTIONAL: bool = true;
+    const KINDS: Kinds = T::KINDS;
 
     fn compact_len(&self) -> usize {
         self.as_ref().map_or(4, Wire::compact_len)
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         T::process(value, path, ctx)
     }
     fn process_field(
         value: &mut Value,
-        path: &str,
+        path: &Path,
         ctx: &mut Context<'_>,
         vocabulary: Option<&'static str>,
     ) -> Result<()> {
@@ -350,18 +569,20 @@ impl<T: Wire> Wire for Option<T> {
 }
 
 impl<T: Wire> Wire for Vec<T> {
+    const KINDS: Kinds = T::KINDS;
+
     fn compact_len(&self) -> usize {
         list_len(self)
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
-        for (index, item) in value
-            .as_array_mut()
-            .ok_or_else(|| invalid(path, "Expected an array"))?
-            .iter_mut()
-            .enumerate()
-        {
-            T::process(item, &child(path, index), ctx)?;
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
+        if !value.is_array() {
+            return Err(wrong_type(path, value, "a list"));
+        }
+        for (index, item) in value.as_array_mut().into_iter().flatten().enumerate() {
+            let path = path.entry(index);
+            let result = T::process(item, &path, ctx);
+            ctx.attempt_records::<T>(result, item, &path);
         }
         Ok(())
     }
@@ -375,53 +596,66 @@ where
         list_len(self)
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
-        if value.as_array().is_none_or(|items| items.len() != N) {
-            return Err(invalid(
-                path,
-                format!("Expected an array with {N} elements"),
-            ));
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
+        match value.as_array() {
+            None => {
+                let expected = format!("a list of {N} entries");
+                return Err(wrong_type(path, value, &expected));
+            }
+            Some(items) if items.len() != N => {
+                let message = format!(
+                    "{} has {}. It must have {N}.",
+                    message::field(path),
+                    message::count(items.len(), "entry", "entries")
+                );
+                return Err(invalid(path, message));
+            }
+            _ => {}
         }
         Vec::<T>::process(value, path, ctx)
     }
 }
 
 macro_rules! primitive {
-    ($($type:ty => $access:ident),* $(,)?) => {$(
+    ($($type:ty => $access:ident, $expected:literal);* $(;)?) => {$(
         impl Wire for $type {
-            fn process(value: &mut Value, path: &str, _: &mut Context<'_>) -> Result<()> {
-                value.$access().ok_or_else(|| invalid(path, concat!("Expected ", stringify!($type))))?;
+            fn process(value: &mut Value, path: &Path, _: &mut Context<'_>) -> Result<()> {
+                value.$access().ok_or_else(|| wrong_type(path, value, $expected))?;
                 Ok(())
             }
         }
     )*};
 }
-primitive!(bool => as_bool, serde_json::Number => as_number);
+primitive!(bool => as_bool, "true or false"; serde_json::Number => as_number, "a number");
 impl Wire for String {
     fn compact_len(&self) -> usize {
         quoted_len(self)
     }
-    fn process(value: &mut Value, path: &str, _: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, _: &mut Context<'_>) -> Result<()> {
         value
             .as_str()
-            .ok_or_else(|| invalid(path, "Expected String"))?;
+            .ok_or_else(|| wrong_type(path, value, "a string"))?;
         Ok(())
     }
 }
 
 /// `-0` is a spelling of the integer 0.
-fn negative_zero(path: &str, ctx: &mut Context<'_>) {
+fn negative_zero(path: &Path, ctx: &mut Context<'_>) {
     if ctx.source.numbers.get(path) == Some(&"-0") {
-        ctx.notice("equivalent_spelling", path);
+        ctx.notice(
+            "equivalent_spelling",
+            path,
+            format_args!("The number is written \"-0\". The canonical form writes 0."),
+        );
     }
 }
 
 macro_rules! integer {
     ($($type:ty => $access:ident),* $(,)?) => {$(
         impl Wire for $type {
-            fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+            fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
                 value.$access().and_then(|n| <$type>::try_from(n).ok())
-                    .ok_or_else(|| invalid(path, concat!("Expected an integer in the range of ", stringify!($type))))?;
+                    .ok_or_else(|| wrong_integer(path, value, i64::from(<$type>::MIN), i64::from(<$type>::MAX)))?;
                 negative_zero(path, ctx);
                 Ok(())
             }
@@ -435,7 +669,7 @@ integer!(u8 => as_u64, u16 => as_u64, i8 => as_i64);
 macro_rules! capacity_integer {
     ($type:ty, $signed:literal) => {
         impl Wire for $type {
-            fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+            fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
                 if value
                     .as_i64()
                     .and_then(|n| <$type>::try_from(n).ok())
@@ -455,20 +689,16 @@ macro_rules! capacity_integer {
                     && !digits.is_empty()
                     && digits.bytes().all(|b| b.is_ascii_digit());
                 Err(if integer {
-                    Diagnostic::error(
-                        RESOURCE_LIMIT,
-                        path,
-                        concat!(
-                            "Integer exceeds the ",
-                            stringify!($type),
-                            " capacity of this reader"
-                        ),
-                    )
+                    let raw: String = raw.chars().take(40).collect();
+                    let message = format!(
+                        "The number {raw} is beyond the range that this program can hold, {} to {}.",
+                        <$type>::MIN,
+                        <$type>::MAX
+                    );
+                    Fault::new(RESOURCE_LIMIT, path, message)
                 } else {
-                    invalid(
-                        path,
-                        concat!("Expected an integer in the range of ", stringify!($type)),
-                    )
+                    let least = if $signed { i64::MIN } else { 0 };
+                    wrong_integer(path, value, least, i64::MAX)
                 })
             }
         }
@@ -477,38 +707,134 @@ macro_rules! capacity_integer {
 capacity_integer!(u32, false);
 capacity_integer!(i32, true);
 
-pub(crate) fn invalid(path: &str, message: impl Into<String>) -> Diagnostic {
-    Diagnostic::error(INVALID_JSON, path, message)
-}
-
-pub(crate) fn object<'a>(value: &'a mut Value, path: &str) -> Result<&'a mut Map<String, Value>> {
-    value
-        .as_object_mut()
-        .ok_or_else(|| invalid(path, "Expected an object"))
-}
-
-pub(crate) fn validate_keys(
-    fields: &Map<String, Value>,
-    keys: &[&str],
-    path: &str,
-) -> Result<Option<Vec<String>>> {
-    let mut previous = None;
-    let mut out_of_order = false;
-    for key in fields.keys() {
-        let rank = keys
-            .iter()
-            .position(|known| known == key)
-            .ok_or_else(|| invalid(&child(path, key), format!("Unknown field {key:?}")))?;
-        out_of_order |= previous.replace(rank).is_some_and(|earlier| earlier > rank);
+/// The place in the input as written of a place in the records as they are now.
+fn written(records: &OriginalPaths, fields: &OriginalPaths, place: &Place) -> Place {
+    match place {
+        Place::Path(path) => path.written().into(),
+        Place::Pointer(pointer) => records.resolve_with_fields(fields, pointer).into(),
     }
-    Ok(out_of_order.then(|| fields.keys().cloned().collect()))
+}
+
+pub(crate) fn invalid(path: &Path, message: impl Into<String>) -> Fault {
+    Fault::new(INVALID_JSON, path, message)
+}
+
+/// A value of another JSON type than the field has.
+pub(crate) fn wrong_type(path: &Path, value: &Value, expected: &str) -> Fault {
+    let (field, found) = (message::field(path), message::value(value));
+    invalid(path, format!("{field} is {found}. It must be {expected}."))
+}
+
+fn wrong_integer(path: &Path, value: &Value, low: i64, high: i64) -> Fault {
+    wrong_type(path, value, &format!("a whole number{}", range(low, high)))
+}
+
+/// ` from 0 to 8`, ` of 1 or more`, or nothing where only this implementation has a bound.
+pub(crate) fn range(low: i64, high: i64) -> String {
+    if high < i64::from(u32::MAX) {
+        format!(" from {low} to {high}")
+    } else if low >= 0 {
+        format!(" of {low} or more")
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn object<'a>(value: &'a mut Value, path: &Path) -> Result<&'a mut Map<String, Value>> {
+    if !value.is_object() {
+        return Err(wrong_type(path, value, "an object"));
+    }
+    Ok(value.as_object_mut().expect("checked object"))
+}
+
+/// Reports each field that the record does not have. It can be one that the record has, by a wrong
+/// name.
+pub(crate) fn unknown_fields<T: Wire>(
+    fields: &Map<String, Value>,
+    path: &Path,
+    ctx: &mut Context<'_>,
+) {
+    let part = ctx.part_of(path);
+    let keys = T::FIELDS;
+    let missing = keys.iter().copied();
+    let missing: Arc<[_]> = missing
+        .filter(|&known| !fields.contains_key(known))
+        .collect();
+    let id = match (T::OWN.is_empty(), fields.contains_key("id")) {
+        // Such a record has no name; it can stand in the place of one that has.
+        (true, _) => T::KINDS,
+        (false, false) => T::OWN,
+        (false, true) => Kinds::NONE,
+    };
+    for (key, value) in fields {
+        if keys.contains(&key.as_str()) {
+            continue;
+        }
+        if !T::OWN.is_empty() || key == "id" {
+            ctx.doubtful.name(value, id, part);
+        }
+        ctx.doubtful.records(value, T::KINDS, part);
+        let message = format!("This record has no field {}.", message::quote(key));
+        let (key, missing) = (key.clone(), missing.clone());
+        let error = invalid(&path.key(key.as_str()), message);
+        ctx.report(error.with_advice(move |_, search| {
+            let known = message::choices(keys, &key, search);
+            let hint = message::nearest_hint(&key, &missing, search);
+            format!(" Its fields are {known}.{hint}")
+        }));
+    }
+}
+
+/// The error of a record that needs exactly one of some fields, which say what it is.
+pub(crate) fn one_of(
+    code: &'static str,
+    fields: &Map<String, Value>,
+    words: &'static [&'static str],
+    what: &str,
+    path: &Path,
+) -> Fault {
+    let quoted =
+        |words: &[&str], last| message::join(words.iter().map(|word| message::quote(word)), last);
+    let found: Vec<_> = words
+        .iter()
+        .copied()
+        .filter(|&word| fields.contains_key(word))
+        .collect();
+    if found.is_empty() {
+        let message = format!(
+            "This {what} has none of the fields {}. It needs one of them.",
+            quoted(words, "and")
+        );
+        let keys: Vec<_> = fields.keys().cloned().collect();
+        Fault::new(code, path, message).with_advice(move |_, search| {
+            let mut near = keys
+                .iter()
+                .filter_map(|key| search.nearest(key, words.iter().copied()));
+            near.next().map_or_else(String::new, message::hint)
+        })
+    } else {
+        let message = format!(
+            "This {what} has the fields {}. It must have only one of them.",
+            quoted(&found, "and")
+        );
+        Fault::new(code, path, message)
+    }
+}
+
+/// The keys as written, when they are not in the order of the record. Its unknown fields are
+/// reported before.
+pub(crate) fn written_order(fields: &Map<String, Value>, keys: &[&str]) -> Option<Vec<String>> {
+    let ranks = fields
+        .keys()
+        .filter_map(|key| keys.iter().position(|known| known == key));
+    (!ranks.is_sorted()).then(|| fields.keys().cloned().collect())
 }
 
 pub(crate) fn field_order<T: Wire + 'static>(
     fields: &mut Map<String, Value>,
     original: Option<Vec<String>>,
     kind: crate::order::RecordClass,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) {
     use crate::order::RecordClass;
@@ -526,16 +852,10 @@ pub(crate) fn field_order<T: Wire + 'static>(
     };
     // The written order is compared with the sequence of this very record,
     // which for a fermata row differs from the generic one (canonical, Section 6).
-    let original = original.or_else(|| {
-        let ranks: Vec<_> = fields
-            .keys()
-            .filter_map(|key| keys.iter().position(|known| known == key))
-            .collect();
-        (!ranks.is_sorted()).then(|| fields.keys().cloned().collect())
-    });
+    let original = original.or_else(|| written_order(fields, keys));
     if kind == RecordClass::Repeat {
         if let Some(original) = original {
-            ctx.repeat_field_orders.insert(path.into(), original);
+            ctx.repeat_field_orders.insert(path.to_string(), original);
         }
     } else {
         report_field_order::<T>(|key| fields.contains_key(key), keys, original, path, ctx);
@@ -560,7 +880,7 @@ pub(crate) fn report_field_order<T: 'static>(
     present: impl Fn(&str) -> bool,
     keys: &[&str],
     original: Option<Vec<String>>,
-    path: &str,
+    path: impl Into<Place>,
     ctx: &mut Context<'_>,
 ) {
     if original.is_some_and(|original| {
@@ -571,25 +891,34 @@ pub(crate) fn report_field_order<T: 'static>(
             .is_sorted()
     }) && ctx.field_orders.insert(std::any::TypeId::of::<T>())
     {
-        ctx.notice("field_order", path);
+        let order = keys.iter().filter(|key| present(key));
+        let order = message::join(order.map(|key| message::quote(key)), "and");
+        ctx.notice(
+            "field_order",
+            path,
+            format_args!(
+                "The fields of this record are not in the canonical order: {order}. This is \
+                 reported once for each kind of record."
+            ),
+        );
     }
 }
 
 pub(crate) fn declare(
     fields: &Map<String, Value>,
     kind: Option<RecordKind>,
-    path: &str,
+    path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
-    let Some((kind, name)) = kind.zip(fields.get("id").and_then(Value::as_str)) else {
+    let Some((kind, id)) = kind.zip(fields.get("id")) else {
         return Ok(());
     };
-    if !names::valid(name) {
-        return Err(Diagnostic::error(
-            INVALID_ID,
-            &child(path, "id"),
-            "Invalid record name",
-        ));
+    let Some(name) = id.as_str() else {
+        // The error is that of the field.
+        return Ok(());
+    };
+    if let Some(why) = names::fault(name) {
+        return Err(Fault::new(INVALID_ID, path.field("id"), why));
     }
     let kind = if kind == RecordKind::Note {
         crate::NoteKind::of(
@@ -605,52 +934,104 @@ pub(crate) fn declare(
     ctx.index.insert(name, kind, path, ctx.part)
 }
 
+/// After an error in a record: its fields say which kind it has, and its name may be another one.
+pub(crate) fn doubt_record<T: Wire>(
+    fields: &Map<String, Value>,
+    declared: bool,
+    path: &Path,
+    ctx: &mut Context<'_>,
+) {
+    let part = ctx.part_of(path);
+    if let Some(id) = fields.get("id") {
+        ctx.doubtful.name(id, T::OWN, part);
+        if !declared || !id.is_string() {
+            ctx.doubtful.lose(T::OWN, part);
+        }
+        // Of two records with one name, either can be the one that should have another.
+        let first = id.as_str().filter(|_| !declared);
+        if let Some(first) = first.and_then(|name| ctx.index.name(name)) {
+            ctx.doubtful.lose(Kinds::of(first.kind), first.part);
+        }
+    }
+}
+
+/// A field in the table of its record.
+pub(crate) struct Field {
+    pub(crate) name: &'static str,
+    /// The description, which the JSON Schema has too.
+    pub(crate) about: &'static str,
+}
+
 pub(crate) fn field<T: Wire>(
     fields: &mut Map<String, Value>,
-    key: &str,
-    rules: &[crate::scalar::Rule],
-    parent: &str,
+    field: &Field,
+    rules: &[Rule],
+    parent: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
-    let path = child(parent, key);
+    let key = field.name;
     let Some(value) = fields.get_mut(key) else {
-        if let Some(code) = rules.iter().find_map(|rule| match rule {
-            crate::scalar::Rule::Required(code) => Some(*code),
+        let code = rules.iter().find_map(|rule| match rule {
+            Rule::Required(code) => Some(*code),
             _ => None,
-        }) {
-            return Err(Diagnostic::error(
-                code,
-                &path,
-                format!("Missing required field {key}"),
-            ));
+        });
+        if code.is_none() && T::OPTIONAL {
+            return Ok(());
         }
-        return if T::OPTIONAL {
-            Ok(())
-        } else {
-            Err(invalid(&path, "Missing required field"))
+        let what = match T::WORDS {
+            [] => format!("It is required here: {}", message::clause(field.about)),
+            words => format!(
+                "Allowed: {}",
+                message::choices(words, "", &mut Default::default())
+            ),
         };
+        let message = format!("{} is missing. {what}.", message::quote(key));
+        ctx.doubtful.lose(T::KINDS, ctx.part_of(parent));
+        return Err(Fault::new(
+            code.unwrap_or(INVALID_JSON),
+            parent.field(key),
+            message,
+        ));
     };
+    let path = parent.field(key);
     let vocabulary = rules.iter().find_map(|rule| match rule {
-        crate::scalar::Rule::Vocabulary(code) => Some(*code),
+        Rule::Vocabulary(code) => Some(*code),
         _ => None,
     });
-    if let Err(error) = T::process_field(value, &path, ctx, vocabulary) {
-        // A field whose format range is bounded reports an out-of-range
-        // integer as a format error, not as capacity.
-        let bounded = rules.iter().find_map(|rule| match rule {
-            crate::scalar::Rule::Int(_, high, code) if *high < i64::from(u32::MAX) => Some(*code),
+    let before = ctx.errors();
+    let result = T::process_field(value, &path, ctx, vocabulary);
+    if result.is_err() {
+        ctx.doubt::<T>(value, &path);
+    }
+    result.map_err(|error| {
+        // What the type cannot hold is also outside the range of the field, which the message
+        // gives. It is an error of the format, and not of the capacity, where the format bounds
+        // the field.
+        match rules.iter().find_map(|rule| match rule {
+            Rule::Int(low, high, code) => Some((*low, *high, *code)),
             _ => None,
-        });
-        return Err(match bounded {
-            Some(code) if error.code == RESOURCE_LIMIT => {
-                Diagnostic::error(code, &path, "Integer is outside the permitted range")
+        }) {
+            Some((low, high, code)) if error.code != RESOURCE_LIMIT || high < u32::MAX.into() => {
+                let code = if error.code == RESOURCE_LIMIT {
+                    code
+                } else {
+                    error.code
+                };
+                crate::scalar::outside(code, &path, value, low, high)
             }
             _ => error,
-        });
+        }
+    })?;
+    if ctx.errors() != before {
+        return Ok(());
     }
     let mut omit = false;
     for rule in rules {
-        omit |= rule.apply(value, &path, ctx)?;
+        let applied = rule.apply(value, &path, ctx);
+        if applied.is_err() {
+            ctx.doubt::<T>(value, &path);
+        }
+        omit |= applied?;
     }
     if omit {
         fields.shift_remove(key);

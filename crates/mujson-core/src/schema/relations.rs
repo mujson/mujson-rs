@@ -1,10 +1,7 @@
 use super::*;
 use crate::codes::*;
+use crate::names::{target, RecordKind as Kind, Target};
 use crate::scalar::{Auto, Rule::*, NOTE, SCOPE, STAFF};
-use crate::{
-    input::child,
-    names::{target, RecordKind as Kind, Target},
-};
 
 const TEXT: &str = INVALID_PRINTED_TEXT;
 const DIR_LOCAL: crate::scalar::Rule = Local(INVALID_DIRECTION_POSITION);
@@ -363,7 +360,7 @@ pub enum VariableRounds {
 }
 
 impl Wire for Rounds {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         if value.is_string() {
             OneOf("optional open", ROUTE).apply(value, path, ctx)?;
         } else {
@@ -384,14 +381,21 @@ pub enum Ending {
     Open(OpenEnding),
 }
 impl Wire for Ending {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         match (value.get("when"), value.get("times")) {
             (Some(_), None) => OpenEnding::process(value, path, ctx),
             (None, Some(_)) => CountedEnding::process(value, path, ctx),
-            _ => Err(crate::Diagnostic::error(
+            (Some(_), Some(_)) => Err(crate::Fault::new(
                 ROUTE,
                 path,
-                "An ending requires either when or times",
+                "This ending has both \"times\" and \"when\". Write \"times\" in a repeat with a \
+                 number of rounds, or \"when\" in an open one.",
+            )),
+            (None, None) => Err(crate::Fault::new(
+                ROUTE,
+                path,
+                "This ending does not say when it is played. Write \"times\", such as [1], or \
+                 \"when\" in an open repeat.",
             )),
         }
     }
@@ -463,9 +467,16 @@ pub enum ScoreBoundary {
 }
 
 impl Wire for JumpDestination {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         if value.is_string() {
-            OneOf("start end", ROUTE).apply(value, path, ctx)?;
+            OneOf("start end", ROUTE)
+                .apply(value, path, ctx)
+                .map_err(|error| {
+                    let written = crate::message::quote(value.as_str().unwrap_or_default());
+                    error.with_advice(move |_, _| {
+                        format!(" A jump to a target is written {{\"target\": {written}}}.")
+                    })
+                })?;
             Ok(())
         } else {
             JumpTarget::process(value, path, ctx)
@@ -490,15 +501,16 @@ pub enum Omission {
     Heads(OmissionHeads),
 }
 impl Wire for Omission {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         if value.get("heads").is_some() {
             OmissionHeads::process(value, path, ctx)
         } else if value.get("from").is_some() {
             OmissionRange::process(value, path, ctx)
         } else {
             Err(decode::invalid(
-                &child(path, "from"),
-                "Expected a range or a head list",
+                &path.field("from"),
+                "This omission does not say what may be left out. Write \"from\", \"to\" and \
+                 \"voices\" for a passage, or \"heads\" for single notes.",
             ))
         }
     }

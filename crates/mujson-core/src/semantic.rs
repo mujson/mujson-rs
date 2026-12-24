@@ -1,5 +1,4 @@
 //! Semantic relationships between the checked written records and route visits.
-use crate::codes::*;
 pub(crate) mod directions;
 pub(crate) mod lyrics;
 pub(crate) mod marks;
@@ -99,25 +98,8 @@ pub(crate) fn check(
     )?;
     routes.tie_edges = connections;
     routes.tie_gaps = gaps;
-    for (pointer, measure, event) in lyric_notices {
-        crate::routes::warning(
-            ctx,
-            LYRIC_TIMES_EXCEED_ROUTE,
-            "lyric_times_exceed_route",
-            &pointer,
-            measure,
-            Some(event),
-        );
-    }
-    for (pointer, measure, event) in notices {
-        crate::routes::warning(
-            ctx,
-            TIE_TIMES_EXCEED_ROUTE,
-            "tie_times_exceed_route",
-            &pointer,
-            measure,
-            Some(event),
-        );
+    for notice in lyric_notices.into_iter().chain(notices) {
+        notice.report(ctx);
     }
     Ok(extents)
 }

@@ -20,7 +20,7 @@ pub(super) struct Beams {
     hooks: Vec<(String, u32, HookSide)>,
     hook_slots: BTreeMap<(String, u32), (bool, bool)>,
     next_component: usize,
-    pub(super) diagnostic: Option<crate::Diagnostic>,
+    pub(super) diagnostic: Option<crate::Fault>,
 }
 
 struct Unit<'a> {
@@ -305,10 +305,13 @@ impl Beams {
                             .unwrap_or_default();
                         if depth > capacity {
                             result.diagnostic.get_or_insert_with(|| {
-                                crate::Diagnostic::error(
+                                crate::Fault::new(
                                     INVALID_NOTATION_BEAM,
                                     head.pointer.as_str(),
-                                    "Grace beam join exceeds its adjacent flag counts",
+                                    format!(
+                                        "\"depth\" is {depth}, and this grace note and the one before it \
+                                         have {capacity} beams in common."
+                                    ),
                                 )
                             });
                         }
@@ -354,10 +357,11 @@ impl Beams {
                                 || unit.item.heads.len() != unit.heads.len()
                         })
                     {
-                        result.diagnostic.get_or_insert_with(|| crate::Diagnostic::error(
+                        result.diagnostic.get_or_insert_with(|| crate::Fault::new(
                             UNSUPPORTED_CROSS_STAFF_BEAM_SCOPE,
                             first.item.pointer.as_str(),
-                            "Cross-staff beaming requires complete onsets on two adjacent pitched staves",
+                            "The notes under this beam are on two staves. Each chord must be on one staff, and \
+                             the staves must be next to each other and have clefs for pitches.",
                         ));
                     }
                     let owner = run[0].key();
@@ -468,10 +472,13 @@ impl Beams {
             let capacity = supporting.map_or(0, |left| left.levels.min(unit.levels));
             if let Some(depth) = unit.incoming.filter(|&depth| !grace && depth > capacity) {
                 self.diagnostic.get_or_insert_with(|| {
-                    crate::Diagnostic::error(
+                    crate::Fault::new(
                         INVALID_NOTATION_BEAM,
                         unit.key(),
-                        format!("Beam join requests {depth} levels with capacity {capacity}"),
+                        format!(
+                            "\"depth\" is {depth}, and this note and the one before it have {capacity} \
+                             beams in common."
+                        ),
                     )
                 });
             }

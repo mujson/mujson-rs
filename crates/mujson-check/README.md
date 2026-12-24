@@ -29,8 +29,8 @@ mujson-check --version
 
 | Command | Effect |
 | --- | --- |
-| `check FILE` | Read and check FILE; print every diagnostic and notice on stdout, one line each, and for an accepted file whether it is canonical. |
-| `check FILE --json` | Print one JSON object `{"diagnostics": [...], "notices": [...]}` on one line instead, with `"canonical"` for an accepted file. |
+| `check FILE` | Read and check FILE; print every diagnostic and notice on stdout, and for an accepted file whether it is canonical. |
+| `check FILE --json` | Print one JSON object `{"diagnostics": [...], "notices": [...]}` on one line instead, with `"canonical"` for an accepted file and `"omitted"` when errors were left out. |
 | `format FILE` | Check FILE and write its canonical form to stdout. |
 | `format FILE -o OUT` | Write the canonical form to OUT, replacing it atomically. |
 | `format FILE --in-place` | Replace FILE with its canonical form, atomically. |
@@ -48,7 +48,7 @@ canonical form is written as usual.
 derivation rules (other than `standard/1` or `unspecified`); their findings go
 to stderr. `mujson-check --help` prints the same summary, and `--version` (or
 `-V`) the version of the program and of the format, such as
-`mujson-check 0.1.0 (MuJSON format version 0)`.
+`mujson-check 0.2.0 (MuJSON format version 0)`.
 
 ### Exit status
 
@@ -61,20 +61,33 @@ to stderr. `mujson-check --help` prints the same summary, and `--version` (or
 
 ### Text output
 
-One line per finding:
+For each finding:
 
 ```text
-SEVERITY CODE POINTER [(LINE:COLUMN)] MESSAGE          diagnostics
-SEVERITY CODE KIND POINTER [measure=ID] [event=ID]     notices
+SEVERITY[CODE]: MESSAGE                a notice: SEVERITY[CODE KIND]: MESSAGE
+  --> FILE:LINE:COLUMN POINTER
+    WHAT IS THERE                      for each related place
+    --> FILE:LINE:COLUMN POINTER
 ```
 
-and for an accepted file the last line `canonical` or `not canonical`: whether
-`format` would leave every byte as it is. White space between tokens counts,
-although it gives no notice.
+A related place is another record that the finding is about, such as the first
+use of a name that is there twice. For an accepted file the last line is
+`canonical` or `not canonical`: whether `format` would leave every byte as it is.
+White space between tokens counts, although it gives no notice. For a refused
+file the last line is the number of errors.
+
+The errors are printed together, in the order of the file, except those that may
+only follow from another one. The relations between records, such as ties, repeats and appearance, are checked only
+when the records, the names and the lengths of the voices are in order, so there
+may be further errors after a repair. At most 100 errors are printed, and fewer when
+their pointers are together longer than 1 MiB; the last line says how many more
+were left out.
 
 `SEVERITY` is `error`, `warning` or `info`; `POINTER` is an
 [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON pointer into FILE as
-written (empty for the whole document).
+written (empty for the whole document). `LINE` and `COLUMN` count from 1, and the
+column counts bytes. Characters that cannot be seen, such as a line break in a
+name, are written as JSON escapes; the JSON output has the pointer itself.
 
 ### Examples
 
@@ -93,12 +106,18 @@ A valid but non-canonical file:
 
 ```console
 $ mujson-check check noncanonical.mujson
-info NONCANONICAL_INPUT field_order /music/measures/0/voices/v/0 measure=m1
-info NONCANONICAL_INPUT field_order 
-info NONCANONICAL_INPUT fixed_default /music/routes/repeat/0/rounds
+info[NONCANONICAL_INPUT field_order]: The fields of this record are not in the canonical order: "note", "type" and "dots". This is reported once for each kind of record.
+  --> noncanonical.mujson:7:52 /music/measures/0/voices/v/0
+
+info[NONCANONICAL_INPUT field_order]: The fields of this record are not in the canonical order: "format_version", "derivation_rules" and "music". This is reported once for each kind of record.
+  --> noncanonical.mujson:1:1
+
+info[NONCANONICAL_INPUT fixed_default]: "rounds" is 2, the value it has without being written. It can be left out.
+  --> noncanonical.mujson:10:64 /music/routes/repeat/0/rounds
+
 not canonical
 $ mujson-check check noncanonical.mujson --json
-{"diagnostics":[],"notices":[{"code":"NONCANONICAL_INPUT","severity":"info","kind":"field_order","pointer":"/music/measures/0/voices/v/0","measure":"m1","event":null},{"code":"NONCANONICAL_INPUT","severity":"info","kind":"field_order","pointer":"","measure":null,"event":null},{"code":"NONCANONICAL_INPUT","severity":"info","kind":"fixed_default","pointer":"/music/routes/repeat/0/rounds","measure":null,"event":null}],"canonical":false}
+{"diagnostics":[],"notices":[{"code":"NONCANONICAL_INPUT","severity":"info","kind":"field_order","pointer":"/music/measures/0/voices/v/0","measure":"m1","event":null,"message":"The fields of this record are not in the canonical order: \"note\", \"type\" and \"dots\". This is reported once for each kind of record.","location":[7,52]},{"code":"NONCANONICAL_INPUT","severity":"info","kind":"field_order","pointer":"","measure":null,"event":null,"message":"The fields of this record are not in the canonical order: \"format_version\", \"derivation_rules\" and \"music\". This is reported once for each kind of record.","location":[1,1]},{"code":"NONCANONICAL_INPUT","severity":"info","kind":"fixed_default","pointer":"/music/routes/repeat/0/rounds","measure":null,"event":null,"message":"\"rounds\" is 2, the value it has without being written. It can be left out.","location":[10,64]}],"canonical":false}
 $ mujson-check format noncanonical.mujson
 {
   "format_version": 0,
@@ -120,11 +139,17 @@ A refused file:
 
 ```console
 $ mujson-check check refused.mujson
-error INVALID_ANCHOR_EVENT /music/spans/slur/0/from Name "n1" must identify a permitted record here
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+  --> refused.mujson:9:33 /music/spans/slur/0/from
+
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+  --> refused.mujson:9:45 /music/spans/slur/0/to
+
+2 errors
 $ echo $?
 2
 $ mujson-check check refused.mujson --json
-{"diagnostics":[{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/from","message":"Name \"n1\" must identify a permitted record here","origin":{"kind":"mujson"}}],"notices":[]}
+{"diagnostics":[{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/from","message":"No record has the name \"n1\". \"from\" must name a pitched note or a grace note.","origin":{"kind":"mujson"},"location":[9,33]},{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/to","message":"No record has the name \"n2\". \"to\" must name a pitched note or a grace note.","origin":{"kind":"mujson"},"location":[9,45]}],"notices":[]}
 ```
 
 A file that is not complete JSON (it contains only `{"format_version": 0,`),
@@ -132,7 +157,10 @@ and a missing file:
 
 ```console
 $ mujson-check check truncated.mujson
-error INVALID_JSON  (1:21) EOF while parsing an object at line 1 column 21
+error[INVALID_JSON]: The file ends before its JSON is complete.
+  --> truncated.mujson:1:22
+
+1 error
 $ mujson-check check missing.mujson --json
 {"diagnostics":[{"code":"FILE_IO","severity":"error","pointer":"","message":"missing.mujson: No such file or directory (os error 2)","origin":{"kind":"file"}}],"notices":[]}
 ```
@@ -141,17 +169,21 @@ $ mujson-check check missing.mujson --json
 
 `check --json` prints `{"diagnostics": [...], "notices": [...]}`. A refused file
 has diagnostics and no notices; an accepted file has notices, no diagnostics,
-and `canonical`, true or false.
+and `canonical`, true or false. A refused file with more errors than are shown also has
+`omitted`, the number of those left out. Later versions may add fields.
 
 Diagnostic fields: `code`, `severity` (`"error"`), `pointer`, `message`,
 `origin` (`{"kind": "mujson"}` for the file's content, `{"kind": "file"}` when
-the file could not be read), and, only when known, `location` (`[line,
-column]`, one-based) and `category` (`"ResourceLimit"` for resource limits).
+the file could not be read), and, only when there is one, `location` (`[line,
+column]`, one-based, the column in bytes), `category` (`"ResourceLimit"` for
+resource limits) and `related`, a list of places with `pointer`, `message` and
+`location`.
 
 Notice fields: `code`, `severity` (`"info"` or `"warning"`), `kind` (a
 refinement of the code, such as `field_order`, `record_order`,
 `equivalent_spelling` or `fixed_default`), `pointer`, `measure` and `event`
-(IDs of the enclosing measure and event, or `null`).
+(IDs of the enclosing measure and event, or `null`), `message`, `location` and,
+only when there are any, `related`.
 
 Codes are stable identifiers; messages are for people and may change. The
 codes of the file's content are listed in

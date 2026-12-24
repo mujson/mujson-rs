@@ -442,7 +442,11 @@ pub(super) fn voices(music: &mut crate::schema::Music, ctx: &mut Context<'_>) {
                 .map(|(name, _)| ctx.index.rank(name))
                 .is_sorted()
             {
-                ctx.notice("record_order", &path);
+                ctx.notice(
+                    "record_order",
+                    &path,
+                    format_args!("The voices are in another order here than in \"parts\"."),
+                );
                 rows.0.sort_by_key(|(name, _)| ctx.index.rank(name));
             }
         }
@@ -474,7 +478,13 @@ pub(super) fn appearance(
                     };
                     if key(&row.items[0]) > key(&row.items[1]) {
                         let path = format!("{path}/{i}/items");
-                        ctx.notice("record_order", &path);
+                        ctx.notice(
+                            "record_order",
+                            &path,
+                            format_args!(
+                                "The canonical form writes these two items in the other order."
+                            ),
+                        );
                         ctx.reorder_records(&path, &[1, 0]);
                         row.items.swap(0, 1);
                     }
@@ -505,7 +515,14 @@ pub(super) fn appearance(
             order.sort_by_cached_key(|&i| appearance_key(rows[i], music, &ctx.index));
         }
         if !order.iter().is_sorted() {
-            ctx.notice("record_order", &path);
+            ctx.notice(
+                "record_order",
+                &path,
+                format_args!(
+                    "The canonical form writes the rows of {} in another order.",
+                    message::place(&path)
+                ),
+            );
             ctx.reorder_records(&path, &order);
             appearance.reorder(&name, &order);
         }
@@ -523,8 +540,8 @@ fn segments(
     for (i, row) in rows.iter_mut().enumerate() {
         let path = child(&child(&path, i), "at");
         let text = &row.at;
-        let invalid = || Diagnostic::error(INVALID_SPAN_SEGMENT, &path, "Invalid segment cut");
-        let (name, cut) = position(text).map_err(|_| invalid())?;
+        let (name, cut) = position(text)
+            .map_err(|why| crate::scalar::position_error(INVALID_SPAN_SEGMENT, &path, text, why))?;
         let canonical = if let Some(at) = ctx.index.cut(text) {
             if at.offset == ctx.index.measures[at.measure].length {
                 format!("{name}@end")
@@ -541,7 +558,12 @@ fn segments(
         } else if cut == Cut::End && ctx.index.written_end(name).is_some() {
             format!("{name}@end")
         } else {
-            return Err(invalid());
+            let message = format!(
+                "{} is no place in the score. Write a measure and an offset inside it, such as \
+                 \"m1@2\", or a note, such as \"n1\" or \"n1@end\".",
+                message::quote(text)
+            );
+            return Err(Fault::new(INVALID_SPAN_SEGMENT, &path, message));
         };
         if canonical != *text {
             let kind = if cut == ZERO {
@@ -549,8 +571,8 @@ fn segments(
             } else {
                 "equivalent_spelling"
             };
-            row.at = canonical;
-            ctx.notice(kind, &path);
+            let written = std::mem::replace(&mut row.at, canonical);
+            crate::scalar::spelling_notice(kind, &path, &written, &row.at, ctx);
         }
     }
     sorted(rows, &path, ctx, |row, index| note_or_cut(index, &row.at));

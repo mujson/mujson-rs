@@ -2,10 +2,11 @@ use super::{time, CutSide, WrittenPosition, WrittenRecord};
 use crate::codes::*;
 use crate::decode::{Context, Result};
 use crate::input::child;
+use crate::path::Place;
 use crate::scalar::{is_written_duration, written_duration, NoteKind, Pitch, Rational};
-use crate::schema::{Item, Music, RhythmicRecord};
-use crate::Diagnostic;
+use crate::schema::{Item, Measure, RhythmicRecord};
 use crate::RecordKind;
+use crate::{message, Fault};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,60 +65,75 @@ pub struct VoiceIndex {
     pub end: Rational,
 }
 
+/// The part of a voice, and the ranks of its home staff and of itself.
 #[derive(Clone, Copy)]
-struct VoiceOwner {
-    part: usize,
-    staff: usize,
-    voice: usize,
+pub(crate) struct VoiceOwner {
+    pub(crate) part: usize,
+    pub(crate) staff: usize,
+    pub(crate) voice: usize,
 }
 
-pub(super) fn build(music: &mut Music, ctx: &mut Context<'_>) -> Result<()> {
-    let halved: BTreeSet<&str> = music
-        .spans
-        .iter()
-        .flat_map(|spans| spans.tremolo.iter().flatten())
-        .filter_map(|row| Some([row.from.as_str(), row.to.as_deref()?]))
-        .flatten()
-        .collect();
-    let mut owners = BTreeMap::new();
-    for (part, row) in music.parts.iter().enumerate() {
-        for voice in &row.voices {
-            if let Some(name) = voice.id.as_deref() {
-                let staff = ctx.index.rank(&voice.staff);
-                owners.insert(
-                    name,
-                    VoiceOwner {
-                        part,
-                        staff,
-                        voice: ctx.index.rank(name),
-                    },
-                );
-            }
-        }
-    }
-    for (measure, row) in music.measures.iter_mut().enumerate() {
+/// `halved`: the notes of the tremolos between two notes. The first error of each voice in each
+/// measure is reported.
+pub(crate) fn build(
+    measures: &mut [Measure],
+    owners: &BTreeMap<&str, VoiceOwner>,
+    halved: &BTreeSet<&str>,
+    ctx: &mut Context<'_>,
+) {
+    for (measure, row) in measures.iter_mut().enumerate() {
+        let Some(length) = ctx.index.measures.get(measure).map(|bar| bar.length) else {
+            // The measures end where the time of the score is out of range.
+            break;
+        };
         ctx.measure.clone_from(&row.id);
         let path = child(&child("/music/measures", measure), "voices");
-        let length = ctx.index.measures[measure].length;
         if let Some(voices) = &mut row.voices {
             let mut empty = Vec::new();
             for (voice_no, (name, written)) in voices.0.iter_mut().enumerate() {
                 let owner = owners[name.as_str()];
                 let path = child(&path, name.as_str());
                 let mut walk = Walk {
+                    bounded: !ctx.unsound_measures.contains(&measure),
                     ctx,
-                    halved: &halved,
+                    halved,
                     measure,
                     length,
                     owner,
                     items: Vec::new(),
                     tuplets: Vec::new(),
                     overflow: None,
+                    reach: Rational::ZERO,
                 };
-                let (end, _) = walk.list(written, &path, &path, Rational::ZERO, Rational::ONE)?;
-                if let Some(error) = walk.overflow {
-                    return Err(error);
+                let result = walk.list(written, &path, &path, Rational::ZERO, Rational::ONE);
+                if let Some((code, path)) = walk.overflow {
+                    let measure = message::measure(Some(measure), row.id.as_deref());
+                    let voice = message::quote(name);
+                    let total = match &result {
+                        Ok(_) => format!(
+                            "Voice {voice} is {} long in {measure}, which has {length}.",
+                            message::quarters(walk.reach)
+                        ),
+                        Err(_) => format!(
+                            "Voice {voice} is too long in {measure}, which has {}.",
+                            message::quarters(length)
+                        ),
+                    };
+                    let item = if code == INVALID_TUPLET_BARLINE {
+                        "This item of a tuplet ends"
+                    } else {
+                        "This item ends"
+                    };
+                    let message = format!("{total} {item} beyond the measure.");
+                    walk.ctx.report_written(Fault::new(code, path, message));
                 }
+                let end = match result {
+                    Ok((end, _)) => end,
+                    Err(error) => {
+                        walk.ctx.report_written(error);
+                        continue;
+                    }
+                };
                 if walk.items.is_empty() {
                     empty.push(voice_no);
                 } else {
@@ -138,7 +154,6 @@ pub(super) fn build(music: &mut Music, ctx: &mut Context<'_>) -> Result<()> {
         }
     }
     ctx.measure = None;
-    Ok(())
 }
 
 struct Walk<'a, 'src> {
@@ -149,7 +164,12 @@ struct Walk<'a, 'src> {
     owner: VoiceOwner,
     items: Vec<ItemIndex>,
     tuplets: Vec<usize>,
-    overflow: Option<Diagnostic>,
+    /// Whether the length of the measure is known.
+    bounded: bool,
+    /// The code and the place of the first item that ends beyond the measure.
+    overflow: Option<(&'static str, String)>,
+    /// The latest end of an item.
+    reach: Rational,
 }
 
 impl Walk<'_, '_> {
@@ -190,15 +210,31 @@ impl Walk<'_, '_> {
                 }
                 if self.tuplets.is_empty() && input.peek().is_none() {
                     for index in index..=last {
-                        self.ctx
-                            .notice_original("trailing_space", &child(source, index));
+                        self.ctx.notice_written(
+                            "trailing_space",
+                            child(source, index).into(),
+                            format_args!(
+                                "This space is at the end of the voice, where the rest of the \
+                                 measure is empty anyway. It can be left out."
+                            ),
+                            None,
+                        );
                     }
                     cursor = start;
                     break;
                 }
-                for index in index + 1..=last {
-                    self.ctx
-                        .notice_original("adjacent_spaces", &child(source, index));
+                for next in index + 1..=last {
+                    let first = child(source, index);
+                    self.ctx.notice_written(
+                        "adjacent_spaces",
+                        child(source, next).into(),
+                        format_args!(
+                            "This space follows another one. The canonical form writes one space \
+                             of {}.",
+                            message::quarters(space)
+                        ),
+                        Some((first.into(), "the first of these spaces")),
+                    );
                 }
                 let duration = time(cursor.checked_sub(start), &path)?;
                 self.push(
@@ -218,10 +254,10 @@ impl Walk<'_, '_> {
                     normal.parse::<i64>().unwrap(),
                 );
                 if self.tuplets.len() == 4 {
-                    return Err(Diagnostic::error(
+                    return Err(Fault::new(
                         INVALID_TUPLET,
                         &path,
-                        "Tuplet depth exceeds four",
+                        "This tuplet is inside four others. Tuplets can be nested up to four deep.",
                     ));
                 }
                 let factor = time(
@@ -247,21 +283,24 @@ impl Walk<'_, '_> {
                 )?;
                 self.tuplets.pop();
                 if !contains_heads {
-                    return Err(Diagnostic::error(
+                    return Err(Fault::new(
                         INVALID_ITEM,
                         &path,
-                        "A tuplet requires at least one note or rest",
+                        "This tuplet has no note and no rest. It needs at least one.",
                     ));
                 }
                 let duration = time(end.checked_sub(cursor), &path)?;
                 let unit = time(duration.checked_div(factor), &path)?;
                 let unit = time(unit.checked_mul(Rational::new(1, actual).unwrap()), &path)?;
                 if !is_written_duration(unit) && self.overflow.is_none() {
-                    return Err(Diagnostic::error(
-                        INVALID_TUPLET_CONTENT,
-                        &path,
-                        "A complete tuplet holds actual times one written value",
-                    ));
+                    let content = time(duration.checked_div(factor), &path)?;
+                    let message = format!(
+                        "The items of this {actual}:{normal} tuplet are {} long as written. They must \
+                         make {actual} equal note values, such as {} for eighth notes.",
+                        message::quarters(content),
+                        Rational::new(actual.into(), 2).expect("a length")
+                    );
+                    return Err(Fault::new(INVALID_TUPLET_CONTENT, &path, message));
                 }
                 self.items[item].duration = duration;
                 self.items[item].end = end;
@@ -290,17 +329,24 @@ impl Walk<'_, '_> {
         let written = row.written_type().unwrap();
         let duration = if written == crate::schema::WrittenValue::Measure {
             if onset != Rational::ZERO || !self.tuplets.is_empty() {
-                return Err(Diagnostic::error(
-                    INVALID_MEASURE_REST,
-                    path,
-                    "A whole-measure rest must occupy the voice's complete measure",
-                ));
+                let message = if self.tuplets.is_empty() {
+                    format!(
+                        "A rest of the value \"measure\" fills the whole measure, and this one comes \
+                         after {}. Write a rest with a note value.",
+                        message::quarters(onset)
+                    )
+                } else {
+                    "A rest of the value \"measure\" cannot stand in a tuplet. Write a rest with a \
+                     note value."
+                        .into()
+                };
+                return Err(Fault::new(INVALID_MEASURE_REST, path, message));
             }
             if dots != 0 {
-                return Err(Diagnostic::error(
+                return Err(Fault::new(
                     INVALID_REST_NOTATION,
                     path,
-                    "A whole-measure rest cannot have dots",
+                    "A rest of the value \"measure\" fills the measure and cannot have dots.",
                 ));
             }
             self.length
@@ -353,10 +399,16 @@ impl Walk<'_, '_> {
                         )
                     )
                 {
-                    return Err(Diagnostic::error(
+                    let value = grace.written_type().map_or("", |value| value.as_str());
+                    let message = format!(
+                        "A grace note of the value {} has no stem for a slash. Write a shorter value, \
+                         or leave \"slash\" out.",
+                        message::quote(value)
+                    );
+                    return Err(Fault::new(
                         INVALID_GRACE_GROUP,
-                        &child(&path, "slash"),
-                        "A grace slash requires a stem-bearing written duration",
+                        child(&path, "slash"),
+                        message,
                     ));
                 }
                 let pointer = child(&child(pointer, field), i);
@@ -387,17 +439,14 @@ impl Walk<'_, '_> {
     }
 
     fn boundary(&mut self, end: Rational, path: &str) {
-        if end > self.length && self.overflow.is_none() {
+        self.reach = self.reach.max(end);
+        if self.bounded && end > self.length && self.overflow.is_none() {
             let code = if self.tuplets.is_empty() {
                 INVALID_EVENT_OFFSET
             } else {
                 INVALID_TUPLET_BARLINE
             };
-            self.overflow = Some(Diagnostic::error(
-                code,
-                path,
-                "The complete rhythmic item must fit its measure",
-            ));
+            self.overflow = Some((code, path.into()));
         }
     }
 
@@ -414,7 +463,8 @@ impl Walk<'_, '_> {
     ) -> usize {
         let index = self.items.len();
         if path != pointer {
-            self.ctx.original.moved(pointer, path);
+            let place = |pointer: &str| Place::from(pointer).path();
+            self.ctx.original.moved(&place(pointer), place(path));
         }
         self.items.push(ItemIndex {
             pointer: pointer.into(),
@@ -452,7 +502,7 @@ impl Walk<'_, '_> {
         grace_order: i64,
     ) -> Result<usize> {
         let entry = &mut self.items[item];
-        let mut pitches = BTreeSet::new();
+        let mut pitches = BTreeMap::new();
 
         for (index, head) in row.heads().enumerate() {
             let staff = head
@@ -461,14 +511,17 @@ impl Walk<'_, '_> {
                 .unwrap_or(staff);
             let pitch = head.note;
             let key = Pitch::parse(pitch);
-            if !pitches.insert((staff, pitch)) {
-                return Err(Diagnostic::error(
-                    INVALID_CHORD,
-                    &self
-                        .ctx
-                        .source_pointer(&head_path(&entry.pointer, entry.kind, index)),
-                    "Duplicate pitch on the same chord staff",
-                ));
+            if let Some(first) = pitches.insert((staff, pitch), index) {
+                let place = |head| {
+                    let pointer = head_path(&entry.pointer, entry.kind, head);
+                    self.ctx.source_pointer(&pointer)
+                };
+                let message = format!(
+                    "This chord has the pitch {} twice on one staff.",
+                    message::quote(pitch)
+                );
+                return Err(Fault::new(INVALID_CHORD, place(index), message)
+                    .with_related(place(first), "first written here"));
             }
             let start = WrittenPosition {
                 staff: Some(staff),

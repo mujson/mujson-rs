@@ -399,7 +399,7 @@ impl Describe for Mark {
         let mut bare = Vec::new();
         let mut kinds = Map::new();
         for kind in mark_kinds() {
-            if !kind.requires_detail() {
+            if !kind.required_detail().is_some() {
                 bare.push(kind.as_str());
             }
             let detail = match kind {

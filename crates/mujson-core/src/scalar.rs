@@ -1,10 +1,11 @@
 //! Scalar field grammar and the shared checks used in the record tables.
 use crate::codes::*;
 use crate::decode::{Context, Result};
-use crate::input::child;
 use crate::names::{self, target, Owner, RecordKind::*, Target};
+use crate::path::{Path, Place};
 use crate::printed_text::{self, PrintedText};
-use crate::{text, Diagnostic};
+use crate::similar::Search;
+use crate::{message, text, Fault};
 use serde_json::{Number, Value};
 use std::fmt;
 use std::str::FromStr;
@@ -81,12 +82,13 @@ impl Rule {
     pub(crate) fn apply(
         self,
         value: &mut Value,
-        path: &str,
+        path: &Path,
         ctx: &mut Context<'_>,
     ) -> Result<bool> {
         use Rule::*;
-        let error = |code, message| Diagnostic::error(code, path, message);
+        let error = |code, message: String| Fault::new(code, path, message);
         let string = value.as_str().unwrap_or_default();
+        let written = || message::quote(string);
         let mut canonical = None;
         let mut notice = "equivalent_spelling";
         match self {
@@ -95,7 +97,11 @@ impl Rule {
                 if value.as_array().is_some_and(Vec::is_empty)
                     || value.as_object().is_some_and(serde_json::Map::is_empty)
                 {
-                    ctx.notice("empty_collection", path);
+                    ctx.notice(
+                        "empty_collection",
+                        path,
+                        format_args!("{} is empty and can be left out.", message::field(path)),
+                    );
                     return Ok(true);
                 }
             }
@@ -114,7 +120,11 @@ impl Rule {
                     _ => false,
                 };
                 if matches {
-                    ctx.notice("fixed_default", path);
+                    let shown = match &*value {
+                        Value::String(value) => message::quote(value),
+                        _ => expected.into(),
+                    };
+                    fixed_default(path, &shown, ctx);
                     return Ok(true);
                 }
             }
@@ -122,29 +132,38 @@ impl Rule {
             Derived(rules) => ctx.relative_default(path, rules),
             Stated => ctx.relative_default(path, &[]),
             OneOf(words, code) => {
-                if !words.split_ascii_whitespace().any(|word| word == string) {
-                    return Err(error(code, "Value is outside the permitted vocabulary"));
+                let words = words.split_ascii_whitespace();
+                if !words.clone().any(|word| word == string) {
+                    return Err(message::not_allowed(code, string, path, words));
                 }
             }
             Int(low, high, code) => {
                 if !value.as_i64().is_some_and(|n| (low..=high).contains(&n)) {
-                    return Err(error(code, "Integer is outside the permitted range"));
+                    return Err(outside(code, path, value, low, high));
                 }
             }
             Count(low, high, code) => {
-                if !value
-                    .as_array()
-                    .is_some_and(|items| (low..=high).contains(&items.len()))
-                {
-                    return Err(error(code, "List length is outside the permitted range"));
+                let length = value.as_array().map_or(0, Vec::len);
+                if !(low..=high).contains(&length) {
+                    return Err(error(code, wrong_count(path, length, low, high)));
                 }
             }
             Ratio(positive, code) => {
                 let ratio = string
                     .parse::<Rational>()
-                    .map_err(|why| rational_error(INVALID_RATIONAL, path, why))?;
+                    .map_err(|why| rational_error(INVALID_RATIONAL, path, string, why))?;
                 if ratio < Rational::ZERO || (positive && ratio == Rational::ZERO) {
-                    return Err(error(code, "Rational value is outside the permitted range"));
+                    let message = format!(
+                        "{} is {}. It must be {}.",
+                        message::field(path),
+                        written(),
+                        if positive {
+                            "greater than 0"
+                        } else {
+                            "0 or greater"
+                        }
+                    );
+                    return Err(error(code, message));
                 }
                 notice = "rational_spelling";
                 canonical = Some(ratio.to_string());
@@ -152,18 +171,19 @@ impl Rule {
             Local(code) => {
                 let cut = string
                     .parse::<Cut>()
-                    .map_err(|why| rational_error(code, path, why))?;
+                    .map_err(|why| rational_error(code, path, string, why))?;
                 notice = "rational_spelling";
                 canonical = Some(cut.to_string());
             }
             Position(keep_zero, code) => {
-                let (name, _) = position(string).map_err(|why| rational_error(code, path, why))?;
+                let (name, _) =
+                    position(string).map_err(|why| position_error(code, path, string, why))?;
                 ctx.reference(name, path, target(MEASURE.kinds, code), Owner::Any);
-                ctx.cuts.push((path.into(), code, keep_zero));
+                ctx.cuts.push((path.to_string(), code, keep_zero));
             }
             NotePoint(target, allow_end) => {
-                let (name, cut) =
-                    position(string).map_err(|why| rational_error(target.code, path, why))?;
+                let (name, cut) = position(string)
+                    .map_err(|why| position_error(target.code, path, string, why))?;
                 match cut {
                     Cut::End if allow_end => {}
                     Cut::Offset(Rational::ZERO) => {
@@ -172,7 +192,20 @@ impl Rule {
                             canonical = Some(name.into());
                         }
                     }
-                    _ => return Err(error(INVALID_ANCHOR_POSITION, "Invalid note edge")),
+                    _ => {
+                        let start = message::quote(name);
+                        let end = message::quote(&format!("{name}@end"));
+                        let end = if allow_end {
+                            format!(", or {end} for its end")
+                        } else {
+                            String::new()
+                        };
+                        let message = format!(
+                            "{} is not a place at a note. Write {start} for its start{end}.",
+                            written()
+                        );
+                        return Err(error(INVALID_ANCHOR_POSITION, message));
+                    }
                 }
                 ctx.reference(name, path, target, Owner::Any);
             }
@@ -184,14 +217,16 @@ impl Rule {
                         .expect("range endpoint is a string")
                         .to_owned()
                 });
-                let owner = path.ends_with("/of");
+                let owner = path
+                    .split()
+                    .is_some_and(|(_, step)| step.text() == Some("of"));
                 for end in &ends {
                     ctx.reference(end, path, target(MEASURE.kinds, code), Owner::Any);
                 }
                 ctx.ranges.push(names::RangeReference {
                     ends,
                     owner,
-                    pointer: path.into(),
+                    path: path.clone(),
                     code,
                 });
             }
@@ -201,18 +236,31 @@ impl Rule {
                 let ordered = times.is_sorted();
                 times.sort_unstable();
                 if times.is_empty() || times[0] == 0 || times.windows(2).any(|p| p[0] == p[1]) {
-                    return Err(error(code, "Times must be distinct positive integers"));
+                    let message = match times.windows(2).find(|pair| pair[0] == pair[1]) {
+                        _ if times.is_empty() => {
+                            "The list of passes is empty. Write at least one, or leave the field out.".into()
+                        }
+                        _ if times[0] == 0 => "The list has pass 0. Passes are counted from 1.".into(),
+                        pair => format!(
+                            "Pass {} is in the list twice.",
+                            pair.map_or(0, |pair| pair[0])
+                        ),
+                    };
+                    return Err(error(code, message));
                 }
                 if !ordered {
-                    ctx.notice("record_order", path);
+                    ctx.notice(
+                        "record_order",
+                        path,
+                        format_args!("The passes are not in ascending order."),
+                    );
                     *items = times.into_iter().map(Value::from).collect();
                 }
                 return Ok(false);
             }
             Ref(target) | SamePart(target) => {
                 let owner = if matches!(self, SamePart(_)) {
-                    path.strip_prefix("/music/parts/")
-                        .and_then(|tail| tail.split('/').next()?.parse().ok())
+                    path.part()
                         .or(ctx.part)
                         .map(Owner::Part)
                         .unwrap_or_default()
@@ -225,53 +273,70 @@ impl Rule {
                 for (i, name) in value.as_array().expect("reference list").iter().enumerate() {
                     ctx.reference(
                         name.as_str().expect("reference name"),
-                        &child(path, i),
+                        &path.entry(i),
                         target,
                         Owner::Any,
                     );
                 }
             }
             Distinct(code) => {
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = std::collections::BTreeMap::new();
                 let names = value.as_array().expect("name list");
-                for (i, name) in names.iter().enumerate() {
-                    if !seen.insert(name.as_str()) {
-                        return Err(Diagnostic::error(
-                            code,
-                            &child(path, i),
-                            "The names of this list must be distinct",
-                        ));
+                for (i, name) in names.iter().filter_map(Value::as_str).enumerate() {
+                    if let Some(first) = seen.insert(name, i) {
+                        let message = format!("{} is in this list twice.", message::quote(name));
+                        return Err(Fault::new(code, path.entry(i), message)
+                            .with_related(path.entry(first), "first written here"));
                     }
                 }
             }
             Key => {
                 let mut steps = 0u8;
                 for accidental in value.as_array().expect("key signature list") {
-                    let parsed = accidental.as_str().and_then(pitch_class);
-                    let Some((step, _)) = parsed else {
-                        return Err(error(INVALID_CONTEXT, "Invalid key accidental"));
+                    let accidental = accidental.as_str().unwrap_or_default();
+                    let Some((step, _)) = pitch_class(accidental) else {
+                        let message = format!(
+                            "{} is not an accidental of a key signature. Write a step and its \
+                             accidental, such as \"F#\" or \"Bb\".",
+                            message::quote(accidental)
+                        );
+                        return Err(error(INVALID_CONTEXT, message));
                     };
                     if steps & (1 << step) != 0 {
-                        return Err(error(INVALID_CONTEXT, "Duplicate step in key signature"));
+                        let message = format!(
+                            "The key signature has two accidentals for the step {}.",
+                            &STEPS[step..=step]
+                        );
+                        return Err(error(INVALID_CONTEXT, message));
                     }
                     steps |= 1 << step;
                 }
             }
             Pitch(kind) => {
-                canonical = Some(pitch(string, kind).ok_or_else(|| {
-                    error(
-                        INVALID_PITCH_SPELLING,
-                        "Invalid pitch spelling or MIDI range",
-                    )
-                })?);
+                canonical = Some(
+                    pitch(string, kind)
+                        .ok_or_else(|| error(INVALID_PITCH_SPELLING, wrong_pitch(string, kind)))?,
+                );
             }
             MetronomeValue => {
                 let name = string.trim_end_matches('.');
+                let dots = string.len() - name.len();
                 let valid = name
                     .parse::<WrittenValue>()
                     .is_ok_and(|value| value != WrittenValue::Measure);
-                if !valid || string.len() - name.len() > 8 {
-                    return Err(error(INVALID_NOTATED_DURATION, "Invalid written duration"));
+                if !valid {
+                    let measure = WrittenValue::Measure.as_str();
+                    let words = WrittenValue::WORDS.iter().filter(|&&word| word != measure);
+                    let error =
+                        message::not_allowed(INVALID_NOTATED_DURATION, name, path, words.copied());
+                    return Err(
+                        error.with_advice(|_, _| " Dots may follow, such as \"4.\".".to_owned())
+                    );
+                }
+                if dots > 8 {
+                    let message =
+                        format!("{} has {dots} dots. A note value has at most 8.", written());
+                    return Err(error(INVALID_NOTATED_DURATION, message));
                 }
             }
             Tuplet => {
@@ -280,69 +345,109 @@ impl Rule {
                     .and_then(|(a, n)| Some((digits::<u8>(a)?, digits::<u8>(n)?)))
                     .filter(|(a, n)| (1..=64).contains(a) && (1..=64).contains(n))
                     .ok_or_else(|| {
-                        error(
-                            INVALID_TUPLET,
-                            "Expected an actual:normal ratio with both numbers in 1..=64",
-                        )
+                        let message = format!(
+                            "{} is not the ratio of a tuplet. Write two numbers from 1 to 64, \
+                             such as \"3:2\" for three in the time of two.",
+                            written()
+                        );
+                        error(INVALID_TUPLET, message)
                     })?;
                 canonical = Some(format!("{actual}:{normal}"));
             }
             Meter => {
                 canonical = Some(
                     self::Meter::parse(string)
-                        .map_err(|code| error(code, "Invalid written time signature"))?
+                        .map_err(|code| error(code, wrong_meter(string, code)))?
                         .to_string(),
                 );
             }
             Transpose => {
-                canonical = Some(
-                    transpose(string)
-                        .ok_or_else(|| error(INVALID_CONTEXT, "Invalid transposition interval"))?,
-                );
+                canonical = Some(transpose(string).ok_or_else(|| {
+                    let message = format!(
+                        "{} is not a transposition. Write a direction and an interval, \
+                                 such as \"-M2\", \"+m3\" or \"-P8\".",
+                        written()
+                    );
+                    error(INVALID_CONTEXT, message)
+                })?);
             }
             Bpm => {
                 let display = value.to_string();
                 let original = ctx.source.numbers.get(path).copied().unwrap_or(&display);
                 let number = bpm(original).map_err(|capacity| {
+                    let shown: String = original.chars().take(40).collect();
                     if capacity {
-                        error(
-                            RESOURCE_LIMIT,
-                            "BPM exceeds the exact rational range of this implementation",
-                        )
+                        let message = format!(
+                            "The tempo {shown} is beyond the range that this program can hold."
+                        );
+                        error(RESOURCE_LIMIT, message)
+                    } else if value.as_f64().is_some_and(|value| value > 0.0) {
+                        let message = format!(
+                            "The tempo {shown} has more digits than a 64-bit floating-point number \
+                             keeps. Write fewer digits."
+                        );
+                        error(INVALID_SCORE_TEMPO_POINT, message)
                     } else {
-                        error(
-                            INVALID_SCORE_TEMPO_POINT,
-                            "BPM requires a positive integer or the shortest binary64 decimal",
-                        )
+                        let message = format!("The tempo is {shown}. It must be greater than 0.");
+                        error(INVALID_SCORE_TEMPO_POINT, message)
                     }
                 })?;
-                if number_spelling(&number) != original {
-                    ctx.notice("equivalent_spelling", path);
+                let spelling = number_spelling(&number);
+                if spelling != original {
+                    ctx.notice(
+                        "equivalent_spelling",
+                        path,
+                        format_args!(
+                            "The number is written {}. The canonical form writes {spelling}.",
+                            message::quote(original)
+                        ),
+                    );
                 }
                 *value = Value::Number(number);
                 return Ok(false);
             }
             Dynamic => {
                 if printed_text::dynamic_glyphs(string).is_none() {
-                    return Err(error(INVALID_DIRECTION, "Unknown standard dynamic value"));
+                    let words = printed_text::dynamic_symbols()
+                        .iter()
+                        .map(|(word, _)| *word);
+                    return Err(message::not_allowed(INVALID_DIRECTION, string, path, words));
                 }
             }
             Harmony => {
                 canonical = Some(
                     crate::harmony::ChordSymbol::parse(string)
-                        .ok_or_else(|| error(INVALID_DIRECTION, "Invalid chord symbol"))?
+                        .ok_or_else(|| {
+                            let message = format!(
+                                "{} is not a chord symbol of the format. Write a root, a quality, \
+                                 changes in parentheses and a bass, such as \"C\", \"F#m7\" or \
+                                 \"Bb7(b9)/D\"; or \"N.C.\" for no chord.",
+                                written()
+                            );
+                            error(INVALID_DIRECTION, message)
+                        })?
                         .to_string(),
                 );
             }
             Rules => {
                 if !valid_rules(string) {
-                    return Err(error(
-                        INVALID_DERIVATION_RULES,
-                        "Expected a rule set named by its domain and positive version",
-                    ));
+                    let message = format!(
+                        "{} is not the name of a rule set. Write \"standard/1\", \"unspecified\", \
+                         or a reversed domain name and a version, such as \"com.example/1\".",
+                        written()
+                    );
+                    return Err(error(INVALID_DERIVATION_RULES, message));
                 }
                 if !matches!(string, "standard/1" | "unspecified") {
-                    ctx.notice("unknown_derivation_rules", path);
+                    ctx.notice(
+                        "unknown_derivation_rules",
+                        path,
+                        format_args!(
+                            "This program does not know the rule set {}. It takes omitted values \
+                             from the rules of \"standard/1\", which may not be what the author meant.",
+                            message::quote(string)
+                        ),
+                    );
                 }
             }
             Fingering => {
@@ -353,18 +458,27 @@ impl Rule {
                             .all(|digit| matches!(digit.as_bytes(), [b'0'..=b'5']))
                     })
                 {
-                    return Err(error(INVALID_FINGERING, "Fingering requires digits 0–5, hyphens within a change and single spaces between items"));
+                    let message = format!(
+                        "{} is not a fingering. Write fingers from 0 to 5, a hyphen for a change \
+                         of finger and one space between fingers, such as \"1\" or \"2-3 5\".",
+                        written()
+                    );
+                    return Err(error(INVALID_FINGERING, message));
                 }
             }
             Metadata => {
                 if string.len() > 4 * 1024 * 1024 {
-                    return Err(error(INVALID_SCORE_METADATA, "Metadata exceeds 4 MiB"));
+                    let message = format!(
+                        "This text is {} bytes long. At most 4194304 (4 MiB) are allowed.",
+                        string.len()
+                    );
+                    return Err(error(INVALID_SCORE_METADATA, message));
                 }
                 if !string.chars().all(text::xml_character) {
-                    return Err(error(
-                        INVALID_SCORE_METADATA,
-                        "Metadata contains a character unavailable in XML",
-                    ));
+                    let message = "This text contains a character that cannot stand in XML, such \
+                                   as a control character. Remove it."
+                        .into();
+                    return Err(error(INVALID_SCORE_METADATA, message));
                 }
             }
             Plain(allow_empty, code) => {
@@ -373,7 +487,15 @@ impl Rule {
                         .chars()
                         .all(|c| text::xml_character(c) && !printed_text::is_private_use(c))
                 {
-                    return Err(error(code, "Expected visible XML text"));
+                    let message = if text::blank(string) {
+                        format!(
+                            "The text {} shows nothing. Write at least one visible character.",
+                            written()
+                        )
+                    } else {
+                        format!("The text {} contains a control character or one for private use. Remove it.", written())
+                    };
+                    return Err(error(code, message));
                 }
                 notice = "text_blanks";
                 canonical = Some(string.trim().replace("\r\n", "\n").replace('\r', "\n"));
@@ -390,7 +512,14 @@ impl Rule {
                     } else {
                         why.code
                     };
-                    Diagnostic::error(code, path, format!("{} at byte {}", why.reason, why.byte))
+                    let error = Fault::new(code, path, why.explain(string));
+                    match why.unknown_glyph(string).map(str::to_owned) {
+                        Some(name) => error.with_advice(move |_, search| {
+                            printed_text::similar_glyph(&name, search)
+                                .map_or_else(String::new, message::hint)
+                        }),
+                        None => error,
+                    }
                 };
                 let mut printed = PrintedText::parse_unbounded(string).map_err(fail)?;
                 notice = "text_blanks";
@@ -404,39 +533,194 @@ impl Rule {
                 // The one length check, on the canonical spelling (canonical, Section 2.6).
                 printed.check_size(string).map_err(fail)?;
                 if printed.is_empty() && !allow_empty {
-                    return Err(error(code, "Printed text must be visible"));
+                    let message =
+                        "The printed text is empty. Write at least one visible character.".into();
+                    return Err(error(code, message));
                 }
                 if printed.has_auto() && matches!(auto, Auto::Forbid) {
-                    return Err(error(
-                        PRINTED_TEXT_AUTO_UNAVAILABLE,
-                        "Printed text has no default for ${auto}",
-                    ));
+                    let why = format!("{} has none", message::place(path));
+                    return Err(no_default_text(path, &why));
                 }
                 if printed.is_auto() && matches!(auto, Auto::Omit) {
-                    ctx.notice("equivalent_spelling", path);
+                    default_text(path, ctx);
                     return Ok(true);
                 }
                 canonical = Some(printed.to_string());
             }
             Color => {
                 canonical = Some(color(string).ok_or_else(|| {
-                    error(
-                        INVALID_APPEARANCE_PROPERTIES,
-                        "Expected #RRGGBB or a nontransparent #AARRGGBB",
-                    )
+                    let message = format!(
+                        "{} is not a colour that can be seen. Write \"#RRGGBB\", or \"#AARRGGBB\" \
+                         with an opacity AA above 00, such as \"#FF0000\" for red.",
+                        written()
+                    );
+                    error(INVALID_APPEARANCE_PROPERTIES, message)
                 })?);
             }
             Language(code) => {
                 if !language(string) {
-                    return Err(error(code, "Invalid language tag"));
+                    let message = format!(
+                        "{} is not a language tag. Write one of BCP 47, such as \"en\", \"de\" or \
+                         \"zh-Hans\".",
+                        written()
+                    );
+                    return Err(error(code, message));
                 }
             }
         }
         if let Some(canonical) = canonical.filter(|canonical| canonical != string) {
-            ctx.notice(notice, path);
+            spelling_notice(notice, path, string, &canonical, ctx);
             *value = Value::String(canonical);
         }
         Ok(false)
+    }
+}
+
+/// The error of `${auto}` where there is no default text.
+pub(crate) fn no_default_text(path: impl Into<Place>, why: &str) -> Fault {
+    let message =
+        format!("\"${{auto}}\" stands for the default text, and {why}. Write the text itself.");
+    Fault::new(PRINTED_TEXT_AUTO_UNAVAILABLE, path, message)
+}
+
+/// The notice of a text that is nothing but `${auto}`.
+pub(crate) fn default_text(path: impl Into<Place>, ctx: &mut Context<'_>) {
+    ctx.notice(
+        "equivalent_spelling",
+        path,
+        format_args!("The text \"${{auto}}\" alone is the default. It can be left out."),
+    );
+}
+
+/// Another spelling than the canonical one, which this function names.
+pub(crate) fn spelling_notice(
+    kind: &'static str,
+    path: impl Into<Place>,
+    written: &str,
+    canonical: &str,
+    ctx: &mut Context<'_>,
+) {
+    let (written, spelling) = (message::quote(written), message::quote(canonical));
+    if written == spelling {
+        // The two differ after the part that is shown.
+        ctx.notice(
+            kind,
+            path,
+            format_args!("The canonical form writes the text {written} in another way."),
+        );
+    } else {
+        ctx.notice(
+            kind,
+            path,
+            format_args!("This is written {written}. The canonical form writes {spelling}."),
+        );
+    }
+}
+
+/// A value that the omitted field has too. `default` is as in the record tables, without quotes.
+pub(crate) fn fixed_default(path: impl Into<Place>, default: &str, ctx: &mut Context<'_>) {
+    let path = path.into();
+    let field = message::field(path.clone());
+    ctx.notice(
+        "fixed_default",
+        path,
+        format_args!(
+            "{field} is {default}, the value it has without being written. It can be left out."
+        ),
+    );
+}
+
+/// A word outside the vocabulary of a field.
+pub(crate) fn not_allowed(
+    code: &'static str,
+    path: &Path,
+    value: &Value,
+    words: &'static [&'static str],
+) -> Fault {
+    let written = value.as_str().unwrap_or_default();
+    message::not_allowed(code, written, path, words.iter().copied())
+}
+
+/// A number outside the range of a field.
+pub(crate) fn outside(
+    code: &'static str,
+    path: &Path,
+    value: &Value,
+    low: i64,
+    high: i64,
+) -> Fault {
+    let expected = format!("a whole number{}", crate::decode::range(low, high));
+    let error = crate::decode::wrong_type(path, value, &expected);
+    Fault::new(code, path, error.message)
+}
+
+fn wrong_count(path: &Path, length: usize, low: usize, high: usize) -> String {
+    let field = message::field(path);
+    let found = message::count(length, "entry", "entries");
+    let expected = if high == usize::MAX {
+        format!("at least {low}")
+    } else if low == high {
+        format!("exactly {low}")
+    } else if low == 0 {
+        format!("at most {high}")
+    } else {
+        format!("{low} to {high}")
+    };
+    format!("{field} has {found}. It must have {expected}.")
+}
+
+fn wrong_pitch(written: &str, kind: PitchKind) -> String {
+    let shown = message::quote(written);
+    match Pitch::parse(written) {
+        None => {
+            let form = "Write a step, its accidental and its octave, such as \"C4\" or \"F#3\"";
+            let words = matches!(kind, PitchKind::Note).then_some(NoteKind::WORDS);
+            let words = words.into_iter().flatten();
+            let hint = Search::default().nearest(written, words.clone());
+            let hint = hint.map_or_else(String::new, message::hint);
+            let words = message::join(words.map(message::quote), "or");
+            let words = if words.is_empty() {
+                words
+            } else {
+                format!("; or {words}")
+            };
+            format!("{shown} is not a pitch. {form}{words}.{hint}")
+        }
+        Some(pitch) if !pitch.valid_written() => {
+            format!("The pitch {shown} is out of range. Pitches go from \"C-1\" to \"G9\".")
+        }
+        Some(_) => {
+            format!("The pitch {shown} has an accidental. Only a pitch without one can stand here.")
+        }
+    }
+}
+
+fn wrong_meter(written: &str, code: &'static str) -> String {
+    let shown = message::quote(written);
+    match code {
+        UNSUPPORTED_ALTERNATING_TIME => format!(
+            "{shown} has several time signatures. A measure has one; write \"time\" at each \
+             measure where it changes."
+        ),
+        INVALID_METER_BEAT_UNIT => {
+            format!("The lower number of the time signature {shown} must be from 1 to 1024.")
+        }
+        UNSUPPORTED_IRRATIONAL_METER => format!(
+            "The lower number of the time signature {shown} is not a power of two. It must be 1, \
+             2, 4, 8 and so on, up to 1024."
+        ),
+        INVALID_METER_BEATS => format!(
+            "The number of beats of the time signature {shown} is out of range. It must be from 1 \
+             to 1024."
+        ),
+        INVALID_METER_GROUPING => format!(
+            "The time signature {shown} is too large. It can have up to 16 groups and 1024 beats \
+             of its smallest unit."
+        ),
+        _ => format!(
+            "{shown} is not a time signature. Write beats and beat unit, such as \"4/4\" or \
+             \"3+2/8\", or \"senza_misura\"."
+        ),
     }
 }
 
@@ -533,7 +817,7 @@ impl Rational {
 
     fn reduced_wide(numerator: i128, denominator: u128) -> std::result::Result<Self, &'static str> {
         if denominator == 0 {
-            return Err("Rational denominator is zero");
+            return Err(DIVISION_BY_ZERO);
         }
         let mut a = numerator.unsigned_abs();
         let mut b = denominator;
@@ -575,14 +859,68 @@ fn beyond_capacity(why: &str) -> bool {
     [NUMERAL_CAPACITY, NUMERATOR_CAPACITY, DENOMINATOR_CAPACITY].contains(&why)
 }
 
+const DIVISION_BY_ZERO: &str = "Rational denominator is zero";
+const NEGATIVE_CUT: &str = "Cut must be nonnegative";
+const UNNAMED_POSITION: &str = "Position requires an unambiguous measure name";
+
 /// Refuse a rational or a cut with `code`, or as a capacity finding.
-fn rational_error(code: &'static str, path: &str, why: &'static str) -> Diagnostic {
-    let code = if beyond_capacity(why) {
-        RESOURCE_LIMIT
-    } else {
-        code
+pub(crate) fn rational_error(
+    code: &'static str,
+    path: impl Into<Place>,
+    written: &str,
+    why: &'static str,
+) -> Fault {
+    let shown = message::quote(written);
+    if beyond_capacity(why) {
+        let message = format!(
+            "The time {shown} is beyond the range that this program can hold: up to {} above and \
+             {} below the line.",
+            i64::MAX,
+            u32::MAX
+        );
+        return Fault::new(RESOURCE_LIMIT, path, message);
+    }
+    let message = match why {
+        DIVISION_BY_ZERO => format!("The time {shown} divides by zero."),
+        NEGATIVE_CUT => {
+            format!(
+                "The offset {shown} is before the start of the measure. It must be 0 or greater."
+            )
+        }
+        UNNAMED_POSITION => {
+            let name = written.split_once('@').map_or(written, |(name, _)| name);
+            let why = names::fault(name).filter(|_| !name.is_empty());
+            let why = why.unwrap_or_else(|| format!("{shown} does not begin with a name."));
+            format!(
+                "{why} Write the name of a record, with an offset after \"@\" where one is meant."
+            )
+        }
+        _ => format!(
+            "{shown} is not a time. Write quarter notes as a whole number or a fraction, such as \
+             \"2\" or \"3/2\"."
+        ),
     };
-    Diagnostic::error(code, path, why)
+    Fault::new(code, path, message)
+}
+
+/// The same for a position, whose offset stands after `@`.
+pub(crate) fn position_error(
+    code: &'static str,
+    path: impl Into<Place>,
+    written: &str,
+    why: &'static str,
+) -> Fault {
+    match written.split_once('@') {
+        Some((_, "")) if why != UNNAMED_POSITION => {
+            let message = format!(
+                "{} has nothing after \"@\". Write an offset, such as \"3/2\", or \"end\" there.",
+                message::quote(written)
+            );
+            Fault::new(code, path, message)
+        }
+        Some((_, cut)) if why != UNNAMED_POSITION => rational_error(code, path, cut, why),
+        _ => rational_error(code, path, written, why),
+    }
 }
 
 impl FromStr for Rational {
@@ -635,7 +973,7 @@ impl FromStr for Cut {
         }
         let offset: Rational = source.parse()?;
         if offset < Rational::ZERO {
-            return Err("Cut must be nonnegative");
+            return Err(NEGATIVE_CUT);
         }
         Ok(Self::Offset(offset))
     }
@@ -653,7 +991,7 @@ impl fmt::Display for Cut {
 pub(crate) fn position(source: &str) -> std::result::Result<(&str, Cut), &'static str> {
     let (name, cut) = source.split_once('@').unwrap_or((source, "0"));
     if !names::valid(name) {
-        return Err("Position requires an unambiguous measure name");
+        return Err(UNNAMED_POSITION);
     }
     Ok((name, cut.parse()?))
 }
@@ -705,6 +1043,9 @@ pub enum NoteKind {
 }
 
 impl NoteKind {
+    /// The values of `note` that are no pitches.
+    pub(crate) const WORDS: [&'static str; 2] = ["rest", "snare_drum"];
+
     /// Classify the value of a `note` field.
     pub fn of(note: &str) -> Self {
         match note {

@@ -1037,14 +1037,15 @@ impl<'a, 'i> Relations<'a, 'i> {
                     "Retained the sound tie at the removed endpoint's cut",
                 ));
             } else {
-                out.notices.push(mujson_core::Diagnostic {
-                    origin: mujson_core::DiagnosticOrigin::MusicXml,
-                    code: INFERRED_CROSS_VOICE_TIE,
-                    severity: mujson_core::Severity::Info,
-                    pointer: row.name.resolve(part, source_names),
-                    location: None,
-                    message: "The tie ends at the next note of its pitch in another voice".into(),
-                });
+                out.notices.push(
+                    mujson_core::Diagnostic::new(
+                        INFERRED_CROSS_VOICE_TIE,
+                        mujson_core::Severity::Info,
+                        row.name.resolve(part, source_names),
+                        "The tie ends at the next note of its pitch in another voice",
+                    )
+                    .with_origin(mujson_core::DiagnosticOrigin::MusicXml),
+                );
             }
             if row.sound.is_some() && tie_site(row) >= tie_site(&stop) {
                 report_repeat_tie(row, out);
@@ -1209,17 +1210,18 @@ impl<'a, 'i> Relations<'a, 'i> {
                         }
                     }
                     if !enclosed.is_empty() {
-                        out.notices.push(mujson_core::Diagnostic {
-                            origin: mujson_core::DiagnosticOrigin::MusicXml,
-                            code: ARPEGGIO_ENCLOSED_HEADS_INCLUDED,
-                            severity: mujson_core::Severity::Info,
-                            pointer: format!("{part}-arpeggio{}", arpeggio_ordinals[&site]),
-                            location: None,
-                            message: format!(
-                                "The written range includes untagged heads {}",
-                                enclosed.join(", ")
-                            ),
-                        });
+                        out.notices.push(
+                            mujson_core::Diagnostic::new(
+                                ARPEGGIO_ENCLOSED_HEADS_INCLUDED,
+                                mujson_core::Severity::Info,
+                                format!("{part}-arpeggio{}", arpeggio_ordinals[&site]),
+                                format!(
+                                    "The written range includes untagged heads {}",
+                                    enclosed.join(", ")
+                                ),
+                            )
+                            .with_origin(mujson_core::DiagnosticOrigin::MusicXml),
+                        );
                     }
                     let direction = heads.iter().find_map(|row| row.mark.clone());
                     out.origins.push_offset(

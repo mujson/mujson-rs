@@ -210,7 +210,7 @@ fn appearance_row<'a>(document: &'a Document, path: &str) -> Option<AppearanceRo
 fn styled(input: &Inputs<'_>, row: AppearanceRow<'_>) -> Option<Vec<DerivationAddress>> {
     use AppearanceRow::*;
     let index = input.index();
-    let named = |name: &str| Some(index.name(name)?.pointer.clone());
+    let named = |name: &str| Some(index.name(name)?.pointer());
     let mut subpart = None;
     let pointer = match row {
         EndingStyle(row) => {
@@ -530,7 +530,7 @@ fn styled_object(score: &Score, edited: &Value, at: &str) -> String {
         .into_iter()
         .find_map(Value::as_str)
         .and_then(|name| score.index().name(name.split('@').next()?));
-    name.map_or_else(String::new, |name| name.pointer.clone())
+    name.map_or_else(String::new, |name| name.pointer())
 }
 
 /// The values left out that a change needs: those that the changed rule gives at the changed

@@ -12,10 +12,11 @@ pub(crate) use targets::clef_at;
 use crate::decode::{Context, Result};
 use crate::derivations::{presentation, Inputs};
 use crate::input::child;
+use crate::path::Path;
 use crate::printed_text::PrintedText;
 use crate::schema::{AppearanceRow, PartGroup};
 use crate::Document;
-use crate::{Diagnostic, Index, RouteModel};
+use crate::{message, Fault, Index, RouteModel};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,17 +27,26 @@ struct Row<'a> {
     at: String,
     style: AppearanceRow<'a>,
     of: &'a str,
-    target_path: &'a str,
+    target_path: String,
+    /// What the row names, when it names a record.
+    noun: Option<&'static str>,
 }
 
 impl Row<'_> {
-    fn error(&self, code: &'static str, field: &str, message: &'static str) -> Diagnostic {
+    /// The object of the row in a sentence: `"r1", a rest`.
+    fn object(&self) -> String {
+        let name = message::quote(self.of);
+        self.noun
+            .map_or(name.clone(), |noun| format!("{name}, {}", message::a(noun)))
+    }
+
+    fn error(&self, code: &'static str, field: &str, message: impl Into<String>) -> Fault {
         let path = if field.is_empty() {
             self.at.clone()
         } else {
             child(&self.at, field)
         };
-        Diagnostic::error(code, &path, message)
+        Fault::new(code, &path, message)
     }
 
     fn require(
@@ -44,7 +54,7 @@ impl Row<'_> {
         applies: bool,
         code: &'static str,
         field: &str,
-        message: &'static str,
+        message: impl Into<String>,
     ) -> Result<()> {
         if applies {
             Ok(())
@@ -53,16 +63,22 @@ impl Row<'_> {
         }
     }
 
-    fn fields(&self, fields: &[&str], applies: bool) -> Result<()> {
-        for &field in fields {
-            self.require(
-                applies || !self.style.has(field),
-                BAD,
-                field,
-                "This field does not apply to the addressed graphic",
-            )?;
+    /// `reason`: what has these fields, for the message when this object is something else.
+    fn fields(&self, fields: &[&str], applies: bool, reason: &str) -> Result<()> {
+        match fields
+            .iter()
+            .find(|field| !applies && self.style.has(field))
+        {
+            Some(field) => {
+                let message = format!(
+                    "{} has no meaning for {}: {reason}.",
+                    message::quote(field),
+                    self.object()
+                );
+                Err(self.error(BAD, field, message))
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -82,32 +98,30 @@ pub(crate) fn only_address(table: &str, fields: &serde_json::Map<String, Value>)
         .all(|field| field == "of" || AppearanceRow::subkeys(table).contains(&field.as_str()))
 }
 
-pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &str) -> Result<()> {
-    if let Some((table, i)) = path
-        .strip_prefix("/appearance/")
-        .and_then(|path| path.split_once('/'))
+pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &Path) -> Result<()> {
+    let Some(table) = path.appearance_table() else {
+        return Ok(());
+    };
+    if table == "shared_stem"
+        && fields
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.len() != 2)
     {
-        if i.parse::<usize>().is_ok() {
-            if table == "shared_stem"
-                && fields
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| items.len() != 2)
-            {
-                return Err(Diagnostic::error(
-                    INVALID_SHARED_STEM,
-                    path,
-                    "A shared stem needs exactly two items",
-                ));
-            }
-            if !address_is_content(table) && only_address(table, fields) {
-                return Err(Diagnostic::error(
-                    BAD,
-                    path,
-                    "An appearance address needs a style or choice",
-                ));
-            }
-        }
+        return Err(Fault::new(
+            INVALID_SHARED_STEM,
+            path,
+            "\"items\" of a shared stem must have exactly 2 entries: the two notes or chords that \
+             share the stem.",
+        ));
+    }
+    if !address_is_content(table) && only_address(table, fields) {
+        return Err(Fault::new(
+            BAD,
+            path,
+            "This row only names its object and says nothing about it. Write a field for its look, \
+             or leave the row out.",
+        ));
     }
     Ok(())
 }
@@ -124,12 +138,14 @@ pub(crate) fn check(
     let mut notices = Findings::default();
     let mut defaults = Vec::new();
     let mut spreads = Vec::new();
+    // The rows are checked one by one, and then what several of them draw together.
+    let mut errors = Vec::new();
     {
         let index = &ctx.index;
         let cache = crate::derivations::Cache::new(document, index);
         let input = Inputs::from_records(document, index, routes, extents, &cache);
         let mut rows_to_check = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         let mut groups = BTreeMap::new();
         let mut fermatas = BTreeMap::<_, usize>::new();
         for row in appearance
@@ -144,33 +160,49 @@ pub(crate) fn check(
             for (i, style) in appearance.table(table).into_iter().enumerate() {
                 let at = child(&child("/appearance", table), i);
                 let of = style.of().unwrap_or_default();
-                let target_path = index.name(of).map_or("", |name| name.pointer.as_str());
+                let name = index.name(of);
+                let target_path = name.map(|name| name.pointer()).unwrap_or_default();
                 let row = Row {
                     at,
                     style,
                     of,
                     target_path,
+                    noun: name.map(|name| name.kind.noun()),
                 };
-                match style {
-                    AppearanceRow::PartGroup(part) => part_group(&row, part, index, &mut groups)?,
-                    AppearanceRow::SharedStemStyle(_) => {}
-                    _ => row.require(
-                        seen.insert((table, style.address())),
-                        BAD,
-                        "",
-                        "Two appearance rows address the same graphic",
-                    )?,
+                let alone = match style {
+                    AppearanceRow::PartGroup(part) => part_group(&row, part, index, &mut groups),
+                    AppearanceRow::SharedStemStyle(_) => Ok(()),
+                    _ => match seen.insert((table, style.address()), row.at.clone()) {
+                        Some(first) => {
+                            let message = format!(
+                                "This is the second row of {} for the same object, {}. Write its \
+                                 fields in one row.",
+                                message::quote(table),
+                                row.object()
+                            );
+                            let error = row.error(BAD, "", message);
+                            Err(error.with_related(first, "the first one is here"))
+                        }
+                        None => Ok(()),
+                    },
+                };
+                let checked = alone.and_then(|()| targets::check(&row, routes, &input, index));
+                if let Err(error) = checked {
+                    errors.push(error);
+                    continue;
                 }
-                targets::check(&row, routes, &input, index)?;
                 if let AppearanceRow::MarkStyle(mark) = style {
                     if mark.mark == crate::schema::MarkKind::Fermata {
                         let single = fermatas[of] == 1;
-                        row.require(
-                            single || mark.placement.is_some(),
-                            BAD,
-                            "",
-                            "Each of two fermata rows requires its placement",
-                        )?;
+                        if !single && mark.placement.is_none() {
+                            let message = format!(
+                                "The fermata of {} has two rows, one for each side. Each needs \
+                                 \"placement\".",
+                                message::quote(of)
+                            );
+                            errors.push(row.error(BAD, "", message));
+                            continue;
+                        }
                         if single && mark.placement == Some(crate::schema::Placement::Above) {
                             defaults.push((row.at.clone(), DefaultField::FermataPlacement(i)));
                         }
@@ -187,15 +219,33 @@ pub(crate) fn check(
                 rows_to_check.push(row);
             }
         }
-        pins::check(&rows_to_check, &input, index, &mut notices, &mut defaults)?;
-        glyphs::check(&rows_to_check, &input, index, &mut notices)?;
-        if rows_to_check.iter().any(|row| row.style.has("order")) {
-            presentation::check_pins(&input)?;
+        if errors.is_empty() {
+            let rows = &rows_to_check;
+            pins::check(
+                rows,
+                &input,
+                index,
+                &mut notices,
+                &mut defaults,
+                &mut errors,
+            );
+            glyphs::check(rows, &input, index, &mut notices, &mut errors);
+            if rows.iter().any(|row| row.style.has("order")) {
+                errors.extend(presentation::pin_faults(&input));
+            }
         }
+    }
+    if !errors.is_empty() {
+        errors.into_iter().for_each(|error| ctx.report(error));
+        return Ok(());
     }
     let appearance = document.appearance.as_mut().unwrap();
     for (row, field) in defaults {
-        ctx.notice("fixed_default", &child(&row, field.name()));
+        let (at, value) = match field {
+            DefaultField::FermataPlacement(_) => ("placement", "\"above\""),
+            DefaultField::BeamDepth(_) => ("depth", "0 at the first grace note"),
+        };
+        crate::scalar::fixed_default(child(&row, at), value, ctx);
         match field {
             DefaultField::FermataPlacement(i) => {
                 appearance.mark.as_mut().unwrap()[i].placement = None
@@ -204,7 +254,13 @@ pub(crate) fn check(
         }
     }
     for (i, pointer, pieces) in spreads {
-        ctx.notice("text_blanks", &pointer);
+        ctx.notice(
+            "text_blanks",
+            &pointer,
+            format_args!(
+                "The canonical form writes the blanks between these pieces in another way."
+            ),
+        );
         appearance.span.as_mut().unwrap()[i].spread = Some(pieces);
     }
     ctx.locate_appearance_notices(appearance);
@@ -241,8 +297,19 @@ pub(crate) fn check(
         document.appearance = None;
     }
     for (pointer, event) in notices.finish()? {
+        let object = message::quote(&event);
+        let place = ctx.index.name(&event).map(|entry| entry.pointer());
         ctx.event = Some(event);
-        ctx.notice("unprinted_component", &pointer);
+        ctx.notice_with(
+            "unprinted_component",
+            &pointer,
+            format_args!(
+                "This row describes something at {object} that is not printed, so it has no effect."
+            ),
+            place
+                .as_deref()
+                .map(|place| (place, "the object of the row")),
+        );
     }
     ctx.event = None;
     Ok(())
@@ -253,20 +320,11 @@ enum DefaultField {
     BeamDepth(usize),
 }
 
-impl DefaultField {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::FermataPlacement(_) => "placement",
-            Self::BeamDepth(_) => "depth",
-        }
-    }
-}
-
 fn part_group(
     row: &Row<'_>,
     part: &PartGroup,
     index: &Index,
-    groups: &mut BTreeMap<usize, Vec<usize>>,
+    groups: &mut BTreeMap<usize, Vec<(usize, String)>>,
 ) -> Result<()> {
     let mut parts = part
         .parts
@@ -274,28 +332,34 @@ fn part_group(
         .map(|name| index.name(name).unwrap().part.unwrap());
     let first = parts.next().unwrap();
     let mut last = first;
-    let invalid = || {
-        row.error(
-            INVALID_PART_GROUP,
-            "",
-            "Groups require consecutive Parts and may only be disjoint or nested",
-        )
-    };
+    let invalid = |message: &str| row.error(INVALID_PART_GROUP, "", message);
     for part in parts {
         if part != last + 1 {
-            return Err(invalid());
+            return Err(invalid(
+                "The parts of a group must follow one another in the order of \"parts\" in \"music\".",
+            ));
         }
         last = part;
     }
     for (&start, ends) in groups.range(..=last) {
-        if ends.iter().any(|&end| {
-            (start == first && end == last)
-                || (start < first && first <= end && end < last)
+        for &(end, ref other) in ends {
+            let invalid = |message| invalid(message).with_related(other, "the other group");
+            if start == first && end == last {
+                return Err(invalid("Another group has the same parts."));
+            }
+            if (start < first && first <= end && end < last)
                 || (first < start && start <= last && last < end)
-        }) {
-            return Err(invalid());
+            {
+                return Err(invalid(
+                    "This group has only some parts of another one. A group must lie inside the other, \
+                     or beside it.",
+                ));
+            }
         }
     }
-    groups.entry(first).or_default().push(last);
+    groups
+        .entry(first)
+        .or_default()
+        .push((last, row.at.clone()));
     Ok(())
 }

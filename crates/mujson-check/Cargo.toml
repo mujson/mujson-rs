@@ -1,6 +1,6 @@
 [package]
 name = "mujson-check"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Command-line checker and canonical formatter for MuJSON music score files"
@@ -11,6 +11,6 @@ keywords = ["music", "notation", "mujson", "validator", "formatter"]
 categories = ["command-line-utilities", "multimedia"]
 
 [dependencies]
-mujson-core = { version = "0.1.0", path = "../mujson-core" }
+mujson-core = { version = "0.2.0", path = "../mujson-core" }
 # preserve_order: the --json output keeps the field order of the core types.
 serde_json = { version = "1.0", features = ["preserve_order"] }

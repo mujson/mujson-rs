@@ -16,6 +16,7 @@ pub use crate::semantic::spans::{doubles as doubled_spans, DoubledSpan};
 
 pub use crate::derivations::{default_page_text_area, ornament_pattern_rank};
 pub use crate::drop_derived::drop_lost_names;
+pub use crate::finding::MADE;
 pub use crate::index::MeasureNumbering;
 pub use crate::printed_text::{is_private_use, printed_glyph_at};
 pub use crate::routes::{
@@ -32,8 +33,8 @@ pub const COMPETING_JUMPS: &str = "COMPETING_JUMPS";
 /// Sparse mapping back to an importer-built document before canonicalization.
 #[derive(Default)]
 pub struct SourcePaths {
-    pub(crate) records: crate::input::OriginalPaths,
-    pub(crate) fields: crate::input::OriginalPaths,
+    pub(crate) records: crate::path::OriginalPaths,
+    pub(crate) fields: crate::path::OriginalPaths,
 }
 
 impl SourcePaths {

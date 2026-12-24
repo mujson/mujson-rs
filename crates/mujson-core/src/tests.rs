@@ -274,15 +274,15 @@ fn local_order_updates_name_addresses_without_using_names_as_tie_breaks() {
     assert!(result.notices.iter().any(|n| n.kind == "record_order"));
     let index = result.score.index();
     assert_eq!(
-        index.name("later-writer").unwrap().pointer,
+        index.name("later-writer").unwrap().pointer(),
         "/music/measures/0/directions/dynamic/0"
     );
     assert_eq!(
-        index.name("a").unwrap().pointer,
+        index.name("a").unwrap().pointer(),
         "/music/measures/0/directions/dynamic/1"
     );
     assert_eq!(
-        index.name("early-writer").unwrap().pointer,
+        index.name("early-writer").unwrap().pointer(),
         "/music/measures/0/directions/dynamic/2"
     );
 }
@@ -694,6 +694,7 @@ fn positive_spans_and_interior_changes_use_musical_time_at_barlines() {
         "from":"first","to":"second@end","kind":"damper","part":"part",
         "changes":[{"at":"first@end"},{"at":"second"}]
     });
+    document["appearance"] = json!({"global":{"pedal_style":"bracket"}});
     invalid(
         &document,
         "INVALID_SPAN_SEGMENT",
@@ -701,7 +702,6 @@ fn positive_spans_and_interior_changes_use_musical_time_at_barlines() {
     );
     document["music"]["spans"]["pedal"][0]["changes"] =
         json!([{"at":"second@1"},{"at":"first@end"}]);
-    document["appearance"] = json!({"global":{"pedal_style":"bracket"}});
     let score = decode(&document).unwrap().score;
     let spans = score.document().music.spans.as_ref().unwrap();
     let changes = spans.pedal.as_ref().unwrap()[0].changes.as_ref().unwrap();
@@ -1506,10 +1506,10 @@ fn grace_sounding_role_comes_from_all_host_heads() {
     let input = crate::derivations::Inputs::new(&read.score);
     let accidentals = crate::derivations::pitch::accidental_requirements(&input);
     let shows = |id| {
-        let pointer = &read.score.index().name(id).unwrap().pointer;
+        let pointer = read.score.index().name(id).unwrap().pointer();
         accidentals
             .iter()
-            .any(|(path, _, shows)| path == pointer && *shows)
+            .any(|(path, _, shows)| *path == pointer && *shows)
     };
     assert!(shows("cueGrace"));
     assert!(shows("playedGrace"));
@@ -1748,7 +1748,7 @@ fn nested_repeat_membership_is_charged_before_route_expansion() {
     };
     let refused = crate::interop::authored_reading(&measures, &routes).unwrap_err();
     assert_eq!(refused.category(), Some(DiagnosticCategory::ResourceLimit));
-    assert!(refused.message.contains("Repeat membership"));
+    assert_eq!(refused.code, "RESOURCE_LIMIT");
 }
 
 #[test]
@@ -2374,14 +2374,7 @@ fn measure_rules_use_the_codes_of_their_fields() {
 
 #[test]
 fn codes_ending_in_resource_limit_are_capacity_findings() {
-    let diagnostic = |code| Diagnostic {
-        code,
-        severity: Severity::Error,
-        pointer: String::new(),
-        message: String::new(),
-        location: None,
-        origin: DiagnosticOrigin::Mujson,
-    };
+    let diagnostic = |code| Diagnostic::new(code, Severity::Error, "", "");
     for code in ["RESOURCE_LIMIT", "XML_RESOURCE_LIMIT"] {
         assert_eq!(
             diagnostic(code).category(),
@@ -3313,7 +3306,7 @@ fn a_tie_joins_across_a_repeat_return_only_at_the_shared_boundary() {
     document["music"]["measures"][0]["voices"]["voice"][2]["note"] = json!("C4");
     document["music"]["spans"]["tie"] = json!([{"from":"a2","to":"a0"}]);
     let refusal = decode(&document).unwrap_err();
-    assert!(refusal.diagnostics.iter().any(|d| d.code == "INVALID_TIE"));
+    assert_eq!(refusal.diagnostics[0].code, "INVALID_PRINTED_TIE");
 }
 
 fn code_of(document: &Value) -> Option<&'static str> {

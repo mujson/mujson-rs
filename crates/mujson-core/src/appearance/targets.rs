@@ -1,7 +1,9 @@
 use super::*;
 use crate::harmony::ChordSymbol;
-use crate::schema::{self, AppearanceRow::*, Clef, IndicationKind, Key, Segment, TimeForm};
-use crate::{Meter, Rational, RecordKind, WrittenPosition};
+use crate::schema::{
+    self, AppearanceRow::*, Clef, IndicationKind, Key, Segment, TimeForm, TimeSymbol, TimeText,
+};
+use crate::{message, Meter, Rational, RecordKind, WrittenPosition};
 
 pub(super) fn check(
     row: &Row<'_>,
@@ -11,22 +13,27 @@ pub(super) fn check(
 ) -> Result<()> {
     let document = input.document;
     let measure = || index.measure_ordinal(row.of);
-    let exists = |found| {
-        row.require(
-            found,
-            REF,
-            "of",
-            "This appearance address names no object of the score",
-        )
-    };
+    let exists = |found| row.require(found, REF, "of", missing_object(row));
     match row.style {
         SpanStyle(style) => span(row, style, document, routes, index)?,
         SpanEndStyle(_) => {
-            row.fields(&["line_end"], kind(row) == Some(IndicationKind::Line))?;
-            exists(matches!(
-                kind(row),
-                Some(IndicationKind::Line | IndicationKind::Pedal)
-            ))?;
+            row.fields(
+                &["line_end"],
+                kind(row) == Some(IndicationKind::Line),
+                "only a line has it",
+            )?;
+            row.require(
+                matches!(
+                    kind(row),
+                    Some(IndicationKind::Line | IndicationKind::Pedal)
+                ),
+                REF,
+                "of",
+                format!(
+                    "This row is for {}. Only the ends of a line or a pedal have a look of their own.",
+                    row.object()
+                ),
+            )?;
         }
         PedalAppearance(_) => {
             let target = &document
@@ -41,10 +48,11 @@ pub(super) fn check(
             row.fields(
                 &["font", "enclosure"],
                 target.kind == schema::PedalKind::Soft && style != schema::PedalStyle::Bracket,
+                "only a soft pedal that is printed with its sign has a text",
             )?;
         }
         DisplayStaff(_) => {
-            exists(matches!(
+            let movable = matches!(
                 kind(row),
                 Some(
                     IndicationKind::Tempo
@@ -56,20 +64,34 @@ pub(super) fn check(
                         | IndicationKind::Pedal
                         | IndicationKind::Dynamic
                 )
-            ))?;
+            );
+            let message = format!(
+                "This row is for {}, which is always printed at the staff of its notes or its own \
+                 \"staff\".",
+                row.object()
+            );
+            row.require(movable, REF, "of", message)?;
         }
         RouteSignStyle(_) => {
-            exists(kind(row) == Some(IndicationKind::Jump) || route_text(row, document).is_some())?
+            let printed =
+                kind(row) == Some(IndicationKind::Jump) || route_text(row, document).is_some();
+            let message = format!(
+                "This row is for {}, which prints no text or sign.",
+                row.object()
+            );
+            row.require(printed, REF, "of", message)?;
         }
         MarkStyle(style) => {
             exists(mark(row, document, index, style.mark).is_some())?;
             row.fields(
                 &["font", "enclosure"],
                 style.mark == crate::schema::MarkKind::String,
+                "only the mark \"string\" has it",
             )?;
             row.fields(
                 &["with_natural"],
                 style.mark == crate::schema::MarkKind::AccidentalMark,
+                "only the mark \"accidental_mark\" has it",
             )?;
             row.fields(
                 &["order"],
@@ -77,6 +99,7 @@ pub(super) fn check(
                     style.mark,
                     schema::MarkKind::LetRing | schema::MarkKind::OtherArticulation
                 ),
+                "the marks \"let_ring\" and \"other_articulation\" have none",
             )?;
         }
         OtherArticulationStyle(style) => {
@@ -97,7 +120,7 @@ pub(super) fn check(
             exists(
                 style.entry as usize
                     <= document
-                        .head_at(row.target_path)
+                        .head_at(&row.target_path)
                         .and_then(|head| head.fingering)
                         .map_or(0, |text| text.split_whitespace().count()),
             )?;
@@ -166,7 +189,7 @@ pub(super) fn check(
                 style.print_bracket != Some(false) || style.print_label != Some(false),
                 BAD,
                 "",
-                "An ending must print its label or bracket",
+                "\"print_bracket\" and \"print_label\" are both false, and an ending must show one of them.",
             )?;
         }
         HarmonyStyle(_) => harmony(row, document)?,
@@ -174,7 +197,7 @@ pub(super) fn check(
             style.size != Some(schema::NotationSize::GraceCue),
             BAD,
             "size",
-            "An ossia admits full, cue and large sizes",
+            "\"grace_cue\" is not a size for an ossia. It can be \"full\", \"cue\" or \"large\".",
         )?,
         PositionStyle(style)
             if index
@@ -186,7 +209,11 @@ pub(super) fn check(
                 (-16..=16).contains(&(pitch - 30)),
                 BAD,
                 "pitch",
-                "Unpitched position exceeds sixteen half-lines",
+                format!(
+                    "The position {} is too far from the staff. It must be at most 16 steps from the \
+                     middle line, \"B4\".",
+                    message::quote(&style.pitch)
+                ),
             )?;
         }
         _ => {}
@@ -228,7 +255,7 @@ pub(super) fn mark<'a>(
         let barline = &document.music.measures[measure].barlines.as_ref()?[ordinal(row)];
         return get(barline.marks.as_deref()?);
     }
-    get(document.head_at(row.target_path)?.marks).or_else(|| {
+    get(document.head_at(&row.target_path)?.marks).or_else(|| {
         let head = crate::semantic::Head::named(index, row.of)?;
         let rep = head.item.representative;
         (head.head.position.head == rep)
@@ -276,42 +303,75 @@ fn time_form(
         measure.is_some_and(|m| document.music.measures[m].time.is_some()),
         INVALID_TIME_FORM,
         "of",
-        "A time form requires an explicitly written meter",
+        format!(
+            "Measure {} does not write \"time\", so no time signature is printed there.",
+            message::quote(row.of)
+        ),
     )?;
     let meter = &index.measures()[measure.unwrap()].meter;
     let terms = meter.terms();
-    let valid = match form {
-        None => true,
-        Some(TimeForm::Name(form)) => match form {
-            schema::TimeFormName::Fraction => !terms.is_empty(),
-            schema::TimeFormName::None => true,
-            schema::TimeFormName::Common | schema::TimeFormName::Cut => {
-                terms.len() == 1 && terms[0].numerators().len() == 1
-            }
-            schema::TimeFormName::SingleNumber
-            | schema::TimeFormName::Note
-            | schema::TimeFormName::DottedNote => terms.len() == 1,
-        },
-        Some(TimeForm::Text(row)) if terms.is_empty() => {
-            (1..=64).contains(&row.text.chars().count())
-        }
-        Some(TimeForm::Symbol(row)) if terms.is_empty() => {
-            (1..=64).contains(&row.symbol.chars().count())
-        }
-        Some(TimeForm::Interchangeable(row)) if !terms.is_empty() => {
-            Meter::parse(&row.interchangeable)
-                .ok()
-                .is_some_and(|other| {
-                    other != **meter && other.nominal_length() == meter.nominal_length()
-                })
-        }
-        _ => false,
+    let one_lower = terms.len() == 1;
+    let one_upper = one_lower && terms[0].numerators().len() == 1;
+    use schema::TimeFormName::{
+        Common, Cut, DottedNote, Fraction, None as Hidden, Note, SingleNumber,
     };
-    row.require(
-        valid,
-        INVALID_TIME_FORM,
-        "form",
-        "The printed form does not apply to the meter",
+    let what = match form {
+        None | Some(TimeForm::Name(Hidden)) => return Ok(()),
+        Some(TimeForm::Name(Fraction)) if !terms.is_empty() => return Ok(()),
+        Some(TimeForm::Name(Common | Cut)) if one_upper => return Ok(()),
+        Some(TimeForm::Name(SingleNumber | Note | DottedNote)) if one_lower => return Ok(()),
+        Some(TimeForm::Name(form)) => {
+            let need = match form {
+                Fraction => "a time signature with numbers",
+                Common | Cut => "a time signature with one upper and one lower number",
+                _ => "a time signature with one lower number",
+            };
+            format!("{} is for {need}", message::quote(form.as_str()))
+        }
+        Some(TimeForm::Text(TimeText { text }) | TimeForm::Symbol(TimeSymbol { symbol: text })) => {
+            if terms.is_empty() && (1..=64).contains(&text.chars().count()) {
+                return Ok(());
+            }
+            "a text or symbol is for \"senza_misura\" and has 1 to 64 characters".into()
+        }
+        Some(TimeForm::Interchangeable(row)) => {
+            let other = Meter::parse(&row.interchangeable).ok();
+            let same_length =
+                |other: Meter| other != **meter && other.nominal_length() == meter.nominal_length();
+            if !terms.is_empty() && other.is_some_and(same_length) {
+                return Ok(());
+            }
+            format!(
+                "the second one, {}, must be another one of the same length",
+                message::quote(&row.interchangeable)
+            )
+        }
+    };
+    let message = {
+        let meter = message::quote(&meter.to_string());
+        format!("The time signature {meter} cannot be printed so: {what}.")
+    };
+    Err(row.error(INVALID_TIME_FORM, "form", message))
+}
+
+/// The message for a row whose address leads to nothing.
+fn missing_object(row: &Row<'_>) -> String {
+    let table = row.style.table();
+    let keys = AppearanceRow::subkeys(table).iter();
+    let keys = keys.zip(row.style.address().into_iter().skip(1));
+    // The values are JSON.
+    let keys = keys.filter(|(_, value)| value != "null");
+    let keys = keys.map(|(key, value)| format!("{} {value}", message::quote(key)));
+    let keys = message::join(keys, "and");
+    let with = if keys.is_empty() {
+        keys
+    } else {
+        format!(", with {keys}")
+    };
+    format!(
+        "This row of {} is for {}{with}. The score has no such object.",
+        message::quote(table),
+        row.object()
     )
 }
 
@@ -329,7 +389,11 @@ fn harmony(row: &Row<'_>, document: &Document) -> Result<()> {
                 .is_some_and(|chord| chord.admits_style(field)),
             INAPPLICABLE_HARMONY_STYLE,
             field,
-            "This style field does not apply to the chord symbol",
+            format!(
+                "{} has no meaning for the chord {}, which has no such part.",
+                message::quote(field),
+                message::quote(&directions.harmony.as_ref().unwrap()[ordinal(row)].value)
+            ),
         )?;
     }
     Ok(())
@@ -350,7 +414,7 @@ fn span(
         kind != IndicationKind::Pedal,
         REF,
         "of",
-        "Pedal appearance has its own table",
+        "This is a pedal. Its look is in the table \"pedal\".",
     )?;
     let line = kind == IndicationKind::Line;
     let labeled = matches!(
@@ -376,6 +440,7 @@ fn span(
     row.fields(
         &["line_type", "dash_length", "space_length", "segments"],
         flexible,
+        "a span of this kind has no line to choose",
     )?;
     row.fields(
         &["enclosure", "language", "font"],
@@ -385,6 +450,7 @@ fn span(
                     kind,
                     IndicationKind::HammerOn | IndicationKind::PullOff | IndicationKind::OctaveLine
                 )),
+        "this span prints no text",
     )?;
     row.fields(
         &["placement"],
@@ -392,8 +458,13 @@ fn span(
             kind,
             IndicationKind::Arpeggio | IndicationKind::NonArpeggiate | IndicationKind::Tremolo
         ),
+        "arpeggios and tremolos stand at their notes and on no side of the staff",
     )?;
-    row.fields(&["unbroken"], kind == IndicationKind::Arpeggio)?;
+    row.fields(
+        &["unbroken"],
+        kind == IndicationKind::Arpeggio,
+        "only an arpeggio has it",
+    )?;
     if let Some(spread) = &style.spread {
         let valid = line
             && text.is_some_and(|text| {
@@ -403,7 +474,7 @@ fn span(
             valid,
             INVALID_LINE_SPREAD,
             "spread",
-            "Spread pieces must reproduce a line's text at valid cuts",
+            "The pieces of \"spread\" must join to the \"text\" of the line, each with something visible.",
         )?;
     }
     segments(
@@ -440,35 +511,49 @@ fn segments(
         return Err(row.error(
             INVALID_SPAN_SEGMENT,
             "segments",
-            "The span has no segmentable endpoints",
+            "This span ends at one place and has no way on which it could be continued.",
         ));
     };
-    let mut distinct = BTreeSet::new();
+    let mut distinct = BTreeMap::new();
     for (i, segment) in segments.iter().enumerate() {
-        let valid = resolve(&segment.at).is_some_and(|at| {
-            distinct.insert(at)
-                && ((from < at && at < to)
-                    || (from >= to
-                        && routes.views(index).any(|view| {
-                            // Points along the route: (visit, written position).
-                            let visits = |at: WrittenPosition| {
-                                view.route
-                                    .occurrences_to(at.measure)
-                                    .filter(move |&(_, visit)| visit.reaches_point(at))
-                                    .map(move |(i, _)| (i, at))
-                            };
-                            visits(from)
-                                .next()
-                                .zip(visits(to).last())
-                                .is_some_and(|(lo, hi)| visits(at).any(|mid| lo < mid && mid < hi))
-                        })))
+        let error = |message| {
+            let pointer = format!("{}/segments/{i}/at", row.at);
+            Fault::new(INVALID_SPAN_SEGMENT, pointer, message)
+        };
+        let shown = message::quote(&segment.at);
+        let inside = resolve(&segment.at).filter(|&at| {
+            (from < at && at < to)
+                || (from >= to
+                    && routes.views(index).any(|view| {
+                        // Points along the route: (visit, written position).
+                        let visits = |at: WrittenPosition| {
+                            view.route
+                                .occurrences_to(at.measure)
+                                .filter(move |&(_, visit)| visit.reaches_point(at))
+                                .map(move |(i, _)| (i, at))
+                        };
+                        visits(from)
+                            .next()
+                            .zip(visits(to).last())
+                            .is_some_and(|(lo, hi)| visits(at).any(|mid| lo < mid && mid < hi))
+                    }))
         });
-        if !valid {
-            return Err(Diagnostic::error(
-                INVALID_SPAN_SEGMENT,
-                &format!("{}/segments/{i}/at", row.at),
-                "A print segment requires a distinct position inside its span",
-            ));
+        let Some(at) = inside else {
+            return Err(error(format!(
+                "{shown} is not between the two ends of this span. Write {} between them.",
+                if cuts {
+                    "a measure and an offset"
+                } else {
+                    "a note"
+                }
+            )));
+        };
+        if let Some(first) = distinct.insert(at, i) {
+            let first = format!("{}/segments/{first}/at", row.at);
+            return Err(
+                error(format!("Two segments of this span begin at {shown}."))
+                    .with_related(first, "the first one is here"),
+            );
         }
     }
     Ok(())

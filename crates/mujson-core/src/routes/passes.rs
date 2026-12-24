@@ -2,7 +2,7 @@ use super::*;
 use crate::budget::Findings;
 use crate::codes::*;
 use crate::semantic::lyrics;
-use crate::{input::child, ItemIndex, VoiceIndex};
+use crate::{input::child, message, ItemIndex, VoiceIndex};
 
 impl RouteModel {
     pub(super) fn check_times(
@@ -24,18 +24,20 @@ impl RouteModel {
                 offset: item.onset,
             };
             if self.ossias.restricts_times(voice, at, index) {
-                diagnostics.push(Diagnostic::error(
+                diagnostics.push(Fault::new(
                     OSSIA_TIMES_NOT_ALLOWED,
-                    &child(item.pointer.as_str(), "times"),
-                    "Choice and decoration items cannot carry times",
+                    child(item.pointer.as_str(), "times"),
+                    "This voice belongs to an ossia or can be replaced by one here, so its notes cannot \
+                     have \"times\".",
                 ));
             }
             let owner = self.owner_of(of, at, index);
             if of.is_some() && owner.is_none() {
-                diagnostics.push(Diagnostic::error(
+                diagnostics.push(Fault::new(
                     INVALID_NOTE_REPEAT_OWNER,
-                    &child(item.pointer.as_str(), "of"),
-                    "of must identify a repeat containing this item",
+                    child(item.pointer.as_str(), "of"),
+                    "\"of\" names a repeat that does not contain this note. Name one around it, or leave \
+                     \"of\" out.",
                 ));
                 continue;
             }
@@ -53,13 +55,19 @@ impl RouteModel {
                 },
             );
             if !selected.is_subset(&reachable) {
-                notices.push((
-                    NOTE_TIMES_EXCEED_ROUTE,
-                    "note_times_exceed_route",
+                notices.push(Warning {
+                    code: NOTE_TIMES_EXCEED_ROUTE,
+                    kind: "note_times_exceed_route",
                     pointer,
                     measure,
-                    name,
-                ));
+                    event: name,
+                    message: message::passes_missing(
+                        &format!("This {} is played", item_noun(item)),
+                        times,
+                        &reachable,
+                    ),
+                    related: Vec::new(),
+                });
             }
             self.item_passes.insert(
                 item.pointer.clone(),
@@ -94,10 +102,10 @@ impl RouteModel {
                         .is_some_and(|item| self.item_passes.contains_key(&item.pointer))
                 })
             }) {
-                diagnostics.push(Diagnostic::error(
+                diagnostics.push(Fault::new(
                     INVALID_MEASURED_TREMOLO,
-                    &child("/music/spans/tremolo", i),
-                    "A two-chord tremolo cannot use pass-selected members",
+                    child("/music/spans/tremolo", i),
+                    "This tremolo is between two notes, and they have \"times\". Only a tremolo on one note can.",
                 ));
             }
         }
@@ -111,30 +119,37 @@ impl RouteModel {
                 .copied()
                 .collect();
             if !jump.times.is_subset(&arrivals) {
-                notices.push((
-                    UNREACHABLE_JUMP_POINT,
-                    "jump_times_exceed_route",
-                    jump.pointer.clone(),
-                    jump.from.measure,
-                    jump.id.clone(),
-                ));
+                notices.push(Warning {
+                    code: UNREACHABLE_JUMP_POINT,
+                    kind: "jump_times_exceed_route",
+                    pointer: jump.pointer.clone(),
+                    measure: jump.from.measure,
+                    event: jump.id.clone(),
+                    message: jump_message(&jump.times, &arrivals),
+                    related: Vec::new(),
+                });
             }
         }
         for omission in &self.omissions {
-            if omission.times.as_ref().is_some_and(|times| {
-                !times.is_subset(&self.reachable_passes(
-                    omission.from.incoming(index),
-                    omission.repeat,
-                    true,
-                ))
-            }) {
-                notices.push((
-                    OMISSION_TIMES_EXCEED_ROUTE,
-                    "omission_times_exceed_route",
-                    omission.pointer.clone(),
-                    omission.from.measure,
-                    omission.id.clone(),
-                ));
+            let Some(times) = &omission.times else {
+                continue;
+            };
+            let reachable =
+                self.reachable_passes(omission.from.incoming(index), omission.repeat, true);
+            if !times.is_subset(&reachable) {
+                notices.push(Warning {
+                    code: OMISSION_TIMES_EXCEED_ROUTE,
+                    kind: "omission_times_exceed_route",
+                    pointer: omission.pointer.clone(),
+                    measure: omission.from.measure,
+                    event: omission.id.clone(),
+                    message: message::passes_missing(
+                        "This passage may be left out",
+                        times,
+                        &reachable,
+                    ),
+                    related: Vec::new(),
+                });
             }
         }
         for (measure, bar) in document.music.measures.iter().enumerate() {
@@ -163,13 +178,19 @@ impl RouteModel {
                             .iter()
                             .all(|pass| self.reachable_passes(at, owner, false).contains(pass))
                     {
-                        notices.push((
-                            DIRECTION_TIMES_EXCEED_ROUTE,
-                            "direction_times_exceed_route",
-                            path,
+                        notices.push(Warning {
+                            code: DIRECTION_TIMES_EXCEED_ROUTE,
+                            kind: "direction_times_exceed_route",
+                            pointer: path,
                             measure,
-                            row.id.map(str::to_owned),
-                        ));
+                            event: row.id.map(str::to_owned),
+                            message: message::passes_missing(
+                                "This direction applies",
+                                times,
+                                &self.reachable_passes(at, owner, false),
+                            ),
+                            related: Vec::new(),
+                        });
                     }
                 }
             }
@@ -197,18 +218,20 @@ impl RouteModel {
                 if (row.of.is_none() || owner.is_some())
                     && !times.iter().all(|pass| reachable.contains(pass))
                 {
-                    notices.push((
-                        DIRECTION_TIMES_EXCEED_ROUTE,
-                        "direction_times_exceed_route",
-                        path,
-                        at.measure,
-                        row.id.clone(),
-                    ));
+                    notices.push(Warning {
+                        code: DIRECTION_TIMES_EXCEED_ROUTE,
+                        kind: "direction_times_exceed_route",
+                        pointer: path,
+                        measure: at.measure,
+                        event: row.id.clone(),
+                        message: message::passes_missing("This hairpin applies", times, &reachable),
+                        related: Vec::new(),
+                    });
                 }
             }
         }
-        for (code, kind, pointer, measure, name) in notices.finish()? {
-            warning(ctx, code, kind, &pointer, measure, name);
+        for notice in notices.finish()? {
+            notice.report(ctx);
         }
         ctx.diagnostics.append(diagnostics);
         Ok(())
@@ -241,23 +264,39 @@ impl RouteModel {
         index: &Index,
         code: &'static str,
         path: &str,
-        out: &mut Findings<Diagnostic>,
+        out: &mut Findings<Fault>,
     ) {
         if of.is_some() && self.owner_of(of, at, index).is_none() {
             Self::owner_error(code, path, out);
         }
     }
 
-    fn owner_error(code: &'static str, path: &str, out: &mut Findings<Diagnostic>) {
-        let error = Diagnostic::error(
+    fn owner_error(code: &'static str, path: &str, out: &mut Findings<Fault>) {
+        out.push(Fault::new(
             code,
-            &child(path, "of"),
-            "The repeat does not contain this cut",
-        );
-        if !out.iter().any(|existing| existing == &error) {
-            out.push(error);
-        }
+            child(path, "of"),
+            "\"of\" names a repeat that does not contain this place. Name one around it, or leave \"of\" \
+             out.",
+        ));
     }
+}
+
+fn item_noun(item: &ItemIndex) -> &'static str {
+    match item.heads.as_slice() {
+        [head] if head.kind == RecordKind::Rest => "rest",
+        [_] => "note",
+        _ => "chord",
+    }
+}
+
+fn jump_message(times: &Numbers, arrivals: &Numbers) -> String {
+    let missing = times.difference(arrivals).copied();
+    let numbers: Vec<_> = missing.take(6).map(|time| time.to_string()).collect();
+    format!(
+        "This jump is never taken on arrival {}: the music does not come here so often, or another \
+         jump is taken first.",
+        message::join(numbers, "or")
+    )
 }
 
 pub(crate) fn items(index: &Index) -> impl Iterator<Item = (usize, &VoiceIndex, &ItemIndex)> {
@@ -383,10 +422,15 @@ pub(super) fn strophic(document: &crate::Document, index: &Index) -> Result<Opti
     let mut proposals = BTreeMap::new();
     for verse in &verses {
         if verse.first > last {
-            return Err(Diagnostic::error(
+            let message = format!(
+                "The verses of this line begin after those before them have ended, with {}. Without a \
+                 written repeat all verses must be over one passage; write the repeats in \"routes\".",
+                index.describe(last)
+            );
+            return Err(Fault::new(
                 INCONSISTENT_STROPHIC_PASSES,
                 &verse.path,
-                "Disjoint strophic sections",
+                message,
             ));
         }
         last = last.max(verse.last);
@@ -395,10 +439,15 @@ pub(super) fn strophic(document: &crate::Document, index: &Index) -> Result<Opti
     }
     let rounds = proposals[&verses[0].group];
     if let Some(verse) = verses.iter().find(|row| proposals[&row.group] != rounds) {
-        return Err(Diagnostic::error(
+        let message = format!(
+            "This line belongs to {} verses, and other lines of the score to {rounds}. All must have \
+             the same number, or the repeat must be written in \"routes\".",
+            proposals[&verse.group]
+        );
+        return Err(Fault::new(
             INCONSISTENT_STROPHIC_PASSES,
             &verse.path,
-            "Language groups propose different strophic repeat counts",
+            message,
         ));
     }
     let refrains = role(LineRole::Refrain).filter(|row| proposals.contains_key(&row.group));

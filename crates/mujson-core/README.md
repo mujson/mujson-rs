@@ -45,7 +45,7 @@ The crate needs Rust 1.85 or later and depends only on `serde` and
 
 ```toml
 [dependencies]
-mujson-core = "0.1"
+mujson-core = "0.2"
 ```
 
 ## Library usage
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match read(&bytes) {
         Ok(read) => {
             for notice in &read.notices {
-                println!("{:?} {} {} {}", notice.severity, notice.code, notice.kind, notice.pointer);
+                println!("{} {}: {}", notice.code, notice.pointer, notice.message);
             }
             for value in read.score.derive(DerivationRule::MeasureNumber) {
                 println!("{} -> {}", value.address.pointer, value.value);
@@ -80,13 +80,19 @@ Runnable examples (inputs in `examples/data/`):
 ```console
 $ cargo run -p mujson-core --example check_file
 accepted: 1 part(s), 2 measure(s), 3 notice(s)
-Info NONCANONICAL_INPUT field_order at "/music/measures/0/voices/v/0"
-Info NONCANONICAL_INPUT field_order at ""
-Info NONCANONICAL_INPUT fixed_default at "/music/routes/repeat/0/rounds"
+info[NONCANONICAL_INPUT field_order]: The fields of this record are not in the canonical order: "note", "type" and "dots". This is reported once for each kind of record.
+  --> noncanonical.mujson:7:52 /music/measures/0/voices/v/0
+info[NONCANONICAL_INPUT field_order]: The fields of this record are not in the canonical order: "format_version", "derivation_rules" and "music". This is reported once for each kind of record.
+  --> noncanonical.mujson:1:1
+info[NONCANONICAL_INPUT fixed_default]: "rounds" is 2, the value it has without being written. It can be left out.
+  --> noncanonical.mujson:10:64 /music/routes/repeat/0/rounds
 
 $ cargo run -p mujson-core --example check_file -- crates/mujson-core/examples/data/refused.mujson
-refused: 1 diagnostic(s)
-INVALID_ANCHOR_EVENT at "/music/spans/slur/0/from": Name "n1" must identify a permitted record here
+refused: 2 diagnostic(s)
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+  --> refused.mujson:9:33 /music/spans/slur/0/from
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+  --> refused.mujson:9:45 /music/spans/slur/0/to
 
 $ cargo run -p mujson-core --example derive
 measure_number:
@@ -109,10 +115,18 @@ For a command-line checker and formatter see [`mujson-check`](../mujson-check).
 Every finding has a stable upper-case `code` (constants in `mujson_core::codes`),
 a severity and an [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON
 pointer into the input as written (the empty pointer is the whole document).
-Messages are for people and may change; match on codes. [CODES.md](CODES.md)
+The message says what the file has there and what is expected; it is for people
+and may change, so match on codes. `Diagnostic::display` and `Notice::display`
+give the text that `mujson-check` prints. [CODES.md](CODES.md)
 lists every code with its severity, its condition and the section of the
 specification that states the rule. The codes belong to this implementation;
 the specification states the rules without codes.
+
+`Refusal::diagnostics` has the errors in the order of the file, except those that
+may only follow from another one. They are at most `MAX_ERRORS`, and fewer when
+their pointers are together longer than 1 MiB; `Refusal::omitted` is the number
+of those left out. Relations between records are checked only when the records, the
+names and the lengths of the voices are in order.
 
 | Severity | Where | Meaning |
 | --- | --- | --- |
@@ -124,16 +138,22 @@ JSON shapes (as printed by `mujson-check check --json`):
 
 ```json
 {"code": "INVALID_JSON", "severity": "error", "pointer": "",
- "message": "EOF while parsing an object at line 1 column 21",
- "origin": {"kind": "mujson"}, "location": [1, 21]}
+ "message": "The file ends before its JSON is complete.",
+ "origin": {"kind": "mujson"}, "location": [1, 22]}
 
 {"code": "NONCANONICAL_INPUT", "severity": "info", "kind": "fixed_default",
- "pointer": "/music/routes/repeat/0/rounds", "measure": null, "event": null}
+ "pointer": "/music/routes/repeat/0/rounds", "measure": null, "event": null,
+ "message": "\"rounds\" is 2, the value it has without being written. It can be left out."}
 ```
 
-- `origin.kind`: `mujson`, `imported_mujson`, `music_xml`, `mxl` (with
-  `member`), or `file`.
-- `location`: one-based `[line, column]`, present only when known.
+- `pointer`: always a place in the MuJSON document, which an importer may have
+  made.
+- `origin.kind`: the input that the finding describes: `mujson`,
+  `imported_mujson`, `music_xml`, `mxl` (with `member`), or `file`.
+- `location`: one-based `[line, column]` in that input, in a MuJSON file with the
+  column in bytes, present only when known. `read` leaves it out of notices; `locate` finds it.
+- `related`: other places that the finding is about, each with `pointer`,
+  `message` and `location` of the same meaning, present only when there are any.
 - `category`: present only for resource limits, value `"ResourceLimit"`.
 - `measure`, `event`: IDs of the enclosing measure and event, or `null`.
 
@@ -145,10 +165,29 @@ value belongs to a component of the record (tagged by `kind`: `mark`,
 `strophic_repeat`, `voice`). The value has the JSON shape the field would have
 in the file.
 
+## Changes from 0.1 to 0.2
+
+`Diagnostic`, `Notice` and `Refusal` have new fields and are `#[non_exhaustive]`,
+so that later fields break nothing:
+
+- New are `Diagnostic::related`, `Notice::location`, `Notice::related` and
+  `Refusal::omitted`.
+- A struct literal no longer compiles. Write
+  `Diagnostic::new(code, severity, pointer, message)`, with `with_origin`,
+  `with_location` and `with_related` for the rest, and `Refusal::from(diagnostic)`.
+  There is no way to make a `Notice`: only this crate finds them.
+- A pattern needs `..`, as in `let Refusal { diagnostics, .. } = refusal;`.
+
+`Refusal::diagnostics` can now have many errors, where it had one; the first need
+not be the one that 0.1 gave when a file has several. `location` is now also there
+for the errors of records, and its line and column are at least 1. `Diagnostic::display`
+gives a finding with its places as text. The codes and the notices are the same, and
+so are the files that are accepted. The messages have other words.
+
 ## Resource limits
 
-At most 64 MiB of input, JSON nesting depth 128, 16,384 measures, 1,048,576
-measure visits per reading, 4,096 combinations of the choice points (each is
+At most 64 MiB of input, JSON nesting depth 128, 16,384 measures, 16,384 notices
+with pointers and names of together 256 MiB, 1,048,576 measure visits per reading, 4,096 combinations of the choice points (each is
 walked and checked), and bounded work for the checked readings, lyric
 assignment and tie connections. A JSON number that the parser cannot represent
 (such as `1e400`) is also a capacity refusal. Exceeding one refuses the input with

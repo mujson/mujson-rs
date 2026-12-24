@@ -44,8 +44,8 @@ ready built for Windows, macOS and Linux. In a clone of the repository,
 
 ```toml
 [dependencies]
-mujson-import = "0.1"
-mujson-core = "0.1"
+mujson-import = "0.2"
+mujson-core = "0.2"
 ```
 
 ## Command line
@@ -56,13 +56,17 @@ mujson-import --version
 ```
 
 FILE comes first. The canonical MuJSON score goes to stdout, or to OUT with
-`-o OUT` (OUT must not exist yet). Findings go to stderr, one line each:
+`-o OUT` (OUT must not exist yet). Findings go to stderr:
 
 ```text
-SEVERITY CODE LOCATION MESSAGE    source findings and refusals; LOCATION is
-                                  LINE:COLUMN in the source, or a JSON pointer
-SEVERITY CODE POINTER KIND        notices of the MuJSON checker
+SEVERITY[CODE]: MESSAGE           a notice of the MuJSON checker:
+                                  SEVERITY[CODE KIND]: MESSAGE
+  --> FILE:LINE:COLUMN POINTER
 ```
+
+`LINE` and `COLUMN` are a place in FILE. `POINTER` is always a JSON pointer into the
+score made from it. Where only that is known, `(the score made from it)` stands for
+FILE. Related places follow in the same form, indented.
 
 | Option (each at most once) | Values | Default | Effect |
 | --- | --- | --- | --- |
@@ -82,7 +86,7 @@ SEVERITY CODE POINTER KIND        notices of the MuJSON checker
 
 `mujson-import --help` prints the same summary, and `--version` (or `-V`) the
 version of the program and of the format, such as
-`mujson-import 0.1.0 (MuJSON format version 0)`.
+`mujson-import 0.2.0 (MuJSON format version 0)`.
 
 ### Example
 
@@ -91,8 +95,12 @@ flute part:
 
 ```console
 $ mujson-import examples/data/scale.musicxml
-info DEFAULTED_VOICE 7:3 Missing voice labels use voice 1.
-info DEFAULTED_STAFF 7:3 Missing staff labels or staff count use staff 1.
+info[DEFAULTED_VOICE]: Missing voice labels use voice 1.
+  --> examples/data/scale.musicxml:7:3
+
+info[DEFAULTED_STAFF]: Missing staff labels or staff count use staff 1.
+  --> examples/data/scale.musicxml:7:3
+
 {
   "format_version": 0,
   "derivation_rules": "standard/1",
@@ -138,11 +146,13 @@ Refusals:
 
 ```console
 $ mujson-import wrong-step.musicxml          # <step>H</step> on line 22
-error INVALID_MUSICXML_PITCH 22:13 Expected a pitch step A–G
+error[INVALID_MUSICXML_PITCH]: Expected a pitch step A–G
+  --> wrong-step.musicxml:22:13
 $ echo $?
 2
 $ mujson-import dtd.musicxml                 # <!DOCTYPE ... [<!ENTITY ...>]>
-error UNSUPPORTED_XML_DTD  Internal subsets and entity declarations are unsupported
+error[UNSUPPORTED_XML_DTD]: Internal subsets and entity declarations are unsupported
+  --> dtd.musicxml
 $ echo $?
 3
 ```
@@ -160,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let imported = import_musicxml_bytes_with_options(&source, options)?;
     for notice in &imported.source_notices {
-        eprintln!("{:?} {} {:?} {}", notice.severity, notice.code, notice.location, notice.message);
+        eprintln!("{}", notice.display("score.mxl"));
     }
     std::fs::write("score.mujson", mujson_core::write(&imported.score))?;
     Ok(())
@@ -185,11 +195,21 @@ Results:
   their pointers lead into it.
 - `Imported::dropped_values` — how many values that option left out.
 - `ImportError::diagnostics` (on refusal) — the refusal first (severity
-  `error`), then any source notices found before it. A refusal of the built
-  document has origin `imported_mujson` and a JSON pointer into it.
-  `ImportError::code()` is the first code.
+  `error`), then any source notices found before it. `pointer` leads into the
+  built document, and `location` is a line and column in the source, which `origin`
+  names. Where the place in the source is not known, the origin is
+  `imported_mujson`. Related places are the same.
+  `ImportError::code()` is the first code. `ImportError::omitted` is the number
+  of errors of the built document that were left out, as in `mujson_core::Refusal`.
 
 All findings serialize to the JSON shapes described in `mujson-core`.
+
+## Changes from 0.1 to 0.2
+
+`ImportError` has the new field `omitted` and is `#[non_exhaustive]`: make one with
+`ImportError::from(diagnostic)` or `ImportError::from(refusal)`, and write `..` in a
+pattern. It can have several errors of the built document, where it had one. The
+types of `mujson-core` have changed in the same way; see its README.
 
 ## Relation to the specification
 

@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Without FILE, the example checks `examples/data/noncanonical.mujson`.
-use mujson_core::{read, Severity};
+use mujson_core::{locate, read, Severity};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,8 +21,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
     match read(&bytes) {
-        Ok(read) => {
+        Ok(mut read) => {
+            locate(&bytes, &mut read.notices);
             let document = read.score.document();
             println!(
                 "accepted: {} part(s), {} measure(s), {} notice(s)",
@@ -31,10 +33,7 @@ fn main() -> ExitCode {
                 read.notices.len()
             );
             for notice in &read.notices {
-                println!(
-                    "{:?} {} {} at {:?}",
-                    notice.severity, notice.code, notice.kind, notice.pointer
-                );
+                println!("{}", notice.display(&file));
             }
             let warned = read
                 .notices
@@ -49,11 +48,7 @@ fn main() -> ExitCode {
         Err(refusal) => {
             println!("refused: {} diagnostic(s)", refusal.diagnostics.len());
             for diagnostic in &refusal.diagnostics {
-                print!("{} at {:?}", diagnostic.code, diagnostic.pointer);
-                if let Some((line, column)) = diagnostic.location {
-                    print!(" (line {line}, column {column})");
-                }
-                println!(": {}", diagnostic.message);
+                println!("{}", diagnostic.display(&file));
             }
             ExitCode::from(2)
         }

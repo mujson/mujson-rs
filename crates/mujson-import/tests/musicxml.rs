@@ -1471,6 +1471,49 @@ fn invalid_source_pitch_is_reported_at_the_pitch_element() {
     assert!(error.diagnostics[0].location.is_some());
 }
 
+/// The pointer leads into the made score, and the location into the source that the origin names.
+#[test]
+fn each_place_of_a_refusal_has_a_pointer_into_the_score_and_a_location_in_the_source() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+        <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><tie type="start"/><type>half</type><notations><tied type="start"/></notations></note>
+        <note><rest/><duration>24</duration><type>half</type></note>
+        </measure>
+        <measure number="2">
+        <note><pitch><step>C</step><octave>4</octave></pitch><duration>48</duration><tie type="stop"/><type>whole</type><notations><tied type="stop"/></notations></note>
+        </measure>"#
+    ));
+    let error = import_musicxml_bytes(source.as_bytes()).unwrap_err();
+    let row = &error.diagnostics[0];
+    assert_eq!(row.origin, mujson_core::DiagnosticOrigin::MusicXml);
+    let line = |location: Option<(usize, usize)>| {
+        let (line, column) = location.unwrap();
+        &source.lines().nth(line - 1).unwrap()[column - 1..]
+    };
+    assert!(
+        line(row.location).starts_with("<tied type=\"start\""),
+        "{row:?}"
+    );
+    let related: Vec<_> = row.related.iter().map(|place| &place.pointer).collect();
+    assert_eq!(related.len(), 2);
+    for (pointer, measure) in related.iter().zip(["0", "1"]) {
+        assert!(pointer.starts_with(&format!("/music/measures/{measure}/voices/")));
+    }
+    assert!(row
+        .related
+        .iter()
+        .all(|place| line(place.location).starts_with("<note>")));
+
+    // Where the place in the source is not known, the text says where the pointer leads.
+    let mut made = row.clone();
+    made.related[1].location = None;
+    let shown = made.display("song.musicxml").to_string();
+    let shown: Vec<_> = shown.lines().collect();
+    assert!(shown[1].starts_with("  --> song.musicxml:"));
+    assert!(shown[3].starts_with("    --> song.musicxml:"));
+    assert!(shown[5].starts_with("    --> (the score made from it) /music/measures/1/"));
+}
+
 #[test]
 fn locates_a_core_span_refusal_in_the_source_direction() {
     let source = partwise(&format!(

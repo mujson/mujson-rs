@@ -27,6 +27,16 @@ wire_enum!(#[derive(Default)] IndicationKind, crate::codes::INVALID_SCORE, {
     Barlines => "barlines",
 });
 
+impl IndicationKind {
+    /// What a musician calls such a record.
+    pub(crate) fn noun(self) -> String {
+        match self {
+            Self::NonArpeggiate => "non-arpeggio".into(),
+            kind => kind.as_str().replace('_', " "),
+        }
+    }
+}
+
 impl std::fmt::Display for IndicationKind {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(self.as_str())

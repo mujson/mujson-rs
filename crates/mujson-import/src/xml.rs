@@ -10,16 +10,10 @@ pub(crate) fn failure(
     location: Option<(usize, usize)>,
     message: impl Into<String>,
 ) -> ImportError {
-    ImportError {
-        diagnostics: vec![Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code,
-            severity: Severity::Error,
-            pointer: String::new(),
-            message: message.into(),
-            location,
-        }],
-    }
+    Diagnostic::new(code, Severity::Error, "", message)
+        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+        .with_location(location)
+        .into()
 }
 
 pub(crate) fn location(node: Node<'_, '_>) -> (usize, usize) {
@@ -53,14 +47,9 @@ pub(crate) fn notice(
     code: &'static str,
     message: impl Into<String>,
 ) -> Diagnostic {
-    Diagnostic {
-        origin: mujson_core::DiagnosticOrigin::MusicXml,
-        code,
-        severity: Severity::Info,
-        pointer: String::new(),
-        message: message.into(),
-        location: Some(location(node)),
-    }
+    Diagnostic::new(code, Severity::Info, "", message)
+        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+        .with_location(location(node))
 }
 
 pub(crate) fn parse(text: &str) -> Result<(Document<'_>, Option<&str>)> {

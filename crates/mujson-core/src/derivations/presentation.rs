@@ -495,11 +495,11 @@ pub(super) fn ranks(pins: &[Option<usize>]) -> (Vec<usize>, Vec<(usize, &'static
         let Some(pin) = pin else { continue };
         let rank = pin - 1;
         let fault = if count < 2 {
-            "A stacking pin needs another printed row in its group"
+            "\"order\" ranks objects on one side of a note or staff, and this one is alone there."
         } else if rank >= count {
-            "The stacking rank lies beyond the printed group"
+            "\"order\" is higher than the number of objects on this side."
         } else if taken[rank] {
-            "Two printed rows pin the same stacking rank"
+            "Another object on this side has the same \"order\"."
         } else {
             taken[rank] = true;
             ranks[i] = Some(rank);
@@ -515,10 +515,11 @@ pub(super) fn ranks(pins: &[Option<usize>]) -> (Vec<usize>, Vec<(usize, &'static
     (ranks, faults)
 }
 
-pub(crate) fn check_pins(input: &Inputs<'_>) -> crate::decode::Result<()> {
+/// The explicit ranks that cannot be.
+pub(crate) fn pin_faults(input: &Inputs<'_>) -> Vec<crate::Fault> {
     let mut faults = Vec::new();
     stacks(input, &mut faults);
-    faults.into_iter().next().map_or(Ok(()), Err)
+    faults
 }
 
 pub(super) fn stacking_order(input: &Inputs<'_>) -> Values {
@@ -625,7 +626,7 @@ pub(crate) fn stacking_pins(order: &[usize]) -> impl Iterator<Item = (usize, u32
         })
 }
 
-fn stacks(input: &Inputs<'_>, faults: &mut Vec<crate::Diagnostic>) -> Values {
+fn stacks(input: &Inputs<'_>, faults: &mut Vec<crate::Fault>) -> Values {
     let mut result = super::notation::mark_stacks(input, faults);
     let mut stacks = BTreeMap::<_, Vec<_>>::new();
     let mut primary = BTreeMap::<_, (usize, usize, bool)>::new();
@@ -663,9 +664,9 @@ fn stacks(input: &Inputs<'_>, faults: &mut Vec<crate::Diagnostic>) -> Values {
                 .named_styles::<DirectionStyle>(input.id_at(&rows[i].1).unwrap_or_default())
                 .next()
                 .unwrap();
-            faults.push(crate::Diagnostic::error(
+            faults.push(crate::Fault::new(
                 INVALID_DIRECTION_ORDER,
-                &format!("/appearance/direction/{at}/order"),
+                format!("/appearance/direction/{at}/order"),
                 reason,
             ));
         }

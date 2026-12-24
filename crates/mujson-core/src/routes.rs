@@ -12,9 +12,9 @@ pub use sections::{
 mod topology;
 mod walk;
 
-use crate::decode::{Context, Result};
+use crate::decode::{Context, Refused, Result};
 use crate::ossia::OssiaModel;
-use crate::{Diagnostic, Index, Rational, RecordKind, Severity, WrittenPosition};
+use crate::{Fault, Index, Rational, RecordKind, Related, Severity, WrittenPosition};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -486,7 +486,7 @@ impl RouteModel {
     pub(crate) fn rebase_addresses(
         &mut self,
         document: &crate::Document,
-        original: &crate::input::OriginalPaths,
+        original: &crate::path::OriginalPaths,
     ) {
         let Some(routes) = &document.music.routes else {
             return;
@@ -597,12 +597,22 @@ impl RouteModel {
                 && (!repeat.endings.is_empty() || repeat.rounds == DEFAULT_REPEAT_ROUNDS)
                 && row.rounds.take().is_some()
             {
-                let kind = if repeat.endings.is_empty() {
-                    "fixed_default"
+                let at = crate::input::child(&path, "rounds");
+                if repeat.endings.is_empty() {
+                    crate::scalar::fixed_default(&at, &repeat.rounds.to_string(), ctx);
                 } else {
-                    "repeat_rounds"
-                };
-                ctx.notice(kind, &crate::input::child(&path, "rounds"));
+                    let endings = crate::input::child(&path, "endings");
+                    ctx.notice_with(
+                        "repeat_rounds",
+                        &at,
+                        format_args!(
+                            "The endings already say that the repeat is played {} times. \"rounds\" can \
+                             be left out.",
+                            repeat.rounds
+                        ),
+                        Some((&endings, "the endings")),
+                    );
+                }
             }
             let original = ctx.repeat_field_orders.remove(&path);
             crate::decode::report_field_order::<crate::schema::Repeat>(
@@ -625,9 +635,13 @@ impl RouteModel {
         document: &crate::Document,
         ossias: OssiaModel,
         ctx: &mut Context<'_>,
-    ) -> Result<Self> {
-        let topology = topology::Topology::build(document, &ctx.index)?;
-        let default = topology.walk(&ctx.index, &walk::Switches::default())?;
+    ) -> std::result::Result<Self, Refused> {
+        let topology = topology::Topology::build(document, &ctx.index).map_err(|errors| {
+            errors.into_iter().for_each(|error| ctx.report(error));
+            Refused
+        })?;
+        let default = topology.walk(&ctx.index, &walk::Switches::default());
+        let default = ctx.attempt(default).ok_or(Refused)?;
         let mut model = Self {
             tie_edges: Vec::new(),
             tie_gaps: Vec::new(),
@@ -644,7 +658,9 @@ impl RouteModel {
             strophic: topology.strophic,
         };
         model.choices.extend(model.ossias.choices());
-        model.omissions = choices::omissions(document, &topology.repeats, ctx)?;
+        let (omissions, errors) = choices::omissions(document, &topology.repeats, &ctx.index);
+        model.omissions = omissions;
+        errors.into_iter().for_each(|error| ctx.report(error));
         model.choices.extend(
             model
                 .omissions
@@ -658,34 +674,56 @@ impl RouteModel {
                 point.kind,
                 ChoiceKind::OpenRepeat(_) | ChoiceKind::OptionalRepeat(_)
             ) {
-                choices::check_repeat_signs(document, ctx, point)?;
+                choices::check_repeat_signs(document, ctx, point);
             }
         }
-        topology.validate_choices(document, &model.choices, ctx)?;
-        (model.alternatives, model.content) = topology.combinations(document, &model, ctx)?;
+        for error in topology.choice_faults(document, &model.choices, &ctx.index) {
+            ctx.report(error);
+        }
+        let combinations = topology.combinations(document, &model, ctx);
+        (model.alternatives, model.content) = ctx.attempt(combinations).ok_or(Refused)?;
         model.repeats = topology.repeats;
         model.jumps = topology.jumps.into();
         model.select_omission_ranges(&ctx.index);
-        model.check_times(document, ctx)?;
+        let times = model.check_times(document, ctx);
+        ctx.attempt(times).ok_or(Refused)?;
         model.ossias.validate(document, &model, ctx);
         Ok(model)
     }
 }
 
-pub(crate) fn warning(
-    ctx: &mut Context<'_>,
-    code: &'static str,
-    kind: &'static str,
-    pointer: &str,
-    measure: usize,
-    event: Option<String>,
-) {
-    ctx.notices.push(crate::Notice {
-        code,
-        kind,
-        pointer: ctx.source_pointer(pointer),
-        severity: Severity::Warning,
-        measure: ctx.index.measures()[measure].name.clone(),
-        event,
-    });
+/// A notice about content that the music never comes to.
+pub(crate) struct Warning {
+    pub code: &'static str,
+    pub kind: &'static str,
+    pub pointer: String,
+    pub measure: usize,
+    pub event: Option<String>,
+    pub message: String,
+    pub related: Vec<Related>,
+}
+
+impl Warning {
+    pub(crate) fn report(self, ctx: &mut Context<'_>) {
+        let mut related = self.related;
+        for related in &mut related {
+            related.pointer = ctx.source_pointer(&related.pointer);
+        }
+        let measure = &ctx.index.measures()[self.measure].name;
+        let pointer = ctx.source_pointer(&self.pointer);
+        let length = related.iter().map(|related| related.pointer.len());
+        let names = [measure, &self.event].into_iter().flatten();
+        let length = pointer.len() + length.chain(names.map(String::len)).sum::<usize>();
+        ctx.notices.push_with(length, || crate::Notice {
+            code: self.code,
+            kind: self.kind,
+            pointer,
+            severity: Severity::Warning,
+            measure: measure.clone(),
+            event: self.event,
+            message: self.message,
+            location: None,
+            related,
+        });
+    }
 }

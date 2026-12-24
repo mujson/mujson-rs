@@ -326,7 +326,7 @@ impl Cache {
             .collect();
         let names = index
             .names()
-            .map(|(id, name)| (name.pointer.clone(), id.to_owned()))
+            .map(|(id, name)| (name.pointer(), id.to_owned()))
             .collect();
         let mut styles = BTreeMap::new();
         if let Some(appearance) = &document.appearance {
@@ -437,12 +437,12 @@ impl<'a> Inputs<'a> {
     }
 
     fn named_address(&self, name: &str) -> DerivationAddress {
-        let pointer = &self
+        let pointer = self
             .index
             .name(name)
             .expect("checked derivation target")
-            .pointer;
-        self.address(pointer)
+            .pointer();
+        self.address(&pointer)
     }
 
     pub(crate) fn style_list<T: NamedStyle>(&self) -> &'a [T] {

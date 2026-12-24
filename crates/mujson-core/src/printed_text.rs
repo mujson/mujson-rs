@@ -1,8 +1,12 @@
 //! The shared syntax for printed characters, emphasis and named music glyphs.
 use crate::codes::*;
-const MAX_TEXT_BYTES: usize = 4096;
+use crate::message;
+use crate::similar::Search;
 use std::fmt;
 use std::sync::OnceLock;
+
+const MAX_TEXT_BYTES: usize = 4096;
+const TOO_LONG: &str = "The printed text is longer than 4096 bytes";
 
 /// The emphasis of a run of printed text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,7 +114,32 @@ pub struct PrintedTextError {
     pub reason: &'static str,
 }
 
+/// The glyph whose name is nearest to an unknown one.
+pub(crate) fn similar_glyph(name: &str, search: &mut Search) -> Option<&'static str> {
+    search.nearest(name, glyphs().keys().copied())
+}
+
 impl PrintedTextError {
+    /// The error with the part of the text it is about.
+    pub(crate) fn explain(&self, source: &str) -> String {
+        let rest = source.get(self.byte..).unwrap_or_default();
+        if let Some(name) = self.unknown_glyph(source) {
+            return format!("No glyph of SMuFL has the name {}.", message::quote(name));
+        }
+        if self.byte == 0 || rest.is_empty() || self.reason == TOO_LONG {
+            return format!("{}.", self.reason);
+        }
+        format!("{}, at {}.", self.reason, message::quote(rest))
+    }
+
+    /// The name in the text that no glyph has.
+    pub(crate) fn unknown_glyph<'a>(&self, source: &'a str) -> Option<&'a str> {
+        let rest = source
+            .get(self.byte..)
+            .filter(|_| self.code == UNKNOWN_PRINTED_GLYPH)?;
+        rest.trim_start_matches("${").split('}').next()
+    }
+
     fn invalid(byte: usize, reason: &'static str) -> Self {
         Self {
             code: INVALID_PRINTED_TEXT,
@@ -147,7 +176,7 @@ impl PrintedText {
         if self.to_string().len() > MAX_TEXT_BYTES {
             return Err(PrintedTextError::invalid(
                 MAX_TEXT_BYTES.min(source.len()),
-                "Printed text exceeds 4096 bytes in its canonical spelling",
+                TOO_LONG,
             ));
         }
         Ok(())
@@ -172,7 +201,7 @@ impl PrintedText {
             if piece.is_empty() {
                 return Err(PrintedTextError::invalid(
                     0,
-                    "A piece needs visible content",
+                    "A piece of the text shows nothing",
                 ));
             }
             piece.check_visible()?;
@@ -264,7 +293,7 @@ impl PrintedText {
                     _ => {
                         return Err(PrintedTextError::invalid(
                             byte,
-                            "Only star and backslash may follow a backslash",
+                            "Only a star or a second backslash may follow a backslash",
                         ))
                     }
                 },
@@ -273,24 +302,27 @@ impl PrintedText {
                     if opened.is_some() {
                         return Err(PrintedTextError::invalid(
                             byte,
-                            "Emphasis cannot cross a placeholder or a glyph",
+                            "The stars of an emphasis cannot enclose a glyph or ${auto}; close them before it",
                         ));
                     }
                     if input.next_if(|&(_, c)| c == '{').is_none() {
                         return Err(PrintedTextError::invalid(
                             byte,
-                            "Expected a doubled dollar or a placeholder",
+                            "A dollar sign begins a glyph such as ${segno}; write $$ for the sign itself",
                         ));
                     }
                     let name_start = byte + 2;
                     let Some((end, _)) = input.find(|&(_, c)| c == '}') else {
-                        return Err(PrintedTextError::invalid(byte, "Unclosed placeholder"));
+                        return Err(PrintedTextError::invalid(
+                            byte,
+                            "The closing brace of ${ is missing",
+                        ));
                     };
                     let name = &source[name_start..end];
                     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
                         return Err(PrintedTextError::invalid(
                             byte,
-                            "A placeholder name requires ASCII letters or digits",
+                            "Between ${ and } stands the name of a glyph, in letters and digits",
                         ));
                     }
                     let run = if name == "auto" {
@@ -299,7 +331,7 @@ impl PrintedText {
                         PrintRun::Glyph(printed_glyph(name).ok_or(PrintedTextError {
                             code: UNKNOWN_PRINTED_GLYPH,
                             byte,
-                            reason: "Name is absent from the fixed SMuFL registry",
+                            reason: "No glyph of SMuFL has this name",
                         })?)
                     };
                     result.0.push(run);
@@ -315,7 +347,7 @@ impl PrintedText {
                         if count < closing || !body {
                             return Err(PrintedTextError::invalid(
                                 byte,
-                                "Wrong emphasis delimiter or empty span",
+                                "These stars do not close the emphasis that is open, or it has no text",
                             ));
                         }
                         count -= closing;
@@ -332,7 +364,7 @@ impl PrintedText {
                         _ => {
                             return Err(PrintedTextError::invalid(
                                 byte + closing,
-                                "Expected one, two or three emphasis stars",
+                                "An emphasis has one, two or three stars; write \\* for the sign itself",
                             ))
                         }
                     };
@@ -349,14 +381,17 @@ impl PrintedText {
             if !crate::text::xml_character(value) || is_private_use(value) {
                 return Err(PrintedTextError::invalid(
                     byte,
-                    "Character requires XML-safe text or a named glyph",
+                    "The text contains a control character or one for private use; write a glyph by its name, such as ${segno}",
                 ));
             }
             result.push_text(value.encode_utf8(&mut [0; 4]), emphasis);
             body = true;
         }
         if let Some(byte) = opened {
-            return Err(PrintedTextError::invalid(byte, "Unclosed emphasis"));
+            return Err(PrintedTextError::invalid(
+                byte,
+                "The stars that open an emphasis are not closed; write \\* for the sign itself",
+            ));
         }
         pieces.push(result);
         if pieces.len() <= cuts.len() {
@@ -368,7 +403,7 @@ impl PrintedText {
     fn split_token(byte: usize) -> PrintedTextError {
         PrintedTextError::invalid(
             byte,
-            "A piece cannot divide an escape, a placeholder or an emphasis sign",
+            "The cut between two pieces is inside a sign of the text",
         )
     }
 
@@ -473,7 +508,7 @@ impl PrintedText {
         {
             return Err(PrintedTextError::invalid(
                 0,
-                "Printed text cannot contain only whitespace or zero-width characters",
+                "The printed text shows nothing; write at least one visible character",
             ));
         }
         Ok(())

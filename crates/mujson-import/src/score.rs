@@ -354,17 +354,18 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         }
         crate::notices::part_defaults(owner, &reader, &mut output.notices);
         if reader.playable_cues != 0 {
-            output.notices.push(Diagnostic {
-                origin: mujson_core::DiagnosticOrigin::MusicXml,
-                code: DISPLAY_CUES_AS_SMALL_NOTES,
-                severity: mujson_core::Severity::Warning,
-                pointer: String::new(),
-                message: format!(
+            output.notices.push(
+                Diagnostic::new(
+                    DISPLAY_CUES_AS_SMALL_NOTES,
+                    mujson_core::Severity::Warning,
+                    "",
+                    format!(
                     "The exporter encoded small playable notes as cue in a single-Part score: {}",
                     reader.playable_cues
                 ),
-                location: None,
-            });
+                )
+                .with_origin(mujson_core::DiagnosticOrigin::MusicXml),
+            );
         }
         let name = presentation::part_name(declaration, &reader.id, &mut output)?;
         route_claims.push(std::mem::take(&mut reader.routes));
@@ -486,17 +487,18 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         &mut output.notices,
     );
     if output.dropped_analysis_labels != 0 {
-        output.notices.push(Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code: MUSICXML_ANALYSIS_LABELS_DROPPED,
-            severity: mujson_core::Severity::Info,
-            pointer: String::new(),
-            message: format!(
-                "Omitted {} harmonic analysis labels",
-                output.dropped_analysis_labels
-            ),
-            location: None,
-        });
+        output.notices.push(
+            Diagnostic::new(
+                MUSICXML_ANALYSIS_LABELS_DROPPED,
+                mujson_core::Severity::Info,
+                "",
+                format!(
+                    "Omitted {} harmonic analysis labels",
+                    output.dropped_analysis_labels
+                ),
+            )
+            .with_origin(mujson_core::DiagnosticOrigin::MusicXml),
+        );
     }
     crate::notices::score_defaults(root, &mut output.notices);
     Ok(BuiltScore {

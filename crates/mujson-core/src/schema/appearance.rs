@@ -861,7 +861,7 @@ pub enum TimeForm {
 }
 
 impl Wire for TimeForm {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         if value.is_string() {
             TimeFormName::process(value, path, ctx)
         } else if value.get("interchangeable").is_some() {

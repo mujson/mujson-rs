@@ -24,20 +24,16 @@ macro_rules! direction_tables {
     };
 }
 
-pub(super) fn finish(
-    parts: &[Part],
-    measures: &mut [Measure],
-    ctx: &mut Context<'_>,
-) -> Result<()> {
+pub(super) fn finish(parts: &[Part], measures: &mut [Measure], ctx: &mut Context<'_>) {
     let mut clefs = BTreeSet::new();
     for (measure, row) in measures.iter_mut().enumerate() {
         let path = child("/music/measures", measure);
         ctx.measure.clone_from(&row.id);
-        barlines(&mut row.barlines, measure, &path, ctx)?;
+        barlines(&mut row.barlines, measure, &path, ctx);
         if let Some(context) = &mut row.context {
             let path = child(&path, "context");
-            context_tables(context, measure, &path, &mut clefs, ctx)?;
-            label_defaults(context, parts, &child(&path, "label"))?;
+            context_tables(context, measure, &path, &mut clefs, ctx);
+            label_defaults(context, parts, &child(&path, "label"), ctx);
             if context.clef.is_none()
                 && context.key.is_none()
                 && context.transpose.is_none()
@@ -51,21 +47,25 @@ pub(super) fn finish(
                 ($rows:ident, $field:ident, $kind:literal, $code:expr, $($scope:tt)*) => {
                     let path = child(&child(&path, "directions"), stringify!($field));
                     for (i, row) in $rows.$field.iter_mut().flatten().enumerate() {
-                        let at = ctx
-                            .index
-                            .local_position(measure, row.at.as_deref(), ZERO)
-                            .ok_or_else(|| {
-                                Diagnostic::error(
-                                    $code,
-                                    &child(&path, i),
-                                    "Direction cut exceeds the measure length",
-                                )
-                            })?;
+                        let at = ctx.index.local_position(measure, row.at.as_deref(), ZERO);
+                        let Some(at) = at else {
+                            let at = row.at.as_deref().unwrap_or_default();
+                            let path = child(&path, i);
+                            ctx.report(beyond_measure(&ctx.index, $code, &path, measure, at));
+                            continue;
+                        };
                         if row.at.as_deref().is_some_and(|at| at != "end")
                             && at.offset == ctx.index.measures[measure].length
                         {
-                            row.at = Some("end".into());
-                            ctx.notice("equivalent_spelling", &child(&child(&path, i), "at"));
+                            let written = row.at.replace("end".into()).unwrap_or_default();
+                            let path = child(&child(&path, i), "at");
+                            crate::scalar::spelling_notice(
+                                "equivalent_spelling",
+                                &path,
+                                &written,
+                                "end",
+                                ctx,
+                            );
                         }
                         ctx.index.remember_name(
                             row.id.as_deref(),
@@ -82,7 +82,6 @@ pub(super) fn finish(
         }
     }
     ctx.measure = None;
-    Ok(())
 }
 
 pub(super) fn order_directions(measures: &mut [Measure], ctx: &mut Context<'_>) {
@@ -137,21 +136,19 @@ pub(crate) fn clef_position(
 
 /// The default of a label's full name is the name of its part; a part without
 /// a name has none to insert.
-fn label_defaults(context: &MeasureContext, parts: &[Part], path: &str) -> Result<()> {
+fn label_defaults(context: &MeasureContext, parts: &[Part], path: &str, ctx: &mut Context<'_>) {
     for (i, row) in context.label.iter().flatten().enumerate() {
         let named = parts
             .iter()
             .any(|part| part.id.as_ref() == Some(&row.part) && part.name.is_some());
         let text = PrintedText::parse(&row.name).expect("checked text");
         if text.has_auto() && !named {
-            return Err(Diagnostic::error(
-                PRINTED_TEXT_AUTO_UNAVAILABLE,
-                &child(&child(path, i), "name"),
-                "This part has no name for ${auto}",
+            ctx.report(crate::scalar::no_default_text(
+                child(&child(path, i), "name"),
+                &format!("part {} has no \"name\"", message::quote(&row.part)),
             ));
         }
     }
-    Ok(())
 }
 
 struct ContextRecord<'a> {
@@ -167,7 +164,7 @@ fn context_tables(
     path: &str,
     clefs: &mut BTreeSet<String>,
     ctx: &mut Context<'_>,
-) -> Result<()> {
+) {
     macro_rules! table {
         ($table:ident, $type:ident, $row:ident, $scope:expr, $after_graces:expr, $omit:expr) => {
             if let Some(rows) = &mut context.$table {
@@ -185,7 +182,7 @@ fn context_tables(
                     clefs,
                     ctx,
                     read,
-                )?;
+                );
                 if rows.is_empty() {
                     context.$table = None;
                 }
@@ -210,7 +207,6 @@ fn context_tables(
         row.transpose == "+P1" && row.key_signature.is_none()
     );
     table!(label, Label, row, Some(row.part.as_str()), None, false);
-    Ok(())
 }
 
 fn context_table<T>(
@@ -221,57 +217,16 @@ fn context_table<T>(
     clefs: &mut BTreeSet<String>,
     ctx: &mut Context<'_>,
     read: impl for<'a> Fn(&'a T) -> ContextRecord<'a>,
-) -> Result<()> {
-    let length = ctx.index.measures[measure].length;
-    let mut seen = BTreeSet::new();
+) {
+    let mut seen = BTreeMap::new();
     let mut omit = Vec::new();
     for (i, row) in rows.iter().map(&read).enumerate() {
-        let path = child(path, i);
-        let invalid =
-            |field, message| Diagnostic::error(INVALID_CONTEXT, &child(&path, field), message);
-        let at = ctx
-            .index
-            .local_position(measure, row.at, ZERO)
-            .filter(|at| at.offset < length)
-            .ok_or_else(|| {
-                invalid(
-                    "at",
-                    "Context changes must be before the written measure end",
-                )
-            })?;
-        let explicit = row.at.is_some();
-        let zero = at.offset == Rational::ZERO;
-        if zero && explicit && kind != crate::schema::ContextKind::Clef {
-            return Err(invalid("at", "Omit at for a change at the barline"));
-        }
-        if !seen.insert((at.offset, explicit, row.scope)) {
-            return Err(Diagnostic::error(
-                INVALID_CONTEXT,
-                &path,
-                "Duplicate context row at this cut and scope",
-            ));
-        }
-        if row.after_graces == Some(true) {
-            if !explicit {
-                return Err(invalid(
-                    "after_graces",
-                    r#"Use at: "0" for a clef after leading graces"#,
-                ));
-            }
-            require_grace_at(ctx, row.after_graces, row.scope, at, &path)?;
-        }
-        if measure == 0 && zero {
-            if kind == crate::schema::ContextKind::Label {
-                return Err(Diagnostic::error(
-                    INVALID_CONTEXT,
-                    &path,
-                    "Write the initial label as the Part name",
-                ));
-            }
-            if row.omit {
-                ctx.notice("fixed_default", &child(&path, "transpose"));
-                omit.push(i);
-            }
+        let place = (measure, i);
+        let result = context_row(&row, place, kind, path, &mut seen, ctx);
+        if ctx.attempt(result) == Some(true) {
+            let path = child(&child(path, i), "transpose");
+            crate::scalar::fixed_default(&path, "\"+P1\" at the start of the score", ctx);
+            omit.push(i);
         }
     }
     if kind == crate::schema::ContextKind::Clef {
@@ -283,10 +238,14 @@ fn context_table<T>(
         );
         for (i, row) in rows.iter().map(&read).enumerate() {
             if row.at == Some("0") && !clefs.contains(row.scope.unwrap()) {
-                return Err(Diagnostic::error(
+                ctx.report(Fault::new(
                     INVALID_CONTEXT,
-                    &child(&child(path, i), "at"),
-                    "A clef after the barline requires a preceding clef",
+                    child(&child(path, i), "at"),
+                    format!(
+                        "\"at\": \"0\" is a clef printed after the barline, and staff {} has no clef \
+                         before it. Leave \"at\" out for the first clef.",
+                        message::quote(row.scope.unwrap_or_default())
+                    ),
                 ));
             }
         }
@@ -306,7 +265,75 @@ fn context_table<T>(
             )
         });
     }
-    Ok(())
+}
+
+/// The places of the rows so far: offset, whether `at` is written, and scope.
+type Places<'a> = BTreeMap<(Rational, bool, Option<&'a str>), usize>;
+
+/// Checks a row of a context table at a measure and a row number. The result is whether the row
+/// says nothing and is left out.
+fn context_row<'a>(
+    row: &ContextRecord<'a>,
+    (measure, i): (usize, usize),
+    kind: crate::schema::ContextKind,
+    path: &str,
+    seen: &mut Places<'a>,
+    ctx: &Context<'_>,
+) -> Result<bool> {
+    use crate::schema::ContextKind;
+    let table = path;
+    let path = child(path, i);
+    let noun = match kind {
+        ContextKind::Clef => "clef",
+        ContextKind::Key => "key signature",
+        ContextKind::Transpose => "transposition",
+        ContextKind::Label => "part name",
+    };
+    let invalid =
+        |field, message: String| Fault::new(INVALID_CONTEXT, child(&path, field), message);
+    let bar = &ctx.index.measures[measure];
+    let at = ctx.index.local_position(measure, row.at, ZERO);
+    let Some(at) = at.filter(|at| at.offset < bar.length) else {
+        let message = format!(
+            "The offset {} is not before the end of {}, which is {} long. A {noun} at the end of a \
+             measure is written in the next one.",
+            row.at.unwrap_or_default(),
+            message::measure(Some(measure), bar.name.as_deref()),
+            message::quarters(bar.length)
+        );
+        return Err(invalid("at", message));
+    };
+    let explicit = row.at.is_some();
+    let zero = at.offset == Rational::ZERO;
+    if zero && explicit && kind != ContextKind::Clef {
+        let message = format!(
+            "\"at\" is 0, the start of the measure. Leave it out: a {noun} without \"at\" stands there."
+        );
+        return Err(invalid("at", message));
+    }
+    if let Some(first) = seen.insert((at.offset, explicit, row.scope), i) {
+        let scope = row
+            .scope
+            .map_or_else(|| "the whole score".into(), message::quote);
+        let message = format!("This is the second {noun} at the same place for {scope}.");
+        return Err(Fault::new(INVALID_CONTEXT, &path, message)
+            .with_related(child(table, first), "the first one is here"));
+    }
+    if row.after_graces == Some(true) {
+        if !explicit {
+            let message =
+                "A clef after the grace notes at the start of a measure needs \"at\": \"0\".";
+            return Err(invalid("after_graces", message.into()));
+        }
+        require_grace_at(ctx, row.after_graces, row.scope, at, &path)?;
+    }
+    if measure == 0 && zero && kind == ContextKind::Label {
+        let message =
+            "The name of a part at the start of the score is the \"name\" of the part. A \
+                       label only changes it later.";
+        return Err(Fault::new(INVALID_CONTEXT, &path, message));
+    }
+    Ok(measure == 0 && zero && row.omit)
 }
 
 pub(super) fn order_clefs(measures: &mut [Measure], ctx: &mut Context<'_>) {
@@ -335,22 +362,24 @@ pub(crate) fn require_grace_at(
     path: &str,
 ) -> Result<()> {
     if after_graces == Some(true) && !ctx.index.has_before_grace(at, scope) {
-        return Err(Diagnostic::error(
+        let scope = scope.map_or_else(String::new, |scope| {
+            format!(" in {}", message::quote(scope))
+        });
+        let message = format!(
+            "\"after_graces\" is true, and there are no grace notes before a note at this place{scope}."
+        );
+        return Err(Fault::new(
             INVALID_AFTER_GRACES,
-            &child(path, "after_graces"),
-            "No preceding grace at this cut in the required scope",
+            child(path, "after_graces"),
+            message,
         ));
     }
     Ok(())
 }
 
-fn barlines(
-    rows: &mut Option<Vec<Barline>>,
-    measure: usize,
-    path: &str,
-    ctx: &mut Context<'_>,
-) -> Result<()> {
-    let Some(list) = rows else { return Ok(()) };
+fn barlines(rows: &mut Option<Vec<Barline>>, measure: usize, path: &str, ctx: &mut Context<'_>) {
+    let Some(list) = rows else { return };
+    let before = ctx.errors();
     let path = child(path, "barlines");
     let length = ctx.index.measures[measure].length;
     let mut places = BTreeMap::new();
@@ -359,49 +388,64 @@ fn barlines(
         let here = child(&path, i);
         let at = ctx
             .index
-            .local_position(measure, row.at.as_deref(), Cut::End)
-            .ok_or_else(|| {
-                Diagnostic::error(
-                    INVALID_BARLINE,
-                    &here,
-                    "Barline cut exceeds the measure length",
-                )
-            })?;
-        let scope = ctx.index.scope_rank(row.scope.as_deref());
-        if places
-            .insert((at.offset, scope), row.style.is_some())
-            .is_some()
-        {
-            return Err(Diagnostic::error(
-                DUPLICATE_BARLINE_PLACE,
+            .local_position(measure, row.at.as_deref(), Cut::End);
+        let Some(at) = at else {
+            let at = row.at.as_deref().unwrap_or_default();
+            ctx.report(beyond_measure(
+                &ctx.index,
+                INVALID_BARLINE,
                 &here,
-                "A scope may have only one barline at a cut",
+                measure,
+                at,
             ));
+            continue;
+        };
+        let scope = ctx.index.scope_rank(row.scope.as_deref());
+        if let Some(&(first, _)) = places.get(&(at.offset, scope)) {
+            let message = format!(
+                "This is the second barline at the same place for {}.",
+                row.scope
+                    .as_deref()
+                    .map_or_else(|| "the whole score".into(), message::quote)
+            );
+            let error = Fault::new(DUPLICATE_BARLINE_PLACE, &here, message);
+            ctx.report(error.with_related(child(&path, first), "the first one is here"));
+            continue;
         }
+        places.insert((at.offset, scope), (i, row.style.is_some()));
         if at.offset == length && row.at.take().is_some() {
-            ctx.notice("equivalent_spelling", &child(&here, "at"));
+            ctx.notice(
+                "equivalent_spelling",
+                child(&here, "at"),
+                format_args!("A barline without \"at\" stands at the end of the measure. It can be left out."),
+            );
         }
         if at.offset > Rational::ZERO && at.offset < length {
             if row.style == Some(crate::schema::BarlineKind::None) {
-                return Err(Diagnostic::error(
+                ctx.report(Fault::new(
                     INVALID_BARLINE,
                     &here,
-                    "An interior barline must be printed",
+                    "This barline has the style \"none\" and stands inside the measure, where it means \
+                     nothing. Leave it out, or give it a visible style.",
                 ));
+                continue;
             }
             interior.entry(at.offset).or_default().push(scope);
         }
     }
     crossed_barlines(ctx, measure, &interior);
+    if ctx.errors() != before {
+        return;
+    }
     let mut omitted = Vec::new();
     for (i, row) in list.iter().enumerate() {
         let (part, level, _) = ctx.index.scope_rank(row.scope.as_deref());
-        let score = places.get(&(length, (None, 0, 0)));
+        let score = places.get(&(length, (None, 0, 0))).map(|(_, style)| style);
         let wide = match (part, level) {
             (None, _) => None,
             (Some(owner), 1) => places
                 .iter()
-                .find_map(|(&(at, (p, l, _)), style)| {
+                .find_map(|(&(at, (p, l, _)), (_, style))| {
                     (at == length && p == Some(owner) && l == 0).then_some(style)
                 })
                 .or(score),
@@ -413,7 +457,14 @@ fn barlines(
             && row.marks.is_none()
             && !wide.copied().unwrap_or(false)
         {
-            ctx.notice("unreferenced_barline", &child(&path, i));
+            ctx.notice(
+                "unreferenced_barline",
+                child(&path, i),
+                format_args!(
+                    "This barline has no style, no mark and no name. The ordinary barline at the end \
+                     of a measure is there without being written."
+                ),
+            );
             omitted.push(i);
         }
     }
@@ -446,7 +497,6 @@ fn barlines(
     if list.is_empty() {
         *rows = None;
     }
-    Ok(())
 }
 
 fn crossed_barlines(
@@ -485,10 +535,10 @@ fn crossed_barlines(
                             .any(|&cut| ctx.index.scope_covers(cut, head.position))
                     })
                 {
-                    ctx.diagnostics.push(Diagnostic::error(
+                    ctx.diagnostics.push(Fault::new(
                         CROSSED_INTERIOR_BARLINE,
                         &head.pointer,
-                        "Split the item at the interior barline",
+                        "This item goes across a barline inside the measure. Split it there and tie the notes.",
                     ));
                 }
             }
@@ -502,10 +552,10 @@ fn crossed_barlines(
                         .any(|&cut| staves.iter().any(|&at| ctx.index.scope_covers(cut, at)))
                 })
             {
-                ctx.diagnostics.push(Diagnostic::error(
+                ctx.diagnostics.push(Fault::new(
                     INVALID_TUPLET_BARLINE,
                     item.pointer.as_str(),
-                    "A tuplet crosses an interior barline",
+                    "This tuplet goes across a barline inside the measure. End it there.",
                 ));
             }
         }

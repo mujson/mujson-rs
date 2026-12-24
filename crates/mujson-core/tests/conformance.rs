@@ -231,3 +231,73 @@ fn the_values_of_the_presentation_rules_are_derived() {
         equal(found, expected)
     });
 }
+
+/// The message without what stands in quotation marks.
+fn own_words(message: &str) -> String {
+    let mut words = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for c in message.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if !quoted => words.push(c),
+            _ => {}
+        }
+    }
+    assert!(!quoted, "{message}");
+    words
+}
+
+/// A message is about the file, in sentences: no words of the program or of its JSON library, and
+/// none that say only that something is wrong.
+#[test]
+fn messages_are_plain_sentences() {
+    const FORBIDDEN: [&str; 14] = [
+        "must identify",
+        "permitted",
+        "admissible",
+        "Invalid",
+        "invalid",
+        "Malformed",
+        "expected",
+        "Expected",
+        "EOF",
+        "variant",
+        "struct",
+        "enum",
+        "::",
+        "None",
+    ];
+    for name in ["refuse", "content", "findings", "canonical", "presentation"] {
+        let suite = Suite::open(name);
+        suite.run(|test| {
+            let bytes = suite.bytes(test, "file");
+            let messages: Vec<String> = match read(&bytes) {
+                Ok(read) => read.notices.into_iter().map(|row| row.message).collect(),
+                Err(refusal) => refusal
+                    .diagnostics
+                    .into_iter()
+                    .map(|row| row.message)
+                    .collect(),
+            };
+            for message in messages {
+                let words = own_words(&message);
+                let names = words.split(|c: char| !c.is_alphanumeric() && c != '_');
+                let mut names = names.filter(|word| !["SMuFL", "MuJSON"].contains(word));
+                let identifier = names.any(|word| {
+                    let inner =
+                        !word.starts_with("0x") && word.chars().skip(1).any(char::is_uppercase);
+                    word.contains('_') || inner && word.chars().any(char::is_lowercase)
+                });
+                let sentences = message.ends_with(['.', '?', '}'])
+                    && message.starts_with(|c: char| c.is_uppercase() || c == '"');
+                let generic = FORBIDDEN.iter().any(|word| words.contains(word));
+                if identifier || !sentences || generic || message.contains('\n') {
+                    return Err(message);
+                }
+            }
+            Ok(())
+        });
+    }
+}

@@ -44,18 +44,20 @@ pub(crate) fn report(score: &Score, claims: &[Claim], out: &mut Vec<Diagnostic>)
                 .as_ref()
                 .is_some_and(|groups| groups.get(&row.bar) != Some(&row.count))
         {
-            out.push(Diagnostic {
-                origin: mujson_core::DiagnosticOrigin::MusicXml,
-                code: MUSICXML_MULTI_REST_SPLIT_LOSS,
-                severity: Severity::Info,
-                pointer: String::new(),
-                message: format!(
-                    "Source multiple-rest({}) at measure {} differs from written rest grouping",
-                    row.count,
-                    row.bar + 1
-                ),
-                location: Some(row.location),
-            });
+            out.push(
+                Diagnostic::new(
+                    MUSICXML_MULTI_REST_SPLIT_LOSS,
+                    Severity::Info,
+                    "",
+                    format!(
+                        "Source multiple-rest({}) at measure {} differs from written rest grouping",
+                        row.count,
+                        row.bar + 1
+                    ),
+                )
+                .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+                .with_location(row.location),
+            );
         }
     }
 }

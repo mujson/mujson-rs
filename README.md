@@ -36,12 +36,22 @@ The examples use files of this repository.
 
 ```console
 $ mujson-import crates/mujson-import/examples/data/scale.musicxml -o scale.mujson
-info DEFAULTED_VOICE 7:3 Missing voice labels use voice 1.
-info DEFAULTED_STAFF 7:3 Missing staff labels or staff count use staff 1.
+info[DEFAULTED_VOICE]: Missing voice labels use voice 1.
+  --> crates/mujson-import/examples/data/scale.musicxml:7:3
+
+info[DEFAULTED_STAFF]: Missing staff labels or staff count use staff 1.
+  --> crates/mujson-import/examples/data/scale.musicxml:7:3
+
 $ mujson-check check scale.mujson
 canonical
 $ mujson-check check crates/mujson-core/examples/data/refused.mujson
-error INVALID_ANCHOR_EVENT /music/spans/slur/0/from Name "n1" must identify a permitted record here
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+  --> crates/mujson-core/examples/data/refused.mujson:9:33 /music/spans/slur/0/from
+
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+  --> crates/mujson-core/examples/data/refused.mujson:9:45 /music/spans/slur/0/to
+
+2 errors
 ```
 
 `mujson-check format FILE` prints the canonical form. Both commands have `--help`, and their READMEs describe every option, the exit statuses and the output for programs.
@@ -50,7 +60,7 @@ error INVALID_ANCHOR_EVENT /music/spans/slur/0/from Name "n1" must identify a pe
 
 ```toml
 [dependencies]
-mujson-core = "0.1"
+mujson-core = "0.2"
 ```
 
 ```rust
@@ -62,7 +72,7 @@ for number in score.derive(mujson_core::DerivationRule::MeasureNumber) {
 std::fs::write("scale.mujson", mujson_core::write(&score))?;
 ```
 
-The error of `read` lists what is wrong, with a code and the place in the file.
+The error of `read` lists what is wrong, each with a code, the place in the file and a message.
 
 ## Limits
 

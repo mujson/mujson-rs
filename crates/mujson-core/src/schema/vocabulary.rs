@@ -209,11 +209,18 @@ impl MarkKind {
         }
     }
 
-    pub(crate) fn requires_detail(self) -> bool {
-        matches!(
-            self,
-            Self::String | Self::AccidentalMark | Self::OtherArticulation | Self::OtherOrnament
-        )
+    /// What the mark must say besides its name, if anything, and an example.
+    pub(crate) fn required_detail(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::String => ("a number", r#"{"string":{"number":1}}"#),
+            Self::AccidentalMark => (
+                "an accidental",
+                r#"{"accidental_mark":{"accidental":"sharp"}}"#,
+            ),
+            Self::OtherArticulation => ("a text", r#"{"other_articulation":{"texts":["sec"]}}"#),
+            Self::OtherOrnament => ("a text", r#"{"other_ornament":{"text":"tr"}}"#),
+            _ => return None,
+        })
     }
 }
 
@@ -314,7 +321,7 @@ wire_enum!(PageRole, INVALID_PAGE_TEXT, {
 });
 
 // The power-of-two values run from longest to shortest. Measure depends on the meter.
-wire_enum!(WrittenValue, INVALID_ITEM, "Invalid written duration", {
+wire_enum!(WrittenValue, INVALID_ITEM, {
     Maxima => "maxima",
     Long => "long",
     Breve => "breve",

@@ -68,7 +68,8 @@ pub(crate) fn normalize(document: &mut Document, ctx: &mut Context<'_>) {
                     figure.suffix = None;
                     ctx.notice(
                         "equivalent_spelling",
-                        &format!("/music/measures/{m}/directions/figured_bass/{i}/figures/{j}"),
+                        format!("/music/measures/{m}/directions/figured_bass/{i}/figures/{j}"),
+                        format_args!("{BRACKETS}"),
                     );
                 }
             }
@@ -316,8 +317,20 @@ fn harmony_style_text(
         }
     }
     row.text = None;
-    ctx.notice("equivalent_spelling", at);
+    ctx.notice(
+        "equivalent_spelling",
+        at,
+        format_args!(
+            "This text shows the chord in one of the styles of \"appearance\". The canonical form \
+             writes the style and not the text."
+        ),
+    );
 }
+
+/// The notice of brackets that are written as characters.
+const BRACKETS: &str =
+    "These brackets are around the whole text. The canonical form writes them as \
+                        \"bracketed\" in \"appearance\".";
 
 fn omit_auto(text: &mut Option<String>) {
     if text.as_deref() == Some("${auto}") {
@@ -340,7 +353,7 @@ fn strip(
     if let Some(shape) = text.take_brackets() {
         if set(shape, ctx) {
             *value = text.to_string();
-            ctx.notice("equivalent_spelling", at);
+            ctx.notice("equivalent_spelling", at, format_args!("{BRACKETS}"));
         }
     }
 }

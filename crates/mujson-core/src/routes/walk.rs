@@ -64,10 +64,10 @@ impl<'a> WalkBudget<'a> {
 
     fn charge(&mut self, amount: usize, at: RouteCut) -> Result<()> {
         self.remaining = self.remaining.checked_sub(amount).ok_or_else(|| {
-            Diagnostic::error(
+            Fault::new(
                 RESOURCE_LIMIT,
-                &crate::input::child("/music/measures", at.measure),
-                "Expanded reading exceeds configured capacity",
+                crate::input::child("/music/measures", at.measure),
+                "With its repeats and choices the music is longer here than this program can follow.",
             )
         })?;
         Ok(())
@@ -385,17 +385,18 @@ impl Topology {
             .iter()
             .find(|&&i| self.jumps[i].optional && (matching.len() > 1 || returning))
         {
-            return Err(Diagnostic::error(
+            return Err(Fault::new(
                 COMPETING_OPTIONAL_CUT,
                 &self.jumps[i].pointer,
-                "An optional cut coincides with another route edge at this arrival",
+                "Another jump or the end of a repeat is at the same place as this optional cut, on the \
+                 same pass.",
             ));
         }
         if exclusive && matching.len() > 1 {
-            return Err(Diagnostic::error(
+            return Err(Fault::new(
                 crate::interop::COMPETING_JUMPS,
                 &self.jumps[matching[0]].pointer,
-                "Several source jump rules select the same arrival",
+                "Several jumps leave from this place on the same pass.",
             ));
         }
         Ok(matching
@@ -425,10 +426,10 @@ impl Reading {
     }
 }
 
-fn too_long(at: RouteCut) -> Diagnostic {
-    Diagnostic::error(
+fn too_long(at: RouteCut) -> Fault {
+    Fault::new(
         RESOURCE_LIMIT,
-        &crate::input::child("/music/measures", at.measure),
-        "Printed route exceeds configured capacity",
+        crate::input::child("/music/measures", at.measure),
+        "With its repeats and jumps the music is longer than this program can follow.",
     )
 }

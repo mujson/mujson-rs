@@ -3,8 +3,8 @@ use crate::budget::Findings;
 use crate::codes::*;
 use crate::decode::{Context, Result};
 use crate::input::child;
-use crate::routes::{items, RouteCut};
-use crate::{Diagnostic, Index, Rational, ReadingView, RecordKind, RouteModel};
+use crate::routes::{items, RouteCut, Warning};
+use crate::{message, Fault, Index, Rational, ReadingView, RecordKind, Related, RouteModel};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
@@ -45,10 +45,11 @@ pub(crate) fn normalize(document: &mut crate::Document, ctx: &mut Context<'_>) {
                     aliases.insert((i + 1, row.note_id.clone()), target.to_owned());
                     changes.push(((p, i, j, k), at, target.to_owned(), head.cut().measure));
                 } else {
-                    ctx.diagnostics.push(Diagnostic::error(
+                    ctx.diagnostics.push(Fault::new(
                         INVALID_LYRIC_TARGET,
                         &at,
-                        "A chord lyric needs an unambiguous named representative",
+                        "This syllable names a note of a chord that is not the lowest. Name the lowest \
+                         one, once for each line of lyrics.",
                     ));
                 }
             }
@@ -56,9 +57,16 @@ pub(crate) fn normalize(document: &mut crate::Document, ctx: &mut Context<'_>) {
     }
     for ((p, i, j, k), at, target, measure) in changes {
         let row = &mut document.lyrics.as_mut().unwrap().0[p].1[i].words[j].0[k];
+        let shown = message::quote(&target);
         ctx.event = Some(std::mem::replace(&mut row.note_id, target));
         ctx.measure.clone_from(&ctx.index.measures()[measure].name);
-        ctx.notice("equivalent_spelling", &at);
+        ctx.notice(
+            "equivalent_spelling",
+            &at,
+            format_args!(
+                "A syllable on a chord names its lowest note in the canonical form, {shown}."
+            ),
+        );
     }
     for style in document
         .appearance
@@ -392,14 +400,14 @@ pub(super) fn validate_written<'a>(
     index: &'a Index,
     rounds: &Rounds<'_>,
     extents: &Extents,
-    diagnostics: &mut Findings<Diagnostic>,
+    diagnostics: &mut Findings<Fault>,
 ) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
     for (part, line_index, line) in document.lyric_records() {
         let path = child(&child("/lyrics", part), line_index);
         let diagnostic_count = diagnostics.len();
-        let mut seen = BTreeSet::new();
-        let mut previous = None;
+        let mut seen = BTreeMap::<&str, String>::new();
+        let mut previous: Option<(RouteCut, String)> = None;
         let mut covered = BTreeMap::new();
         let mut syllables = Vec::new();
         for (i, j, row) in line.syllables() {
@@ -409,31 +417,55 @@ pub(super) fn validate_written<'a>(
                 continue;
             };
             let at = head.cut().joined(index);
-            let repeated = !seen.insert(head.head.pointer.as_str());
+            let first = seen.insert(head.head.pointer.as_str(), pointer.clone());
+            if let Some(first) = &first {
+                let message = format!(
+                    "{} already has a syllable of this line.",
+                    message::quote(name)
+                );
+                diagnostics.push(
+                    Fault::new(INVALID_LYRIC_ORDER, &pointer, message)
+                        .with_related(first, "the first one is here"),
+                );
+            }
             // Syllables follow the written order of their notes; two at one
             // moment are refused by the reading check where both are sung.
-            if repeated || previous.is_some_and(|prior| at < prior) {
-                diagnostics.push(Diagnostic::error(
+            let before = previous.replace((at, pointer.clone()));
+            let before = before.filter(|(prior, _)| first.is_none() && at < *prior);
+            if let Some((_, before)) = before {
+                let error = Fault::new(
                     INVALID_LYRIC_ORDER,
                     &pointer,
-                    "A line requires syllables in time order at distinct note targets",
-                ));
+                    format!(
+                        "{} comes before the note of the previous syllable. The syllables of a line \
+                         are in the order of the music.",
+                        message::quote(name)
+                    ),
+                );
+                diagnostics.push(error.with_related(before, "the previous syllable"));
             }
-            previous = Some(at);
             let extender = extents.get(&path).and_then(|line| line.get(name)).copied();
             let end = extender.map_or(at, |end| RouteCut {
                 measure: end.measure,
                 offset: end.onset,
             });
-            let occupied = covered.entry(&head.voice.name).or_insert(at);
-            if repeated || *occupied > at {
-                diagnostics.push(Diagnostic::error(
+            let occupied = covered.entry(&head.voice.name);
+            let (occupied, holder) = occupied.or_insert_with(|| (at, pointer.clone()));
+            if first.is_none() && *occupied > at {
+                let error = Fault::new(
                     OVERLAPPING_LYRIC_SYLLABLES,
                     &pointer,
-                    "Two syllables cover the same note",
-                ));
+                    format!(
+                        "{} is still held by the extender of an earlier syllable of this line.",
+                        message::quote(name)
+                    ),
+                );
+                diagnostics.push(error.with_related(&*holder, "the earlier syllable"));
             }
-            *occupied = (*occupied).max(end);
+            if end > *occupied {
+                *occupied = end;
+                holder.clone_from(&pointer);
+            }
             syllables.push(Syllable {
                 passes: rounds.of(part, line_index, head),
                 head,
@@ -459,8 +491,8 @@ pub(super) fn check_passes(
     routes: &RouteModel,
     index: &Index,
     lines: &[Line<'_>],
-    out: &mut Findings<Diagnostic>,
-) -> Result<Vec<(String, usize, String)>> {
+    out: &mut Findings<Fault>,
+) -> Result<Vec<Warning>> {
     let mut notices = Findings::default();
     for line in lines {
         let mut warned = false;
@@ -500,7 +532,18 @@ pub(super) fn check_passes(
                 }
             }
             if !missing.is_empty() {
-                notices.push((row.pointer.clone(), at.measure, row.name.to_owned()));
+                let reached = passes.difference(&missing).copied().collect();
+                let message = message::passes_missing("This syllable is sung", passes, &reached);
+                let note = Related::new(&row.head.head.pointer, "the note of the syllable");
+                notices.push(Warning {
+                    code: LYRIC_TIMES_EXCEED_ROUTE,
+                    kind: "lyric_times_exceed_route",
+                    pointer: row.pointer.clone(),
+                    measure: at.measure,
+                    event: Some(row.name.to_owned()),
+                    message,
+                    related: vec![note],
+                });
                 warned = true;
             }
         }
@@ -533,7 +576,7 @@ pub(super) fn check_reading(
     clock: &VisitClock,
     lines: &[Line<'_>],
     fragments: &mut Fragments,
-    out: &mut Findings<Diagnostic>,
+    out: &mut Findings<Fault>,
 ) -> Result<()> {
     let printed = reading.switches.is_empty() && reading.content.is_empty();
     let mut charge = 0usize;
@@ -559,19 +602,21 @@ pub(super) fn check_reading(
                 }
                 charge += 1;
                 if charge > 4_194_304 {
-                    return Err(Diagnostic::error(
+                    return Err(Fault::new(
                         RESOURCE_LIMIT,
                         &line.path,
-                        "Selected lyric assignments exceed the reading budget",
+                        "The ways through this score have more syllables than this program can check.",
                     ));
                 }
                 if !reading.content.is_empty() && broken(routes, index, reading, row, occurrence) {
-                    out.push(Diagnostic::error(
+                    out.push(Fault::new(
                         LYRIC_EXTENSION_NOT_PLAYED,
-                        &child(&row.pointer, "extender"),
+                        child(&row.pointer, "extender"),
                         format!(
-                            "A choice silences a note of this extender and leaves later ones \
-                             on visit {occurrence}"
+                            "With one of the choices of the score, a note under this extender is not \
+                             played and a later one is, in {}. End the extender before the choice, \
+                             or after it.",
+                            index.describe(reading.route.visits[occurrence - 1].measure)
                         ),
                     ));
                 }
@@ -602,10 +647,11 @@ pub(super) fn check_reading(
             if printed {
                 fragments.insert((line_index, word, piece));
             } else if !fragments.contains(&(line_index, word, piece)) && reported.insert(word) {
-                out.push(Diagnostic::error(
+                out.push(Fault::new(
                     INCOMPLETE_CHOICE_WORD,
-                    &format!("{}/words/{word}/0", line.path),
-                    "A choice splits the word: the printed reading does not sing this part of it",
+                    format!("{}/words/{word}/0", line.path),
+                    "With one of the choices of the score only a part of this word is sung. A choice \
+                     must keep or leave out a whole word.",
                 ));
             }
         }
@@ -615,16 +661,23 @@ pub(super) fn check_reading(
         // conflict: two of one line, or two lines on one note.
         sung.sort_by_key(|row| (row.start, row.row.pointer.as_str()));
         for moment in sung.chunk_by(|a, b| a.start == b.start) {
-            let mut taken = (BTreeSet::new(), BTreeSet::new());
+            let mut lines = BTreeMap::new();
+            let mut heads = BTreeMap::new();
             for current in moment {
-                let free = taken.0.insert(current.line);
-                if !(taken.1.insert(current.head) && free) {
-                    out.push(Diagnostic::error(
-                        LYRIC_SLOT_CONFLICT,
-                        &current.row.pointer,
-                        "One line sings two syllables at once, or two lines sing the same note",
-                    ));
-                }
+                let pointer = current.row.pointer.as_str();
+                let same_line = lines.insert(current.line, pointer);
+                let same_head = heads.insert(current.head, pointer);
+                let (message, other) = match (same_line, same_head) {
+                    (Some(other), _) => ("This line sings two syllables at the same time.", other),
+                    (_, Some(other)) => (
+                        "Two lines of lyrics sing this note on the same pass. Give them other \
+                         \"times\", or another \"language\".",
+                        other,
+                    ),
+                    _ => continue,
+                };
+                let error = Fault::new(LYRIC_SLOT_CONFLICT, pointer, message);
+                out.push(error.with_related(other, "the other syllable"));
             }
         }
     }

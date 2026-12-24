@@ -314,8 +314,7 @@ impl Curve<'_> {
         let part = input
             .staff(staff)
             .and_then(|name| input.index().name(name))
-            .and_then(|entry| entry.pointer.strip_prefix("/music/parts/"))
-            .and_then(|path| path.split('/').next()?.parse().ok());
+            .and_then(|entry| entry.part);
         let mut anchors = [
             Some(self.first),
             (self.kind != IndicationKind::Tie).then_some(self.last),

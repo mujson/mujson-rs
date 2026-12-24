@@ -1,6 +1,6 @@
 use super::*;
 use crate::codes::*;
-use crate::{decode::Wire, schema::Document, Score};
+use crate::{decode::Wire, schema::Document, Diagnostic, Score};
 
 /// Find the complementary short bars in the written navigation before note
 /// records are available. An importer can then choose the bar alignment.
@@ -50,16 +50,20 @@ fn measure_reading(
     });
     if let Some(routes) = routes {
         value["music"]["routes"] = serde_json::to_value(routes)
-            .map_err(|error| Diagnostic::error(INVALID_JSON, "/music/routes", error.to_string()))?;
+            .map_err(|error| Fault::new(INVALID_JSON, "/music/routes", error.to_string()))?;
     }
     let mut ctx = Context::new(crate::input::Source::default());
-    Document::process(&mut value, "", &mut ctx)?;
-    ctx.check_references()?;
+    Document::process(&mut value, &Default::default(), &mut ctx)?;
+    ctx.check_references();
+    ctx.first_error()?;
     let mut document: Document = serde_json::from_value(value)
-        .map_err(|error| crate::decode::invalid("", error.to_string()))?;
-    crate::index::build_measures(&mut document.music.measures, &mut ctx)?;
-    crate::canonical::normalize_cuts(&mut document, &mut ctx)?;
-    let topology = topology::Topology::build(&document, &ctx.index)?;
+        .map_err(|error| crate::decode::invalid(&Default::default(), error.to_string()))?;
+    crate::index::build_measures(&mut document.music.measures, &mut ctx);
+    ctx.first_error()?;
+    crate::canonical::normalize_cuts(&mut document, &mut ctx);
+    ctx.first_error()?;
+    let topology = topology::Topology::build(&document, &ctx.index)
+        .map_err(|errors| errors.into_iter().next().expect("a reported error"))?;
     let mut route = topology.walk_with_passes(
         &ctx.index,
         &super::walk::Switches::default(),

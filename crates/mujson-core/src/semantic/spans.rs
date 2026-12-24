@@ -5,7 +5,7 @@ use crate::index::time;
 use crate::input::child;
 use crate::routes::RouteCut;
 use crate::scalar::{beam_levels, written_duration};
-use crate::{Diagnostic, Index, Rational, RecordKind, RouteModel};
+use crate::{message, Fault, Index, Rational, RecordKind, RouteModel};
 
 use crate::schema::{IndicationKind, LineType, Pedal, PedalKind, PedalStyle, Spans};
 use serde_json::Value;
@@ -16,12 +16,11 @@ fn path(kind: IndicationKind, i: usize) -> String {
     format!("/music/spans/{kind}/{i}")
 }
 
-pub(crate) fn written(document: &crate::Document, ctx: &mut Context<'_>) -> Result<Tremolos> {
+pub(crate) fn written(document: &crate::Document, ctx: &mut Context<'_>) -> Tremolos {
     let Some(spans) = &document.music.spans else {
-        return Ok(Tremolos::new());
+        return Tremolos::new();
     };
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    let index = &ctx.index;
     let hairpins = spans.hairpin.iter().flatten().map(|row| {
         (
             IndicationKind::Hairpin,
@@ -60,17 +59,23 @@ pub(crate) fn written(document: &crate::Document, ctx: &mut Context<'_>) -> Resu
         .chain(pedals.enumerate())
         .chain(octaves.enumerate())
     {
+        let index = &ctx.index;
+        let names = [from, to].map(message::quote);
         let from = RouteCut::from(index.cut(from).unwrap());
         let to = RouteCut::from(index.cut(to).unwrap());
         let at = path(kind, i);
         if from.joined(index) >= to.joined(index) {
-            return Err(Diagnostic::error(
-                code,
-                &at,
-                "The end must be later than the start",
-            ));
+            let noun = kind.noun();
+            let message = format!(
+                "This {noun} goes from {} to {}. Its end must be later than its start.",
+                names[0], names[1]
+            );
+            ctx.report(Fault::new(code, &at, message));
+            continue;
         }
-        crate::canonical::require_grace_at(ctx, after_graces, scope, from.into(), &at)?;
+        let grace = crate::canonical::require_grace_at(ctx, after_graces, scope, from.into(), &at);
+        ctx.attempt(grace);
+        let index = &ctx.index;
         if kind != IndicationKind::Hairpin {
             groups
                 .entry((kind, scope, pedal.map(|row| row.kind)))
@@ -78,25 +83,33 @@ pub(crate) fn written(document: &crate::Document, ctx: &mut Context<'_>) -> Resu
                 .push((from.joined(index), to.joined(index), i));
         }
         if let Some(pedal) = pedal {
-            pedal_changes(pedal, from, to, &at, index)?;
+            for error in pedal_changes(pedal, from, to, &at, index) {
+                ctx.report(error);
+            }
         }
     }
     for ((kind, _, _), mut intervals) in groups {
         intervals.sort_unstable();
         let mut end = RouteCut::default();
+        let mut last = 0;
         for (from, to, i) in intervals {
             if from < end {
-                ctx.diagnostics.push(Diagnostic::error(
+                let noun = kind.noun();
+                let error = Fault::new(
                     if kind == IndicationKind::Pedal {
                         OVERLAPPING_PEDAL_SPANS
                     } else {
                         OVERLAPPING_OCTAVE_LINES
                     },
-                    &path(kind, i),
-                    "State spans in the same scope cannot overlap",
-                ));
+                    path(kind, i),
+                    format!("This {noun} begins before another one at the same place has ended."),
+                );
+                ctx.diagnostics
+                    .push(error.with_related(path(kind, last), format!("overlaps this {noun}")));
             }
-            end = end.max(to);
+            if to > end {
+                (end, last) = (to, i);
+            }
         }
     }
     tremolos(spans, document, ctx)
@@ -108,28 +121,41 @@ fn pedal_changes(
     to: RouteCut,
     path: &str,
     index: &Index,
-) -> Result<()> {
+) -> Vec<Fault> {
     let (from, to) = (from.joined(index), to.joined(index));
-    let mut seen = BTreeSet::new();
+    let mut seen = BTreeMap::new();
+    let mut errors = Vec::new();
+    let changes = child(path, "changes");
     for (i, change) in row.changes.iter().flatten().enumerate() {
-        let path = child(&child(path, "changes"), i);
+        let path = child(&changes, i);
         if row.kind == PedalKind::Soft {
-            return Err(Diagnostic::error(
+            errors.push(Fault::new(
                 INVALID_SOFT_PEDAL_CHANGE,
                 &path,
-                "A soft pedal cannot have a change",
+                "A soft pedal has no changes. End this pedal, and begin another one.",
             ));
+            continue;
         }
         let at = RouteCut::from(index.cut(&change.at).unwrap()).joined(index);
-        if at <= from || at >= to || !seen.insert(at) {
-            return Err(Diagnostic::error(
-                INVALID_SPAN_SEGMENT,
-                &path,
-                "A pedal change requires a distinct cut strictly inside the span",
-            ));
+        let written = message::quote(&change.at);
+        if at <= from || at >= to {
+            let message = format!(
+                "The pedal change at {written} is not inside the pedal, which goes from {} to {}.",
+                message::quote(&row.from),
+                message::quote(&row.to)
+            );
+            errors.push(Fault::new(INVALID_SPAN_SEGMENT, &path, message));
+        } else if let Some(&first) = seen.get(&at) {
+            let message = format!("This is the second pedal change at {written}.");
+            errors.push(
+                Fault::new(INVALID_SPAN_SEGMENT, &path, message)
+                    .with_related(child(&changes, first), "the first one is here"),
+            );
+        } else {
+            seen.insert(at, i);
         }
     }
-    Ok(())
+    errors
 }
 
 pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut Context<'_>) {
@@ -157,7 +183,7 @@ pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut 
             })
         };
     }
-    for (kind, i, id, from, to) in endpoints!(glissando: Glissando)
+    for (kind, i, id, row_from, row_to) in endpoints!(glissando: Glissando)
         .chain(endpoints!(slide: Slide))
         .chain(endpoints!(hammer_on: HammerOn))
         .chain(endpoints!(pull_off: PullOff))
@@ -182,8 +208,8 @@ pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut 
                 (at, order, Some(head))
             }
         };
-        let (from, from_order, front) = endpoint(from);
-        let (to, to_order, back) = endpoint(to);
+        let (from, from_order, front) = endpoint(row_from);
+        let (to, to_order, back) = endpoint(row_to);
         let a = (RouteCut::from(from).joined(index), from_order);
         let b = (RouteCut::from(to).joined(index), to_order);
         let valid = match kind {
@@ -219,14 +245,34 @@ pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut 
             _ => a < b,
         };
         if !valid {
-            ctx.diagnostics.push(Diagnostic::error(
+            let noun = kind.noun();
+            let same_part = !matches!(kind, IndicationKind::Slur | IndicationKind::VoiceLeading)
+                || from.part == to.part;
+            let one_head = front.zip(back).is_some_and(|(a, b)| a.head.id == b.head.id);
+            let names = [row_from, row_to].map(message::quote);
+            let message = if one_head {
+                format!("This {noun} begins and ends at one note. It must join two different ones.")
+            } else if !same_part {
+                format!("This {noun} joins notes of two parts. Both must be in the same part.")
+            } else if kind == IndicationKind::Line && a.0 == b.0 {
+                format!(
+                    "This {noun} begins and ends at one place, {}. Only a wavy line may have no length.",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "This {noun} goes from {} to {}, and its end does not come after its start.",
+                    names[0], names[1]
+                )
+            };
+            ctx.diagnostics.push(Fault::new(
                 if kind == IndicationKind::Slur {
                     INVALID_SLUR
                 } else {
                     INVALID_NOTATION_SPAN
                 },
                 &at,
-                "Span endpoints violate their written or routed order",
+                message,
             ));
         }
     }
@@ -267,20 +313,27 @@ fn check_pedal_style(row: &Pedal, i: usize, style: PedalStyle, ctx: &mut Context
         && row.changes.as_ref().is_some_and(|rows| !rows.is_empty())
         && style == PedalStyle::DEFAULT
     {
-        ctx.diagnostics.push(Diagnostic::error(
+        ctx.diagnostics.push(Fault::new(
             INVALID_PEDAL_CHANGE_STYLE,
-            &path(IndicationKind::Pedal, i),
-            "A pedal with changes requires bracket or sign_bracket",
+            path(IndicationKind::Pedal, i),
+            format!(
+                "This pedal has changes, and they are printed only in a bracket. Its style is {}; \
+                 set \"pedal_style\", or \"style\" for this pedal, to {} or {}.",
+                message::quote(style.as_str()),
+                message::quote(PedalStyle::Bracket.as_str()),
+                message::quote(PedalStyle::SignBracket.as_str())
+            ),
         ));
     }
 }
 
-pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) -> Result<()> {
+pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) {
     let Some(spans) = &mut document.music.spans else {
-        return Ok(());
+        return;
     };
+    let mut errors = Vec::new();
     let index = &ctx.index;
-    let mut used = BTreeSet::new();
+    let mut used = BTreeMap::new();
     let mut swaps = Vec::new();
     let key = |head: Head<'_>| {
         let degree = head.head.pitch?.diatonic();
@@ -307,15 +360,23 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) -
         });
     for (kind, i, bottom_name, top_name) in directed.chain(blocked) {
         let at = path(kind, i);
-        let error = || {
-            Diagnostic::error(
-                INVALID_ARPEGGIO_TARGET,
-                &at,
-                "An arpeggio requires a distinct group of pitched heads in one Part and onset",
-            )
+        let noun = kind.noun();
+        let error = |message: String| Fault::new(INVALID_ARPEGGIO_TARGET, &at, message);
+        let pitched = |name: &str| {
+            let head = Head::named(index, name)?;
+            Some((head, key(head)?))
         };
-        let head = |name| Head::named(index, name).ok_or_else(error);
-        let (bottom, top) = (head(bottom_name)?, head(top_name)?);
+        let names = [bottom_name.as_str(), top_name.as_str()];
+        let ends = names.map(pitched);
+        let [Some((bottom, low)), Some((top, high))] = ends else {
+            let wrong = usize::from(ends[0].is_some());
+            errors.push(error(format!(
+                "{} is no pitched note. The ends of {} are pitched notes.",
+                message::quote(names[wrong]),
+                message::a(&noun)
+            )));
+            continue;
+        };
         let a = bottom.head.position;
         let b = top.head.position;
         if a.part != b.part
@@ -323,9 +384,15 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) -
             || a.side != b.side
             || bottom.head.grace_order != top.head.grace_order
         {
-            return Err(error());
+            errors.push(error(format!(
+                "{} and {} are not played together. The ends of {} are notes of one part that begin \
+                 at the same time.",
+                message::quote(names[0]),
+                message::quote(names[1]),
+                message::a(&noun)
+            )));
+            continue;
         }
-        let (low, high) = (key(bottom).ok_or_else(error)?, key(top).ok_or_else(error)?);
         let members = index.measures()[a.measure]
             .voices
             .iter()
@@ -348,11 +415,13 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) -
                     && head.head.grace_order == bottom.head.grace_order
                     && key(*head).is_some_and(|k| (low.min(high)..=low.max(high)).contains(&k))
             });
-        for head in members {
-            if !used.insert(head.head.pointer.as_str()) {
-                return Err(error());
-            }
+        let members: Vec<_> = members.map(|head| head.head.pointer.as_str()).collect();
+        if let Some(other) = members.iter().find_map(|member| used.get(member)) {
+            let message = format!("A note of this {noun} is already in another one.");
+            errors.push(error(message).with_related(other, "the other one"));
+            continue;
         }
+        used.extend(members.into_iter().map(|member| (member, at.clone())));
         // From the bottom up: lower staff first, then lower diatonic step;
         // heads at the same staff and step count upward in written order.
         if (low, Reverse(a)) < (high, Reverse(b)) {
@@ -361,9 +430,18 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) -
     }
     for (at, bottom, top) in swaps {
         std::mem::swap(bottom, top);
-        ctx.notice("equivalent_spelling", &at);
+        ctx.notice(
+            "equivalent_spelling",
+            &at,
+            format_args!(
+                "\"bottom\" is the upper note here and \"top\" the lower one. The canonical form \
+                 exchanges them."
+            ),
+        );
     }
-    Ok(())
+    for error in errors {
+        ctx.report(error);
+    }
 }
 
 /// A row of a span table that says the same as an earlier one.
@@ -433,86 +511,134 @@ pub(crate) struct StrokePattern {
 
 pub(crate) type Tremolos = BTreeMap<String, StrokePattern>;
 
-fn tremolos(spans: &Spans, document: &crate::Document, ctx: &Context<'_>) -> Result<Tremolos> {
+fn tremolos(spans: &Spans, document: &crate::Document, ctx: &mut Context<'_>) -> Tremolos {
     let mut patterns = BTreeMap::new();
-    let index = &ctx.index;
+    let mut owners = BTreeMap::new();
     for (i, row) in spans.tremolo.iter().flatten().enumerate() {
         let at = path(IndicationKind::Tremolo, i);
-        let invalid = || {
-            Diagnostic::error(
-            INVALID_MEASURED_TREMOLO, &at,
-            "Tremolo requires ordinary representative heads, matching adjacent members, and an exact subdivision",
-        )
-        };
-        let mut members = Vec::new();
-        for name in [Some(row.from.as_str()), row.to.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            let head = Head::named(index, name).ok_or_else(invalid)?;
-            if head.item.grace.is_some()
-                || head.item.representative != head.head.position.head
-                || head.item.heads.iter().any(|h| h.cue)
-                || patterns.contains_key(&head.item.pointer)
-            {
-                return Err(invalid());
-            }
-            members.push(head);
-        }
-        let from = members[0];
-        let written = |head: Head<'_>| {
-            let row = document
-                .rhythm_at(&head.item.pointer)
-                .expect("indexed tremolo");
-            (row.written_type().unwrap(), row.dots())
-        };
-        let (kind, dots) = written(from);
-        let mut length = from.item.duration;
-        if let Some(&to) = members.get(1) {
-            let end = RouteCut {
-                measure: from.cut().measure,
-                offset: from.item.end,
-            };
-            if from.head.kind != RecordKind::Note
-                || from.voice.name != to.voice.name
-                || end.joined(index) != to.cut().joined(index)
-                || from.item.enclosing_scale != to.item.enclosing_scale
-                || written(to) != (kind, dots)
-                || from.item.duration != to.item.duration
-            {
-                return Err(invalid());
-            }
-            length = time(length.checked_add(to.item.duration), &at)?;
-        }
-        let multiplier = 1 << (u32::from(row.slashes) + beam_levels(kind));
-        let count = time(
-            written_duration(kind, dots).checked_mul(Rational::new(multiplier, 1).unwrap()),
-            &at,
-        )?
-        .whole()
-        .filter(|n| (2..=262_144).contains(n))
-        .ok_or_else(invalid)? as u32;
-        let step = time(
-            length.checked_div(Rational::new(i64::from(count), 1).unwrap()),
-            &at,
-        )?;
-        let stride = members.len() as u32;
-        for (member, head) in members.into_iter().enumerate() {
-            if patterns
-                .insert(
-                    head.item.pointer.clone(),
-                    StrokePattern {
-                        step,
-                        count,
-                        member: member as u32,
-                        stride,
-                    },
-                )
-                .is_some()
-            {
-                return Err(invalid());
-            }
+        let strokes = strokes(row, &at, document, &ctx.index, &owners);
+        for (pointer, stroke) in ctx.attempt(strokes).into_iter().flatten() {
+            owners.insert(pointer.clone(), at.clone());
+            patterns.insert(pointer, stroke);
         }
     }
-    Ok(patterns)
+    patterns
+}
+
+/// The strokes of one tremolo, for each of its items. `owners` has the items of the others.
+fn strokes(
+    row: &crate::schema::Tremolo,
+    at: &str,
+    document: &crate::Document,
+    index: &Index,
+    owners: &BTreeMap<String, String>,
+) -> Result<Vec<(String, StrokePattern)>> {
+    let error = |message: String| Fault::new(INVALID_MEASURED_TREMOLO, at, message);
+    let mut members = Vec::<Head<'_>>::new();
+    for name in [Some(row.from.as_str()), row.to.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let shown = message::quote(name);
+        let Some(head) = Head::named(index, name) else {
+            return Err(error(format!("{shown} is not a note of a voice.")));
+        };
+        let item = head.item;
+        if item.grace.is_some() {
+            return Err(error(format!(
+                "{shown} is a grace note. A tremolo is on ordinary notes."
+            )));
+        }
+        if item.representative != head.head.position.head {
+            return Err(error(format!(
+                "{shown} is not the lowest note of its chord. A tremolo names a chord by its lowest \
+                 note."
+            )));
+        }
+        if item.heads.iter().any(|head| head.cue) {
+            return Err(error(format!(
+                "{shown} is a cue note, which cannot have a tremolo."
+            )));
+        }
+        if let Some(other) = owners.get(&item.pointer) {
+            return Err(error(format!("{shown} is already in another tremolo."))
+                .with_related(other, "the other tremolo"));
+        }
+        if members
+            .first()
+            .is_some_and(|first| first.item.pointer == item.pointer)
+        {
+            return Err(error(
+                "This tremolo begins and ends at one note or chord.".into(),
+            ));
+        }
+        members.push(head);
+    }
+    let from = members[0];
+    let written = |head: Head<'_>| {
+        let row = document
+            .rhythm_at(&head.item.pointer)
+            .expect("indexed tremolo");
+        (row.written_type().unwrap(), row.dots())
+    };
+    let (kind, dots) = written(from);
+    let mut length = from.item.duration;
+    if let Some(&to) = members.get(1) {
+        let end = RouteCut {
+            measure: from.cut().measure,
+            offset: from.item.end,
+        };
+        if from.head.kind != RecordKind::Note {
+            return Err(error(
+                "This tremolo begins at an unpitched note. One between two notes needs pitches."
+                    .into(),
+            ));
+        }
+        if from.voice.name != to.voice.name || end.joined(index) != to.cut().joined(index) {
+            return Err(error(format!(
+                "{} does not follow {} in the same voice. A tremolo is between two notes next to each \
+                 other.",
+                message::quote(row.to.as_deref().unwrap_or_default()),
+                message::quote(&row.from)
+            )));
+        }
+        if from.item.enclosing_scale != to.item.enclosing_scale
+            || written(to) != (kind, dots)
+            || from.item.duration != to.item.duration
+        {
+            return Err(error(
+                "The two notes of this tremolo have different lengths. They need the same value, dots \
+                 and tuplet."
+                    .into(),
+            ));
+        }
+        length = time(length.checked_add(to.item.duration), at)?;
+    }
+    let multiplier = 1 << (u32::from(row.slashes) + beam_levels(kind));
+    let count = time(
+        written_duration(kind, dots).checked_mul(Rational::new(multiplier, 1).unwrap()),
+        at,
+    )?;
+    let whole = count.whole().filter(|n| (2..=262_144).contains(n));
+    let count = whole.ok_or_else(|| {
+        error(format!(
+            "With {} this tremolo would have {count} strokes. It needs a whole number of at least 2.",
+            message::count(row.slashes.into(), "slash", "slashes")
+        ))
+    })? as u32;
+    let step = time(
+        length.checked_div(Rational::new(i64::from(count), 1).unwrap()),
+        at,
+    )?;
+    let stride = members.len() as u32;
+    let strokes = members.into_iter().enumerate().map(|(member, head)| {
+        let stroke = StrokePattern {
+            step,
+            count,
+            member: member as u32,
+            stride,
+        };
+        (head.item.pointer.clone(), stroke)
+    });
+    Ok(strokes.collect())
 }

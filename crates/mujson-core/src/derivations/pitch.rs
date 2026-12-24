@@ -293,6 +293,15 @@ fn signature_address(
     )
 }
 
+/// A pitch that may have no spelling in the format: its step and octave, and the alteration.
+fn written_shape(pitch: crate::Pitch) -> String {
+    let note = format!("{}{}", pitch.letter(), pitch.octave());
+    match pitch.alteration() {
+        0 => note,
+        by => format!("{note} altered by {by:+} semitones"),
+    }
+}
+
 pub(crate) fn check_written_pitches(
     music: &Music,
     index: &Index,
@@ -328,9 +337,14 @@ pub(crate) fn check_written_pitches(
                         continue;
                     }
                     if !pitch.written(&transpose).valid_written() {
-                        return Err(crate::Diagnostic::error(
-                            INVALID_PITCH_SPELLING, &format!("{}/note", head.pointer),
-                            format!("Transposed spelling exceeds the supported pitch range in measure {}", m + 1),
+                        return Err(crate::Fault::new(
+                            INVALID_PITCH_SPELLING, format!("{}/note", head.pointer),
+                            format!(
+                                "This pitch is written {} for the transposing part, and that is out of \
+                                 range or needs more than a double accidental, in {}.",
+                                written_shape(pitch.written(&transpose)),
+                                index.describe(m)
+                            ),
                         ));
                     }
                 }

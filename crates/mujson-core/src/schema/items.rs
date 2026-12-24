@@ -1,6 +1,6 @@
 use super::*;
 use crate::codes::*;
-use crate::input::child;
+use crate::message;
 use crate::scalar::{Auto, PitchKind, Rule::*, STAFF};
 use crate::DerivationRule as By;
 
@@ -26,6 +26,8 @@ pub enum Item {
 }
 
 impl Wire for Item {
+    const KINDS: Kinds = Kinds::NOTES;
+
     fn compact_len(&self) -> usize {
         match self {
             Self::Note(row) => row.compact_len(),
@@ -35,7 +37,7 @@ impl Wire for Item {
         }
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         let fields = decode::object(value, path)?;
         match (
             fields.contains_key("note"),
@@ -45,18 +47,18 @@ impl Wire for Item {
         ) {
             (true, false, false, false) => Note::process(value, path, ctx),
             (false, true, false, false) => {
-                if crate::order::singleton_chord(fields, path, ctx)? {
-                    Note::process(value, path, ctx)
+                if let Some(note) = crate::order::singleton_chord(fields, path, ctx)? {
+                    Note::process(value, &note, ctx)
                 } else {
                     Chord::process(value, path, ctx)
                 }
             }
             (false, false, true, false) => Tuplet::process(value, path, ctx),
             (false, false, false, true) => Space::process(value, path, ctx),
-            _ => Err(decode::invalid(
-                path,
-                "Expected exactly one of note, chord, tuplet and space",
-            )),
+            _ => {
+                const WORDS: &[&str] = &["note", "chord", "tuplet", "space"];
+                Err(decode::one_of(INVALID_JSON, fields, WORDS, "item", path))
+            }
         }
     }
 }
@@ -72,6 +74,8 @@ pub enum Grace {
 }
 
 impl Wire for Grace {
+    const KINDS: Kinds = Kinds::of(RecordKind::GraceNote);
+
     fn compact_len(&self) -> usize {
         match self {
             Self::Note(row) => row.compact_len(),
@@ -79,38 +83,50 @@ impl Wire for Grace {
         }
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         let fields = decode::object(value, path)?;
-        if fields
-            .get("note")
-            .and_then(Value::as_str)
-            .is_some_and(|note| crate::NoteKind::of(note) != crate::NoteKind::Pitched)
-            || fields.contains_key("cue")
-            || fields
-                .get("chord")
-                .and_then(Value::as_array)
-                .is_some_and(|heads| heads.iter().any(|head| head["cue"] == true))
-            || fields.contains_key("graces")
-            || fields.contains_key("tail_graces")
-            || fields.contains_key("times")
-            || fields.contains_key("of")
-            || fields.contains_key("space")
-            || fields.contains_key("tuplet")
+        let refused = |message| Err(crate::Fault::new(GRACE, path, message));
+        let note = fields.get("note").and_then(Value::as_str);
+        if let Some(note) =
+            note.filter(|note| crate::NoteKind::of(note) != crate::NoteKind::Pitched)
         {
-            return Err(crate::Diagnostic::error(
-                GRACE,
-                path,
-                "Unsupported field on a grace item",
+            return refused(format!(
+                "A grace note cannot be {}. It needs a pitch, such as \"C4\".",
+                message::quote(note)
+            ));
+        }
+        if fields
+            .get("chord")
+            .and_then(Value::as_array)
+            .is_some_and(|heads| heads.iter().any(|head| head["cue"] == true))
+        {
+            return refused("A grace chord cannot have cue heads.".into());
+        }
+        let not_here = [
+            "cue",
+            "graces",
+            "tail_graces",
+            "times",
+            "of",
+            "space",
+            "tuplet",
+        ];
+        if let Some(field) = not_here.iter().find(|&&field| fields.contains_key(field)) {
+            return refused(format!(
+                "A grace note cannot have {}. It is a note or a chord with a written value.",
+                message::quote(field)
             ));
         }
         let previous = std::mem::replace(&mut ctx.grace, true);
         let result = match (fields.contains_key("note"), fields.contains_key("chord")) {
             (true, false) => GraceNote::process(value, path, ctx),
             (false, true) => GraceChord::process(value, path, ctx),
-            _ => Err(crate::Diagnostic::error(
+            _ => Err(decode::one_of(
                 GRACE,
+                fields,
+                &["note", "chord"],
+                "grace note",
                 path,
-                "Expected a grace note or chord",
             )),
         };
         ctx.grace = previous;
@@ -320,33 +336,61 @@ impl Mark {
     }
 }
 
+/// The error of a word that is no mark. The marks are listed, and one of them is suggested, in a form
+/// that is accepted.
+fn unknown_mark(word: &str, path: &Path) -> crate::Fault {
+    let error = message::unknown_value(MARK, word, path);
+    let word = word.to_owned();
+    error.with_advice(move |_, search| {
+        let near = search.near(&word, MarkKind::WORDS.iter().copied());
+        let hint = near.first().and_then(|word| word.parse::<MarkKind>().ok());
+        let hint = hint.map_or_else(String::new, |kind| {
+            let form = match kind.required_detail() {
+                Some((_, example)) => example.into(),
+                None => message::quote(kind.as_str()),
+            };
+            format!(" Did you mean {form}?")
+        });
+        let bare = MarkKind::WORDS.iter().copied().filter(|word| {
+            word.parse::<MarkKind>()
+                .is_ok_and(|kind| kind.required_detail().is_none())
+        });
+        let bare: Vec<_> = bare.collect();
+        let list = message::choices(&bare, &word, search);
+        format!(" Allowed: {list}.{hint}")
+    })
+}
+
 impl Wire for Mark {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
-        let failure = || {
-            crate::Diagnostic::error(
-                MARK,
-                path,
-                "Expected a known mark and its applicable parameters",
-            )
-        };
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
+        let failure = |message| Err(crate::Fault::new(MARK, path, message));
         let (tag, args) = if let Some(bare) = value.as_str() {
-            if bare
-                .parse::<MarkKind>()
-                .is_ok_and(|kind| !kind.requires_detail())
-            {
-                return Ok(());
-            }
-            return Err(failure());
+            return match bare.parse::<MarkKind>() {
+                Ok(kind) => match kind.required_detail() {
+                    Some((what, example)) => failure(format!(
+                        "The mark {} needs {what}. For example, write {example}.",
+                        message::quote(bare)
+                    )),
+                    None => Ok(()),
+                },
+                Err(()) => Err(unknown_mark(bare, path)),
+            };
         } else {
             let fields = decode::object(value, path)?;
             if fields.len() != 1 {
-                return Err(failure());
+                return failure(format!(
+                    "This mark is an object with {}. It must have exactly one, the kind of the \
+                     mark, such as {{\"trill\": {{…}}}}.",
+                    message::count(fields.len(), "field", "fields")
+                ));
             }
             fields.iter_mut().next().unwrap()
         };
         let empty = args.as_object().is_some_and(serde_json::Map::is_empty);
-        let params = &child(path, tag.as_str());
-        let kind: MarkKind = tag.parse().map_err(|()| failure())?;
+        let Ok(kind) = tag.parse::<MarkKind>() else {
+            return Err(unknown_mark(tag, path));
+        };
+        let params = &path.field(kind.as_str());
         match kind {
             MarkKind::String => StringNumber::process(args, params, ctx)?,
             MarkKind::Fermata => Fermata::process(args, params, ctx)?,
@@ -360,11 +404,24 @@ impl Wire for Mark {
             | MarkKind::DelayedInvertedTurn => Turn::process(args, params, ctx)?,
             MarkKind::AccidentalMark => AccidentalMark::process(args, params, ctx)?,
             _ if empty => {}
-            _ => return Err(failure()),
+            _ => {
+                return failure(format!(
+                    "The mark {0} has no details. Write it as the string {0}.",
+                    message::quote(tag)
+                ));
+            }
         }
         if args.as_object().is_some_and(serde_json::Map::is_empty) {
             if empty {
-                ctx.notice("equivalent_spelling", path);
+                ctx.notice(
+                    "equivalent_spelling",
+                    path,
+                    format_args!(
+                        "The mark is written as an object without details. The canonical form \
+                         writes the string {}.",
+                        message::quote(tag)
+                    ),
+                );
             }
             *value = Value::String(tag.clone());
         }
@@ -444,7 +501,7 @@ pub struct MarkText(
 );
 
 impl Wire for MarkText {
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         String::process(value, path, ctx)?;
         Plain(false, INVALID_MARK_TEXT).apply(value, path, ctx)?;
         Ok(())

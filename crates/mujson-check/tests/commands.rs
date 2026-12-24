@@ -43,7 +43,8 @@ const SOURCE: &[u8] = br#"{
 #[test]
 fn reports_each_core_notice_in_json_and_human_output() {
     let input = Input::new("notices", SOURCE);
-    let expected = read(SOURCE).unwrap();
+    let mut expected = read(SOURCE).unwrap();
+    mujson_core::locate(SOURCE, &mut expected.notices);
     let output = input.call("check", &["--json"]);
     assert!(output.status.success());
     assert_eq!(
@@ -52,8 +53,11 @@ fn reports_each_core_notice_in_json_and_human_output() {
     );
     let output = input.call("check", &[]);
     let human = String::from_utf8(output.stdout).unwrap();
+    let file = input.0.display().to_string();
+    assert!(!expected.notices.is_empty());
     for row in expected.notices {
-        assert!(human.contains(&format!("{} {} {}", row.code, row.kind, row.pointer)));
+        assert!(row.location.is_some());
+        assert!(human.contains(&row.display(&file).to_string()));
     }
     assert_eq!(human.lines().last(), Some("not canonical"));
 }
@@ -228,4 +232,47 @@ fn prints_the_version_of_the_program_and_the_format() {
             )
         );
     }
+}
+
+/// The errors with their places, then their number.
+#[test]
+fn prints_every_error_with_its_line_and_column() {
+    let source = String::from_utf8_lossy(SOURCE)
+        .replace(
+            "\"voices\": []",
+            "\"voices\": [{\"id\": \"v\", \"staff\": \"s\"}]",
+        )
+        .replace("[{}]", "[{\"id\": \"v\"}]");
+    let input = Input::new("errors", source.as_bytes());
+    let output = input.call("check", &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let file = input.0.display();
+    let expected = format!(
+        "\
+error[DUPLICATE_ID]: The name \"v\" is already used by a staff. Give this voice another name, or leave its \"id\" out.
+  --> {file}:5:59 /music/parts/0/voices/0/id
+    first used here
+    --> {file}:5:34 /music/parts/0/staves/0/id
+
+1 error
+"
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
+fn says_how_many_errors_were_left_out() {
+    let measures = vec!["{\"tempo\": 60}"; mujson_core::MAX_ERRORS + 5].join(",");
+    let source = String::from_utf8_lossy(SOURCE)
+        .replace("\"measures\": [", &format!("\"measures\": [{measures},"));
+    let input = Input::new("many_errors", source.as_bytes());
+    let output = input.call("check", &[]).stdout;
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(
+        text.lines().last(),
+        Some("100 errors shown, 5 more left out")
+    );
+    let json = input.call("check", &["--json"]).stdout;
+    let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(json["omitted"], 5);
 }

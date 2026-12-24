@@ -220,17 +220,17 @@ impl WordsCandidate {
     }
 
     pub(super) fn optional_notice(&self) -> Diagnostic {
-        Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code: MUSICXML_OPTIONAL_MATERIAL_CANDIDATE,
-            severity: Severity::Info,
-            pointer: String::new(),
-            message: format!(
+        Diagnostic::new(
+            MUSICXML_OPTIONAL_MATERIAL_CANDIDATE,
+            Severity::Info,
+            "",
+            format!(
                 "Optional material candidate {:?} near a small or parenthesized note",
                 self.words
             ),
-            location: Some(self.source),
-        }
+        )
+        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+        .with_location(self.source)
     }
 
     fn location(&self) -> String {
@@ -335,14 +335,11 @@ pub(super) fn printed_candidates(
                 message.push_str(". End pending");
             }
         }
-        out.push(Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code,
-            severity: Severity::Info,
-            pointer: String::new(),
-            message,
-            location: Some(row.source),
-        });
+        out.push(
+            Diagnostic::new(code, Severity::Info, "", message)
+                .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+                .with_location(row.source),
+        );
     }
 }
 
@@ -400,17 +397,19 @@ pub(super) fn routed_ties(
         let Some(location) = origins.tie_location(gap.from, gap.to) else {
             continue;
         };
-        out.push(Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code,
-            severity: Severity::Info,
-            location: Some(location),
-            pointer: String::new(),
-            message: format!(
-                "Tie {} -> {}: {reason} (end {}, continuation {})",
-                gap.from, gap.to, gap.release, gap.continuation,
-            ),
-        });
+        out.push(
+            Diagnostic::new(
+                code,
+                Severity::Info,
+                "",
+                format!(
+                    "Tie {} -> {}: {reason} (end {}, continuation {})",
+                    gap.from, gap.to, gap.release, gap.continuation,
+                ),
+            )
+            .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+            .with_location(location),
+        );
     }
 }
 
@@ -444,13 +443,12 @@ pub(super) fn sparse_lyric_lines(
     for line in sparse {
         let count = line.measures.len();
         let syllable = &line.record.words[0].0[0];
-        out.push(Diagnostic {
-            origin: mujson_core::DiagnosticOrigin::MusicXml,
-            code: MUSICXML_SPARSE_LYRIC_LINE,
-            severity: Severity::Warning,
-            location: origins.location(&format!("{}/words/0/0", line.pointer), root),
-            pointer: line.pointer.clone(),
-            message: format!(
+        out.push(
+            Diagnostic::new(
+                MUSICXML_SPARSE_LYRIC_LINE,
+                Severity::Warning,
+                line.pointer.clone(),
+                format!(
                 "Lyric line {} has words in {count} measure{} (from note {}), the longest line of \
                  its language in {}, and makes measures {} to {} play {} times; check whether it \
                  is a verse",
@@ -462,7 +460,10 @@ pub(super) fn sparse_lyric_lines(
                 last + 1,
                 repeat.rounds,
             ),
-        });
+            )
+            .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+            .with_location(origins.location(&format!("{}/words/0/0", line.pointer), root)),
+        );
     }
 }
 
@@ -471,14 +472,13 @@ pub(super) fn measure_notice(
     code: &'static str,
     message: impl Into<String>,
 ) -> Diagnostic {
-    Diagnostic {
-        origin: mujson_core::DiagnosticOrigin::MusicXml,
+    Diagnostic::new(
         code,
-        severity: Severity::Info,
-        location: None,
-        pointer: format!("/music/measures/{index}"),
-        message: message.into(),
-    }
+        Severity::Info,
+        format!("/music/measures/{index}"),
+        message,
+    )
+    .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
 }
 
 pub(super) fn short_measures(score: &Score, out: &mut Vec<Diagnostic>) {
@@ -741,14 +741,8 @@ fn consequence(kind: &str) -> Option<&'static str> {
 }
 
 fn omission(code: &'static str, message: String) -> Diagnostic {
-    Diagnostic {
-        origin: mujson_core::DiagnosticOrigin::MusicXml,
-        code,
-        pointer: String::new(),
-        message,
-        severity: Severity::Info,
-        location: None,
-    }
+    Diagnostic::new(code, Severity::Info, "", message)
+        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
 }
 
 fn sound_qualifiers(node: Node<'_, '_>, omitted: &mut Omissions) {

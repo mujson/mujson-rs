@@ -2,7 +2,7 @@ use super::*;
 use crate::budget::Findings;
 use crate::schema::{Directions, Spans};
 use crate::Document;
-use crate::{input::child, ItemKind, RecordKind};
+use crate::{input::child, message, ItemKind, RecordKind};
 
 impl OssiaModel {
     pub(crate) fn validate(&self, document: &Document, route: &RouteModel, ctx: &mut Context<'_>) {
@@ -59,10 +59,11 @@ impl OssiaModel {
                             group
                         };
                         if head_group != existing {
-                            out.push(Diagnostic::error(
+                            out.push(Fault::new(
                                 UNSUPPORTED_OSSIA_CROSS_STAFF,
                                 &head.pointer,
-                                "A head cannot cross onto or out of an ossia staff",
+                                "This note crosses between an ossia staff and another one. The notes of an ossia stay \
+                                 on its staff.",
                             ));
                         }
                         if let Some((i, false)) = choice {
@@ -71,10 +72,11 @@ impl OssiaModel {
                                 .iter()
                                 .any(|staff| head.position.staff == Some(index.rank(&staff.host)))
                             {
-                                out.push(Diagnostic::error(
+                                out.push(Fault::new(
                                     UNSUPPORTED_OSSIA_CROSS_STAFF,
                                     &head.pointer,
-                                    "A main item cannot leave the hosts of its ossia choice",
+                                    "This voice can be replaced by an ossia here, and this note leaves the staves that \
+                                     the ossia replaces.",
                                 ));
                             }
                         } else if let Some(staff) =
@@ -87,8 +89,9 @@ impl OssiaModel {
                                         .iter()
                                         .any(|row| index.rank(&row.host) == staff)
                             }) {
-                                out.push(Diagnostic::error(UNSUPPORTED_OSSIA_CROSS_STAFF, &head.pointer,
-                                    "An unchosen voice cannot cross onto the host of an ossia choice"));
+                                out.push(Fault::new(UNSUPPORTED_OSSIA_CROSS_STAFF, &head.pointer,
+                                    "An ossia can replace the staff of this note here, and the voice of the note is not \
+                                     one that it replaces."));
                             }
                         }
                     }
@@ -101,11 +104,12 @@ impl OssiaModel {
                 if prior.pointer != group.pointer
                     && group.from.joined(index) < prior.to.joined(index)
                 {
-                    out.push(Diagnostic::error(
+                    let error = Fault::new(
                         OVERLAPPING_OSSIA_CHOICES,
                         &group.pointer,
-                        "Two ossia choices overlap on a host",
-                    ));
+                        "This ossia begins before another one for the same staff has ended.",
+                    );
+                    out.push(error.with_related(&prior.pointer, "overlaps this ossia"));
                 }
                 if prior.to < group.to {
                     *prior = group;
@@ -142,11 +146,13 @@ impl OssiaModel {
                             continue;
                         }
                         if group.main_voices.contains(&voice.name) && (a < start || b > end) {
-                            out.push(Diagnostic::error(
+                            let error = Fault::new(
                                 OSSIA_CHOICE_BOUNDARY_CROSSED,
                                 item.pointer.as_str(),
-                                "A main voice item crosses the choice boundary",
-                            ));
+                                "An ossia that can replace this voice begins or ends in the middle of \
+                                 this item.",
+                            );
+                            out.push(error.with_related(&group.pointer, "the ossia"));
                         }
                         if !item.heads.is_empty() {
                             // Only the range counts; the item is checked against each visit below.
@@ -161,7 +167,7 @@ impl OssiaModel {
             for reading in std::iter::once(route.printed())
                 .chain(route.alternative_routes().map(|(_, reading)| reading))
             {
-                for (i, visit) in reading.visits.iter().enumerate() {
+                for visit in &reading.visits {
                     if !(group.from.measure..=group.to.measure).contains(&visit.measure) {
                         continue;
                     }
@@ -186,10 +192,13 @@ impl OssiaModel {
                     let (rhs, right_split) = coverage(&other, a, b);
                     reached |= !rhs.is_empty();
                     if left_split || right_split || lhs != rhs {
-                        out.push(Diagnostic::error(
+                        out.push(Fault::new(
                             OSSIA_CHOICE_SLOT_MISMATCH,
                             &group.pointer,
-                            format!("Ossia coverage differs or crosses a cut in visit {}", i + 1),
+                            format!(
+                                "This ossia and the voices it replaces do not fill the same time in {}.",
+                                index.describe(visit.measure)
+                            ),
                         ));
                     }
                 }
@@ -200,19 +209,21 @@ impl OssiaModel {
         }
         self.validate_content(document, index, &mut out);
         for (measure, id, pointer) in unreached {
-            warning(
-                ctx,
-                OSSIA_CHOICE_UNREACHED,
-                "ossia_choice_unreached",
-                &pointer,
+            let notice = Warning {
+                code: OSSIA_CHOICE_UNREACHED,
+                kind: "ossia_choice_unreached",
+                pointer,
                 measure,
-                id,
-            );
+                event: id,
+                message: "The music never comes to this ossia, so it is never played.".into(),
+                related: Vec::new(),
+            };
+            notice.report(ctx);
         }
         ctx.diagnostics.append(out);
     }
 
-    fn validate_content(&self, document: &Document, index: &Index, out: &mut Findings<Diagnostic>) {
+    fn validate_content(&self, document: &Document, index: &Index, out: &mut Findings<Fault>) {
         let mut clefs = BTreeMap::<_, Vec<_>>::new();
         let music = &document.music;
         let scope_group = |scope: &str| {
@@ -246,20 +257,20 @@ impl OssiaModel {
                         clefs.entry(group).or_default().push(at);
                     }
                     if kind == crate::schema::ContextKind::Key || !self.contains(group, at, index) {
-                        out.push(Diagnostic::error(
+                        out.push(Fault::new(
                             UNSUPPORTED_OSSIA_CONTENT,
-                            &format!("{path}/context/{}/{i}", kind.table()),
-                            "Only clefs inside the ossia range are allowed",
+                            format!("{path}/context/{}/{i}", kind.table()),
+                            "An ossia staff can have clefs from its first note to its last, and nothing else here.",
                         ));
                     }
                 }
             }
             for (i, row) in bar.barlines.iter().flatten().enumerate() {
                 if row.scope.as_deref().and_then(scope_group).is_some() {
-                    out.push(Diagnostic::error(
+                    out.push(Fault::new(
                         UNSUPPORTED_OSSIA_CONTENT,
-                        &format!("{path}/barlines/{i}"),
-                        "Ossia staves cannot declare barlines",
+                        format!("{path}/barlines/{i}"),
+                        "An ossia staff has the barlines of its host and none of its own.",
                     ));
                 }
             }
@@ -276,17 +287,18 @@ impl OssiaModel {
                         || !self.contains(group, at, index)
                         || self.groups[group].kind != OssiaKind::Merge && row.times.is_some()
                     {
-                        out.push(Diagnostic::error(
+                        out.push(Fault::new(
                             UNSUPPORTED_OSSIA_CONTENT,
                             &pointer,
-                            "An ossia direction must be a local dynamic within the ossia range",
+                            "An ossia can have dynamics on one of its voices, from its first note to its last, and no \
+                             other directions.",
                         ));
                     }
                 } else if row.times.is_some() && self.voice_choice(scope, at, index).is_some() {
-                    out.push(Diagnostic::error(
+                    out.push(Fault::new(
                         OSSIA_TIMES_NOT_ALLOWED,
                         &pointer,
-                        "A choice's local dynamic cannot select rounds",
+                        "This voice can be replaced by an ossia here, so its dynamics cannot have \"times\".",
                     ));
                 }
             }
@@ -320,10 +332,10 @@ impl OssiaModel {
                     })
                 })
             {
-                out.push(Diagnostic::error(
+                out.push(Fault::new(
                     OSSIA_TIMES_NOT_ALLOWED,
                     &pointer,
-                    "A choice's local hairpin cannot select rounds",
+                    "This voice can be replaced by an ossia here, so its hairpins cannot have \"times\".",
                 ));
             }
             if let Some(i) = scoped.or(first).or(last) {
@@ -372,10 +384,14 @@ impl OssiaModel {
                     } else {
                         INVALID_OSSIA_SPAN
                     };
-                    out.push(Diagnostic::error(
+                    out.push(Fault::new(
                         code,
                         &pointer,
-                        "This span cannot connect or be scoped to an ossia here",
+                        format!(
+                            "This {} does not fit the ossia that it touches. It must lie within the \
+                             ossia, on one side of a choice.",
+                            kind.noun()
+                        ),
                     ));
                 }
             }
@@ -394,22 +410,38 @@ impl OssiaModel {
                 continue;
             };
             let changes = clefs.get(&group).map_or(&[][..], Vec::as_slice);
-            let invalid = if row.side == Some(crate::schema::OssiaSide::SameStaff) {
-                self.groups[group].kind != OssiaKind::Choice
-                    || !changes.is_empty()
-                    || row.print_clef.is_some()
+            let same_staff = row.side == Some(crate::schema::OssiaSide::SameStaff);
+            let message = if same_staff && self.groups[group].kind != OssiaKind::Choice {
+                format!(
+                    "Only an ossia of the kind \"choice\" can be printed on the staff of its host. This \
+                     one is {}.",
+                    message::quote(self.groups[group].kind.as_str())
+                )
+            } else if same_staff && !changes.is_empty() {
+                "This ossia is printed on the staff of its host and has clefs of its own. It cannot \
+                 have both."
+                    .into()
+            } else if same_staff
+                && (row.print_clef.is_some()
                     || row.print_key.is_some()
-                    || row.barline_link.is_some()
+                    || row.barline_link.is_some())
+            {
+                "This ossia is printed on the staff of its host and cannot have \"print_clef\", \
+                 \"print_key\" or \"barline_link\"."
+                    .into()
+            } else if !same_staff
+                && row.print_clef == Some(false)
+                && changes.contains(&self.groups[group].from)
+            {
+                "\"print_clef\" is false, and this ossia has a clef at its beginning.".into()
             } else {
-                row.print_clef == Some(false) && changes.contains(&self.groups[group].from)
+                continue;
             };
-            if invalid {
-                out.push(Diagnostic::error(
-                    INVALID_OSSIA_TARGET,
-                    &child("/appearance/ossia", i),
-                    "The ossia appearance conflicts with its clefs or kind",
-                ));
-            }
+            out.push(Fault::new(
+                INVALID_OSSIA_TARGET,
+                child("/appearance/ossia", i),
+                message,
+            ));
         }
         for (i, row) in document
             .appearance
@@ -421,16 +453,10 @@ impl OssiaModel {
                 continue;
             }
             let target = index.name(&row.of).unwrap();
-            let ordinal = target
-                .pointer
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
+            let ordinal = target.place.position().unwrap();
             let scope = match target.kind {
                 RecordKind::Dynamic => {
-                    let measure: usize = target.pointer.split('/').nth(3).unwrap().parse().unwrap();
+                    let measure = target.place.measure().unwrap();
                     let directions = music.measures[measure].directions.as_ref().unwrap();
                     directions.dynamic.as_ref().unwrap()[ordinal]
                         .scope
@@ -452,10 +478,10 @@ impl OssiaModel {
                 })
                 .is_some_and(|voice| voice.staff == row.staff);
             if !local {
-                out.push(Diagnostic::error(
+                out.push(Fault::new(
                     UNSUPPORTED_OSSIA_CONTENT,
-                    &child("/appearance/display_staff", i),
-                    "Only a local dynamic or hairpin may explicitly use an ossia staff",
+                    child("/appearance/display_staff", i),
+                    "Only a dynamic or hairpin of a voice on this ossia staff can be printed at it.",
                 ));
             }
         }

@@ -164,14 +164,16 @@ impl Claims {
                             "Required accidentals cannot be hidden in MusicXML",
                         ));
                     }
-                    notices.push(Diagnostic {
-                        origin: mujson_core::DiagnosticOrigin::MusicXml,
-                        code: IGNORED_HIDDEN_ACCIDENTAL,
-                        pointer: String::new(),
-                        location: Some(claim.location),
-                        severity: mujson_core::Severity::Info,
-                        message: "Ignored hidden non-required accidental".into(),
-                    });
+                    notices.push(
+                        Diagnostic::new(
+                            IGNORED_HIDDEN_ACCIDENTAL,
+                            mujson_core::Severity::Info,
+                            "",
+                            "Ignored hidden non-required accidental",
+                        )
+                        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+                        .with_location(claim.location),
+                    );
                 } else if !required
                     || claim.bracketed.is_some()
                     || claim.editorial

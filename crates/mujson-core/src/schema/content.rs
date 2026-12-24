@@ -325,7 +325,7 @@ impl Wire for LyricWord {
         self.0.compact_len()
     }
 
-    fn process(value: &mut Value, path: &str, ctx: &mut Context<'_>) -> Result<()> {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
         Vec::<Syllable>::process(value, path, ctx)?;
         Count(1, MAX, INVALID_LYRIC_WORD).apply(value, path, ctx)?;
         Ok(())

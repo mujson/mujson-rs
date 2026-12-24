@@ -53,10 +53,12 @@
 //!
 //! - [`ImportError`] (the `Err` case) lists the reasons the source was refused
 //!   (severity `Error`), followed by any source notices and review hints found
-//!   before the refusal. Source findings carry origin `music_xml` (or
-//!   `mxl` with the archive member) and a one-based line and column; findings
-//!   about the MuJSON document the importer built carry origin
-//!   `imported_mujson` and a JSON pointer into that document.
+//!   before the refusal. `pointer` always leads into the MuJSON document that the
+//!   importer made, or is empty; `location` is a one-based line and column in the
+//!   source that `origin` names, `music_xml` or `mxl` with the archive member. A
+//!   finding has both when both are known. One whose place in the source is not
+//!   known has origin `imported_mujson` and no location. Related places are the
+//!   same.
 //!   [`ImportError::code`] returns the first code, which decides the
 //!   command-line exit status.
 //! - [`Imported::source_notices`] are `Info` or `Warning` diagnostics about the
@@ -110,10 +112,23 @@ pub struct Imported {
 
 /// The reasons a source was refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ImportError {
     /// The refusal first (severity `Error`), followed by any source notices and
     /// review hints found before it.
     pub diagnostics: Vec<Diagnostic>,
+    /// The number of further errors of the made score that were left out, as in
+    /// [`mujson_core::Refusal::omitted`].
+    pub omitted: usize,
+}
+
+impl From<Diagnostic> for ImportError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self {
+            diagnostics: vec![diagnostic],
+            omitted: 0,
+        }
+    }
 }
 
 impl ImportError {
@@ -134,6 +149,7 @@ impl From<Refusal> for ImportError {
         }
         Self {
             diagnostics: refusal.diagnostics,
+            omitted: refusal.omitted,
         }
     }
 }

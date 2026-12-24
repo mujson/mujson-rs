@@ -7,8 +7,8 @@ pub use context::{fifths_key, OssiaClef, OssiaStaffContext, Transposition};
 
 use crate::budget::Findings;
 use crate::decode::{Context, Result};
-use crate::routes::{items, warning};
-use crate::{ChoiceKind, ChoicePoint, Diagnostic, Index, RouteCut, RouteModel, VoiceIndex};
+use crate::routes::{items, Warning};
+use crate::{message, ChoiceKind, ChoicePoint, Fault, Index, RouteCut, RouteModel, VoiceIndex};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +68,7 @@ impl OssiaModel {
     pub(crate) fn rebase_addresses(
         &mut self,
         document: &crate::Document,
-        original: &crate::input::OriginalPaths,
+        original: &crate::path::OriginalPaths,
     ) {
         let mut pointers = BTreeMap::new();
         for (part, row) in document.music.parts.iter().enumerate() {
@@ -137,15 +137,32 @@ impl OssiaModel {
                     .main_voices
                     .as_ref()
                     .map(|list| list.iter().map(String::as_str).collect::<BTreeSet<_>>());
-                if hosts.len() != staves.len()
-                    || explicit.as_ref().is_some_and(|names| {
-                        kind != OssiaKind::Choice
-                            || names.len() != group.main_voices.as_ref().unwrap().len()
-                            || !names.iter().all(|voice| candidate.contains(voice))
-                    })
+                let main = group.main_voices.as_deref().unwrap_or_default();
+                let foreign = main.iter().find(|name| !candidate.contains(&name.as_str()));
+                let message = if hosts.len() != staves.len() {
+                    Some("Two staves of this ossia have the same \"host\". Each needs one of its own.".into())
+                } else if explicit.is_some() && kind != OssiaKind::Choice {
+                    Some(format!(
+                        "\"main_voices\" are the voices that an ossia of the kind \"choice\" replaces, \
+                         and this one is {}.",
+                        message::quote(kind.as_str())
+                    ))
+                } else if explicit
+                    .as_ref()
+                    .is_some_and(|names| names.len() != main.len())
                 {
-                    return Err(Diagnostic::error(INVALID_OSSIA_TARGET, &pointer,
-                        "An ossia requires distinct ordinary hosts and replacement voices based on those hosts"));
+                    Some("\"main_voices\" of this ossia has a voice twice.".into())
+                } else {
+                    foreign.map(|name| {
+                        format!(
+                            "Voice {} is not on a host staff of this ossia. \"main_voices\" are voices \
+                             whose \"staff\" is one of the hosts.",
+                            message::quote(name)
+                        )
+                    })
+                };
+                if let Some(message) = message {
+                    return Err(Fault::new(INVALID_OSSIA_TARGET, &pointer, message));
                 }
                 let host_voices: Vec<_> = candidate.into_iter().map(str::to_owned).collect();
                 let (main_voices, host_voices) = if let Some(names) = explicit {
@@ -220,14 +237,18 @@ impl OssiaModel {
                     .flat_map(|bar| bar.context.iter())
                     .flat_map(|context| context.clef.iter().flatten())
                     .any(|clef| model.by_staff.get(&clef.staff) == Some(&i));
-                failures.push(Diagnostic::error(
+                failures.push(Fault::new(
                     if signature {
                         UNSUPPORTED_OSSIA_CONTENT
                     } else {
                         EMPTY_OSSIA_STAFF
                     },
                     &group.pointer,
-                    "An ossia without measured content cannot establish a staff range",
+                    if signature {
+                        "This ossia has a clef and no notes. Write what is played on its staves."
+                    } else {
+                        "This ossia is empty: no voice on its staves has a note or rest."
+                    },
                 ));
             }
         }
