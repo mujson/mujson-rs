@@ -29,10 +29,8 @@ const SOURCE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 fn main() {
     // The source writes no beams; derive them instead of importing it unbeamed.
-    let options = ImportOptions {
-        source_without_beams: SourceWithoutBeams::Derive,
-        ..ImportOptions::default()
-    };
+    let mut options = ImportOptions::default();
+    options.source_without_beams = SourceWithoutBeams::Derive;
     match import_musicxml_bytes_with_options(SOURCE.as_bytes(), options) {
         Ok(imported) => {
             for notice in &imported.source_notices {

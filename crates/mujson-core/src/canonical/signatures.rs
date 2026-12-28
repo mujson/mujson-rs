@@ -18,14 +18,23 @@ fn effective(rows: &Changes, owner: usize, at: WrittenPosition) -> Option<bool> 
 
 pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
     let mut clefs = Changes::new();
-    let mut transposes = Changes::new();
     let rows = &music.measures;
     let mut staves = BTreeMap::new();
+    // The staves without the five lines that a clef for pitches needs.
+    let mut other_lines = BTreeSet::new();
     for (part, row) in music.parts.iter().enumerate() {
         for (ordinal, staff) in row.staves.iter().enumerate() {
             if let Some(name) = staff.id.as_deref() {
                 let pointer = child(&child(&child("/music/parts", part), "staves"), ordinal);
                 staves.insert(ctx.index.rank(name), (ordinal, pointer));
+                if staff.lines.is_some_and(|lines| lines != 5) {
+                    other_lines.insert(name);
+                }
+            }
+        }
+        for staff in row.ossia.iter().flatten().flat_map(|ossia| &ossia.staves) {
+            if other_lines.contains(staff.host.as_str()) {
+                other_lines.extend(staff.id.as_deref());
             }
         }
     }
@@ -33,28 +42,22 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
         let Some(context) = &row.context else {
             continue;
         };
-        for clef in context.clef.iter().flatten() {
+        for (i, clef) in context.clef.iter().flatten().enumerate() {
             let at = ctx
                 .index
                 .local_position(measure, clef.at.as_deref(), ZERO)
                 .expect("checked context cut");
             let staff = ctx.index.rank(&clef.staff);
             let at = local::clef_position(at, clef.at.as_deref(), clef.after_graces);
-            clefs
-                .entry(staff)
-                .or_default()
-                .insert(at, clef.name == crate::schema::ClefKind::Percussion);
-        }
-        for transpose in context.transpose.iter().flatten() {
-            let at = ctx
-                .index
-                .local_position(measure, transpose.at.as_deref(), ZERO)
-                .expect("checked context cut");
-            let part = ctx.index.name(&transpose.part).unwrap().part.unwrap();
-            transposes
-                .entry(part)
-                .or_default()
-                .insert(at, transpose.transpose != "+P1");
+            let percussion = clef.name == crate::schema::ClefKind::Percussion;
+            if !percussion && other_lines.contains(clef.staff.as_str()) {
+                ctx.report(Fault::new(
+                    INVALID_CONTEXT,
+                    format!("/music/measures/{measure}/context/clef/{i}"),
+                    "A clef for pitches needs a staff of five lines, and this one has another number.",
+                ));
+            }
+            clefs.entry(staff).or_default().insert(at, percussion);
         }
         for (i, key) in context.key.iter().flatten().enumerate() {
             let Some(name) = key.scope.as_deref() else {
@@ -104,7 +107,7 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
             // The clefs of a tuplet with this error are part of it.
             let mut faulty = BTreeSet::new();
             for (&tuplet, items) in &members {
-                if let Some(message) = tuplet_scope(items, &clefs, &staves) {
+                if let Some(message) = tuplet_scope(items, &staves) {
                     let path = &voice.items[tuplet].pointer;
                     let error = Fault::new(UNSUPPORTED_TUPLET_SCOPE, path, message);
                     ctx.diagnostics.push(error);
@@ -115,15 +118,7 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
                 for head in &item.heads {
                     let at = head.position;
                     let staff = at.staff.unwrap();
-                    let unpitched = head.kind == RecordKind::Unpitched;
-                    if unpitched && effective(&transposes, at.part.unwrap(), at) == Some(true) {
-                        ctx.diagnostics.push(Fault::new(
-                            UNPITCHED_HAS_TRANSPOSE,
-                            item.pointer.as_str(),
-                            "This part is transposed here, and an unpitched note cannot be. End the transposition \
-                             before it.",
-                        ));
-                    }
+                    let unpitched = head.pitch.is_none();
                     if head.kind == RecordKind::Rest
                         || item.tuplets.iter().any(|tuplet| faulty.contains(tuplet))
                     {
@@ -160,7 +155,6 @@ pub(super) fn check(music: &Music, ctx: &mut Context<'_>) {
 /// Why the format does not support a tuplet on several staves.
 fn tuplet_scope(
     items: &[&ItemIndex],
-    clefs: &Changes,
     declarations: &BTreeMap<usize, (usize, String)>,
 ) -> Option<&'static str> {
     let staves: BTreeSet<_> = items
@@ -183,15 +177,13 @@ fn tuplet_scope(
     }
     for item in items {
         let first = item.heads[0].position.staff.unwrap();
-        if item.heads.iter().any(|head| {
-            let at = head.position;
-            at.staff != Some(first)
-                || head.kind == RecordKind::Unpitched
-                || effective(clefs, first, at) != Some(false)
-        }) {
+        if item
+            .heads
+            .iter()
+            .any(|head| head.position.staff != Some(first))
+        {
             return Some(
-                "This tuplet has notes on two staves. Each chord in it must be on one staff, and \
-                 both staves need clefs for pitches.",
+                "This tuplet has notes on two staves. Each chord in it must be on one staff.",
             );
         }
     }

@@ -10,7 +10,7 @@ SPEC = ROOT / "spec/spec"
 SCHEMA = ROOT / "crates/mujson-core/src/schema"
 JSON_SCHEMA = ROOT / "spec/schema/mujson.schema.json"
 DOCS = ["README.md", "core.md", "presentation.md", "canonical.md", "choices.md"]
-RULES = {"core.md": 18, "presentation.md": 43}
+RULES = {"core.md": 19, "presentation.md": 46}
 
 # The fields that the style groups of presentation.md ("Style groups") add to a
 # table, by the words of its column *Draws*.
@@ -122,9 +122,9 @@ def schema():
             )
         } | {field: EMPTY for field in re.findall(r"(\w+) \[default\]: [^;]*?\b(?:Empty|NamedRows)\b", match[2])}
     records.pop("$name", None)
-    for name, text in re.findall(r"labeled_span!\(\s*(\w+), \"(\w*)\"", source):
+    for name in re.findall(r"labeled_span!\(\s*(\w+)\s*\)", source):
         records[name] = {"id": "", "from": "", "to": "", "text": ""}
-        defaults[name] = {"text": text}
+        defaults[name] = {"text": ""}
     tables = re.search(r"appearance_tables! \{(.*?)\n\}", source, re.S)[1]
     records["Appearance"] = {"global": "Option<GlobalStyle>"} | {
         table: f"Option<Vec<{kind}>>" for table, kind in re.findall(r"(\w+): (\w+) \(", tables)
@@ -382,15 +382,27 @@ def check_rules(texts):
 IN_PROSE = {
     ("Head", "staff"): {"note_staff", "grace_staff"},
     ("GraceNote", "staff"): {"grace_staff"},
-    ("Measure", "text"): {"measure_number"},
     ("CountedEnding", "text"): set(),
-    ("OctaveLine", "text"): set(),
+    ("SpanStyle", "text"): set(),
     ("TupletStyle", "text"): set(),
     ("SpanStyle", "line_type"): set(),
     ("OrnamentAccidentalStyle", "placement"): {"mark_placement"},
+    # core 3.8
+    **{(record, field): {rule}
+       for record in ("Chord", "Dynamic", "FiguredBass", "Harmony", "Rehearsal", "Tempo", "TextDirection", "Hairpin", "OmissionHeads", "OmissionRange")
+       for field, rule in (("times", "pass_set_times"), ("of", "pass_set_of"))},
+    # presentation 2.1 and 2.2, and the row `event` of 3.1
+    **{("Font", field): set() for field in ("style", "weight", "size")},
+    **{(record, "alignment"): set() for record in ("DirectionStyle", "EndingStyle", "LyricStyle", "PartLabelStyle", "RouteSignStyle")},
+    **{(record, field): set()
+       for record in ("AccidentalStyle", "BeamStyle", "DotStyle", "HookStyle", "NoteheadStyle", "RestStyle", "SharedStemStyle", "StemStyle")
+       for field in ("color", "size")},
+    ("EventStyle", "size"): set(),
+    # the row `time_form` of 3.1
+    **{("TimeFormStyle", field): set() for field in ("alignment", "language", "color", "size")},
+    # presentation 2.4
+    **{(record, "smufl"): set() for record in ("AccidentalStyle", "ClefStyle", "MarkStyle", "NoteheadStyle", "OrnamentAccidentalStyle", "RouteSignStyle")},
 }
-# `times` and the `of` beside it choose what is played; `drop_derived` never leaves them out, so they have no mark.
-UNMARKED = {"times", "of"}
 
 
 def check_supplied(texts, records, rules):
@@ -406,7 +418,9 @@ def check_supplied(texts, records, rules):
     stated = {}
     for _, record, fields, kind, named in presence(texts, records):
         if kind and "Relative default" in kind:
-            stated |= {(record, field): named & rules.keys() for field in fields if field not in UNMARKED}
+            # `times`, `of`: each field of the row has its own rule.
+            own = len(fields) > 1 and len(named) == len(fields)
+            stated |= {(record, field): {rule for rule in named & rules.keys() if not own or rule.endswith(field)} for field in fields}
     lines = texts["presentation.md"].split("\n")
     for row in lines[lines.index("<!-- rules -->") :]:
         if not row.startswith("| `"):

@@ -1,8 +1,8 @@
 use super::*;
 use crate::budget::Findings;
 use crate::codes::*;
-use crate::semantic::lyrics;
-use crate::{input::child, message, ItemIndex, VoiceIndex};
+use crate::semantic::{lyrics, Head};
+use crate::{input::child, message, GraceAttachment, ItemIndex, VoiceIndex};
 
 impl RouteModel {
     pub(super) fn check_times(
@@ -69,11 +69,23 @@ impl RouteModel {
                     related: Vec::new(),
                 });
             }
+            let reaches = |visit: &Visit| {
+                let tail = |grace: &ItemIndex| matches!(grace.grace, Some(GraceAttachment::After(host)) if std::ptr::eq(&voice.items[host], item));
+                visit.reaches(at, true)
+                    || visit.from < item.end && item.end <= visit.to && voice.items.iter().any(tail)
+            };
+            let limited = self
+                .readings()
+                .flat_map(|reading| reading.visits_to(measure))
+                .filter(|visit| reaches(visit))
+                .filter_map(|visit| visit.printed_pass(owner))
+                .any(|pass| !selected.contains(&pass));
             self.item_passes.insert(
                 item.pointer.clone(),
                 super::readings::ItemPasses {
                     owner,
                     times: selected,
+                    limited,
                 },
             );
         }
@@ -235,6 +247,64 @@ impl RouteModel {
         }
         ctx.diagnostics.append(diagnostics);
         Ok(())
+    }
+
+    /// The records whose `times` hold every pass on which some reading reaches them and no other,
+    /// and so leave nothing out in any reading.
+    pub(crate) fn idle_times(&self, document: &crate::Document, index: &Index) -> BTreeSet<String> {
+        let mut idle = BTreeSet::new();
+        for (measure, _, item) in items(index) {
+            let at = RouteCut {
+                measure,
+                offset: item.onset,
+            };
+            if self.item_passes.get(&item.pointer).is_some_and(|passes| {
+                !passes.limited && self.reachable_passes(at, passes.owner, true) == passes.times
+            }) {
+                idle.insert(item.pointer.clone());
+            }
+        }
+        let mut anchored = |path, times: Option<&[u32]>, of, at| {
+            let reached = self.reachable_passes(at, self.owner_of(of, at, index), false);
+            if times.is_some_and(|times| reached == times.iter().copied().collect()) {
+                idle.insert(path);
+            }
+        };
+        for (measure, bar) in document.music.measures.iter().enumerate() {
+            let rows = bar.directions.iter();
+            for row in rows.flat_map(crate::schema::Directions::records) {
+                let at = index.cut_in_measure(measure, row.at);
+                let list = format!("/music/measures/{measure}/directions/{}", row.kind);
+                anchored(child(&list, row.row), row.times, row.of, at);
+            }
+        }
+        let hairpins = document.music.spans.iter();
+        for (i, row) in hairpins
+            .flat_map(|spans| spans.hairpin.iter().flatten())
+            .enumerate()
+        {
+            let at = index.cut(&row.from).expect("a checked cut").into();
+            let path = child("/music/spans/hairpin", i);
+            anchored(path, row.times.as_deref(), row.of.as_ref(), at);
+        }
+        for (i, omission) in self.omissions.iter().enumerate() {
+            let reached =
+                self.reachable_passes(omission.from.incoming(index), omission.repeat, true);
+            // It counts its passes at its start, which a jump into the middle does not reach.
+            let active = |reading: &Reading| {
+                omission.heads.iter().all(|&head| {
+                    let at = Head::indexed(index, head).cut();
+                    let mut visits = reading.occurrences_to(at.measure);
+                    visits.all(|(visit, reached)| {
+                        !reached.reaches(at, true) || reading.omission_visits[i].contains(&visit)
+                    })
+                })
+            };
+            if omission.times.as_ref() == Some(&reached) && self.readings().all(active) {
+                idle.insert(omission.pointer.clone());
+            }
+        }
+        idle
     }
 
     /// The route of every combination of route choices, the printed one

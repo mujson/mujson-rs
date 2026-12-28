@@ -34,13 +34,12 @@ mujson-check --version
 | `format FILE` | Check FILE and write its canonical form to stdout. |
 | `format FILE -o OUT` | Write the canonical form to OUT, replacing it atomically. |
 | `format FILE --in-place` | Replace FILE with its canonical form, atomically. |
-| `format FILE --drop-derived` | Leave out every written value that the rules give anyway, such as an ordinary stem direction, and report on stderr how many. Combines with `-o` and `--in-place`. |
+| `format FILE --drop-derived` | Leave out every written value that holds without being written, such as an ordinary stem direction, and report on stderr how many. Combines with `-o` and `--in-place`. |
 
 With `--drop-derived` the value of every field and the result of every rule stay
-the same, and so does every reading of the score; a value that another one
-depends on is kept, and so is every name. The option also leaves alone every list
-of passes (`times`) and the `of` beside it, since they choose what is played.
-Afterwards the values follow the rules again when the notes are edited. In a file that declares `unspecified` the rules
+the same, and so does every reading of the score; every name stays. A list of
+passes (`times`) goes only when it leaves nothing out in any reading. Afterwards
+the values follow the rules again when the notes are edited. In a file that declares `unspecified` the rules
 are not fixed, so nothing is left out; the reason goes to stderr and the
 canonical form is written as usual.
 
@@ -48,7 +47,7 @@ canonical form is written as usual.
 derivation rules (other than `standard/1` or `unspecified`); their findings go
 to stderr. `mujson-check --help` prints the same summary, and `--version` (or
 `-V`) the version of the program and of the format, such as
-`mujson-check 0.2.0 (MuJSON format version 0)`.
+`mujson-check 0.3.0 (MuJSON format version 0)`.
 
 ### Exit status
 
@@ -139,17 +138,17 @@ A refused file:
 
 ```console
 $ mujson-check check refused.mujson
-error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a note, a grace note or a rest.
   --> refused.mujson:9:33 /music/spans/slur/0/from
 
-error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a note, a grace note or a rest.
   --> refused.mujson:9:45 /music/spans/slur/0/to
 
 2 errors
 $ echo $?
 2
 $ mujson-check check refused.mujson --json
-{"diagnostics":[{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/from","message":"No record has the name \"n1\". \"from\" must name a pitched note or a grace note.","origin":{"kind":"mujson"},"location":[9,33]},{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/to","message":"No record has the name \"n2\". \"to\" must name a pitched note or a grace note.","origin":{"kind":"mujson"},"location":[9,45]}],"notices":[]}
+{"diagnostics":[{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/from","message":"No record has the name \"n1\". \"from\" must name a note, a grace note or a rest.","origin":{"kind":"mujson"},"location":[9,33]},{"code":"INVALID_ANCHOR_EVENT","severity":"error","pointer":"/music/spans/slur/0/to","message":"No record has the name \"n2\". \"to\" must name a note, a grace note or a rest.","origin":{"kind":"mujson"},"location":[9,45]}],"notices":[]}
 ```
 
 A file that is not complete JSON (it contains only `{"format_version": 0,`),

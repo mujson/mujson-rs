@@ -84,6 +84,8 @@ pub(super) struct ContextTimeline {
     keys: Changes<Vec<String>>,
     transpose: Changes<Transposition>,
     parts: BTreeMap<String, String>,
+    /// The ordinary staves that are tablatures, which have no written key.
+    tablatures: BTreeSet<String>,
 }
 
 impl ContextTimeline {
@@ -92,8 +94,12 @@ impl ContextTimeline {
         for part in &music.parts {
             let name = part.id.as_deref().unwrap_or_default();
             for staff in &part.staves {
-                if let Some(staff) = staff.id.as_deref() {
-                    context.parts.insert(staff.into(), name.into());
+                let Some(id) = staff.id.as_deref() else {
+                    continue;
+                };
+                context.parts.insert(id.into(), name.into());
+                if staff.tablature.is_some() {
+                    context.tablatures.insert(id.into());
                 }
             }
         }
@@ -211,7 +217,9 @@ impl OssiaModel {
         }
         let mut staves = BTreeMap::<_, Vec<_>>::new();
         for (staff, part) in &self.context.parts {
-            if self.context.transpose.contains_key(part.as_str()) {
+            if self.context.transpose.contains_key(part.as_str())
+                && !self.context.tablatures.contains(staff)
+            {
                 staves
                     .entry(part.as_str())
                     .or_default()
@@ -328,17 +336,17 @@ impl OssiaModel {
             .or_else(|| last(&self.context.clefs, host, at))
             .map(|(_, clef)| clef.clone());
         let transposition = self.transposition_at(part, at);
-        let key = if clef
+        let percussion = clef
             .as_ref()
-            .is_some_and(|clef| clef.name == crate::schema::ClefKind::Percussion)
-        {
+            .is_some_and(|clef| clef.name == crate::schema::ClefKind::Percussion);
+        let key = if percussion || self.context.tablatures.contains(host) {
             None
         } else {
             self.written_key_at(host, part, at, &transposition)
                 .ok()
                 .flatten()
         };
-        let meter = &index.measures()[at.measure].meter;
+        let meter = index.measures()[at.measure].meter_on(index.rank(host));
         OssiaStaffContext {
             clef,
             key,

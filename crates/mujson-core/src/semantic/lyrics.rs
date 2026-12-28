@@ -362,7 +362,7 @@ pub(crate) fn extents(
     records
 }
 
-/// Whether the head is pitched and not a silent cue head.
+/// Whether the head is a note and not a silent cue head.
 fn sounding(head: &crate::HeadIndex) -> bool {
     head.kind == RecordKind::Note && !head.cue
 }
@@ -754,5 +754,5 @@ fn sung_head<'a>(
         .iter()
         .map(|head| Head { head, ..anchor })
         .filter(|&head| sounding(head.head) && head.selected(reading, occurrence))
-        .min_by_key(|head| head.head.pitch)
+        .min_by_key(|head| head.head.level)
 }

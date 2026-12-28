@@ -40,10 +40,9 @@ commands:
     --in-place      Replace FILE atomically.
     --drop-derived  Leave out also the written values that the rules give anyway, such
                     as an ordinary stem direction; their number goes to stderr. The
-                    effective values of the score stay the same. The option leaves
-                    alone every list of passes (`times`) and the `of` beside it. A
-                    file that declares `unspecified` keeps all these values, since
-                    nothing fixes the rules.
+                    effective values of the score stay the same. A file that
+                    declares `unspecified` keeps all these values, since nothing
+                    fixes the rules.
 
   -h, --help        Print this text.
   -V, --version     Print the version of the program and of the format.

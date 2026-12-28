@@ -54,13 +54,22 @@ fn groups(
     let music = &score.document().music;
     let parts: Vec<_> = selected.iter().map(|&i| &music.parts[i]).collect();
     let part_ids: BTreeSet<_> = parts.iter().filter_map(|row| row.id.as_deref()).collect();
+    // A tablature that shows another staff has no rests and counts with that staff.
     let mut regular_count = 0;
     let mut staves = BTreeMap::new();
+    let mut shows = Vec::new();
     for staff in parts.iter().flat_map(|part| &part.staves) {
-        if let Some(name) = staff.id.as_deref() {
-            staves.insert(name, regular_count);
+        let name = staff.id.as_deref();
+        let tablature = staff.tablature.as_ref();
+        if let Some(shown) = tablature.and_then(|tablature| tablature.shows.as_deref()) {
+            shows.extend(name.map(|name| (name, shown)));
+            continue;
         }
+        staves.extend(name.map(|name| (name, regular_count)));
         regular_count += 1;
+    }
+    for (name, shown) in shows {
+        staves.insert(name, staves[shown]);
     }
     let mut next_staff = regular_count;
     let mut starts = vec![0; music.measures.len() + 1];
@@ -203,6 +212,14 @@ fn groups(
                 .filter(|row| applies(row.scope.as_deref()))
             {
                 context(key.at.as_deref(), false);
+            }
+            if rows
+                .time
+                .iter()
+                .flatten()
+                .any(|row| applies(Some(&row.scope)))
+            {
+                context(None, false);
             }
             for at in rows
                 .transpose

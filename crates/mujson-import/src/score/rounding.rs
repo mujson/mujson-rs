@@ -1,337 +1,241 @@
-//! A complete printed tuplet can prove a finer clock than XML's tick grid.
+//! Exact times for a measure whose tick grid is too coarse for its written values.
+//!
+//! MusicXML counts durations in whole divisions, so a writer rounds the members of a tuplet that
+//! its divisions cannot hold. The written value and the ratio of such a note say its exact
+//! duration. Every movement of the cursor is then read so that it ends where the exact time
+//! already has an onset or an end.
 use super::*;
 use mujson_core::written_value_duration;
 
-struct Member<'a, 'i> {
+struct Timed<'a, 'i> {
     node: Xml<'a, 'i>,
-    duration: Rational,
-    ideal: Rational,
-    scale: Rational,
-    normal_span: Rational,
-    voice: Option<&'a str>,
+    raw: Rational,
+    exact: Rational,
 }
 
-fn member<'a, 'i>(node: Xml<'a, 'i>, divisions: u32) -> Option<Member<'a, 'i>> {
-    let modification = child(node, "time-modification")?;
+pub(super) fn raw_duration(node: Xml<'_, '_>, divisions: u32) -> Option<Rational> {
+    let least = i64::from(node.has_tag_name("note"));
+    let ticks = value(node, "duration")?
+        .parse::<i64>()
+        .ok()
+        .filter(|&value| value >= least)?;
+    Rational::new(ticks, divisions).ok()
+}
+
+/// The duration that the written value, the dots and the time modification give.
+pub(super) fn written_duration(node: Xml<'_, '_>) -> Option<Rational> {
+    let written = written_value_duration(
+        rhythm::written_type(value(node, "type")?)?,
+        children(node, "dot").count().try_into().ok()?,
+    )?;
+    let Some(modification) = child(node, "time-modification") else {
+        return Some(written);
+    };
     let slot = |name| {
         value(modification, name)?
             .parse::<u32>()
             .ok()
             .filter(|n| (1..=64).contains(n))
     };
-    let actual = slot("actual-notes")?;
-    let normal = slot("normal-notes")?;
-    let scale = Rational::new(i64::from(normal), actual).ok()?;
-    let written = rhythm::written_type(value(node, "type")?)?;
-    let dots = children(node, "dot").count().try_into().ok()?;
-    let written = written_value_duration(written, dots)?;
-    let normal_unit = match value(modification, "normal-type") {
-        Some(kind) => written_value_duration(
-            rhythm::written_type(kind)?,
-            children(modification, "normal-dot")
-                .count()
-                .try_into()
-                .ok()?,
-        )?,
-        None => written,
+    let scale = Rational::new(i64::from(slot("normal-notes")?), slot("actual-notes")?).ok()?;
+    written.checked_mul(scale).ok()
+}
+
+fn timed<'a, 'i>(node: Xml<'a, 'i>, divisions: u32) -> Option<Timed<'a, 'i>> {
+    let raw = raw_duration(node, divisions)?;
+    let rounded = |exact: &Rational| {
+        let ticks = Rational::new(i64::from(divisions), 1).and_then(|n| exact.checked_mul(n));
+        ticks.is_ok_and(|ticks| ticks.whole().is_none()) && near(raw, *exact, divisions, 1)
     };
-    let duration = raw_duration(node, divisions)?;
-    let ideal = written.checked_mul(scale).ok()?;
-    let difference = duration.checked_sub(ideal).ok()?;
-    let ticks = difference
-        .checked_mul(Rational::new(i64::from(divisions), 1).ok()?)
-        .ok()?;
-    if ticks <= Rational::new(-1, 1).ok()? || ticks >= Rational::ONE {
-        return None;
-    }
-    Some(Member {
+    Some(Timed {
         node,
-        duration,
-        ideal,
-        scale,
-        normal_span: normal_unit
-            .checked_mul(Rational::new(i64::from(normal), 1).ok()?)
-            .ok()?,
-        voice: value(node, "voice"),
+        raw,
+        exact: written_duration(node).filter(rounded).unwrap_or(raw),
     })
 }
 
-fn raw_duration(node: Xml<'_, '_>, divisions: u32) -> Option<Rational> {
-    let ticks = value(node, "duration")?
-        .parse::<i64>()
-        .ok()
-        .filter(|&value| value > 0)?;
-    Rational::new(ticks, divisions).ok()
+/// Whether two times are less than so many ticks apart.
+pub(super) fn near(a: Rational, b: Rational, divisions: u32, ticks: i64) -> bool {
+    let apart = a.max(b).checked_sub(a.min(b));
+    apart
+        .and_then(|apart| Ok(apart < Rational::new(ticks, divisions)?))
+        .unwrap_or(false)
 }
 
-fn signs<'a, 'i>(node: Xml<'a, 'i>, kind: &'static str) -> impl Iterator<Item = Xml<'a, 'i>> {
+fn tuplet_signs(node: Xml<'_, '_>, kind: &str) -> usize {
     children(node, "notations")
         .flat_map(|group| children(group, "tuplet"))
-        .filter(move |sign| sign.attribute("type") == Some(kind))
+        .filter(|sign| sign.attribute("type") == Some(kind))
+        .count()
 }
 
-/// Return source-duration substitutions only when the group has a unique
-/// printed extent and its end meets the following source grid exactly.
+/// Returns the exact durations of the notes and cursor movements of a measure whose divisions
+/// cannot hold them, by source offset. A movement forward by a backup, or the reverse, is
+/// negative. Without a single reading of all movements the measure is left as it is written.
 pub(super) fn prove(
     measure: Xml<'_, '_>,
     divisions: u32,
     nominal: Option<Rational>,
     notices: &mut Vec<Diagnostic>,
 ) -> BTreeMap<usize, Rational> {
-    if !children(measure, "note").any(|row| child(row, "time-modification").is_some()) {
-        return BTreeMap::new();
-    }
-    let mut rows = Vec::new();
-    let mut cursor = Rational::ZERO;
-    let mut divisions = divisions;
-    for node in elements(measure) {
-        if node.has_tag_name("attributes") {
-            divisions = value(node, "divisions")
-                .and_then(|raw| raw.parse().ok())
-                .unwrap_or(divisions);
-        }
-        rows.push((node, cursor, divisions));
-        if matches!(node.tag_name().name(), "backup" | "forward")
-            || node.has_tag_name("note")
-                && child(node, "grace").is_none()
-                && child(node, "chord").is_none()
-        {
-            let Some(duration) = raw_duration(node, divisions) else {
-                return BTreeMap::new();
-            };
-            let next = if node.has_tag_name("backup") {
-                cursor.checked_sub(duration)
-            } else {
-                cursor.checked_add(duration)
-            };
-            let Ok(next) = next else {
-                return BTreeMap::new();
-            };
-            cursor = next;
-        }
-    }
-    let mut edits = BTreeMap::new();
-    let mut index = 0;
-    while index < rows.len() {
-        if let Some((end, proven)) = prove_group(&rows, index, cursor, nominal) {
-            notices.push(xml::notice(rows[index].0, SOURCE_REPAIRED,
-                "A complete printed tuplet and its boundary prove exact timing within one tick per member"));
-            edits.extend(proven);
-            index = end;
-        } else {
-            index += 1;
-        }
+    let mut first = None;
+    let edits = exact_times(measure, divisions, nominal, &mut first).unwrap_or_default();
+    if let Some(first) = first.filter(|_| !edits.is_empty()) {
+        notices.push(xml::notice(
+            first,
+            SOURCE_REPAIRED,
+            "The divisions cannot hold the durations of this measure exactly; its written \
+             values and tuplets give the exact times",
+        ));
     }
     edits
 }
 
-type Rows<'a, 'i> = [(Xml<'a, 'i>, Rational, u32)];
-type Edits = Vec<(usize, Rational)>;
-
-fn prove_group(
-    rows: &Rows<'_, '_>,
-    index: usize,
-    final_cut: Rational,
+fn exact_times<'a, 'i>(
+    measure: Xml<'a, 'i>,
+    mut divisions: u32,
     nominal: Option<Rational>,
-) -> Option<(usize, Edits)> {
-    let (begin, start, divisions) = rows[index];
-    if !begin.has_tag_name("note")
-        || child(begin, "chord").is_some()
-        || child(begin, "grace").is_some()
-    {
+    first: &mut Option<Xml<'a, 'i>>,
+) -> Option<BTreeMap<usize, Rational>> {
+    if !children(measure, "note").any(|row| child(row, "time-modification").is_some()) {
         return None;
     }
-    let mut opening = signs(begin, "start");
-    let sign = opening.next().filter(|_| opening.next().is_none())?;
-    if child(sign, "tuplet-actual").is_some() || child(sign, "tuplet-normal").is_some() {
-        return None;
-    }
-    let number = sign.attribute("number").unwrap_or("1");
-    let first = member(begin, divisions)?;
-    let mut edits = Vec::new();
-    let mut ideal_end = start;
-    let mut last_ideal = None;
-    let mut corrected = false;
-    let mut closed = false;
-    let mut hidden_run = true;
-    let mut contradictory_move = false;
-    for (offset, &(node, position, resolution)) in rows[index..].iter().enumerate() {
-        if closed && !(node.has_tag_name("note") && child(node, "chord").is_some()) {
-            return finish_group(
-                rows,
-                index + offset,
-                final_cut,
-                nominal,
-                ideal_end,
-                corrected,
-                edits,
-            );
-        }
-        if resolution != divisions {
-            return None;
-        }
+    let mut edits = BTreeMap::new();
+    let mut known: BTreeSet<_> = nominal.into_iter().chain([Rational::ZERO]).collect();
+    // Where the source counts itself to be, and where it is.
+    let (mut counted, mut cursor) = (Rational::ZERO, Rational::ZERO);
+    let mut note_end = Rational::ZERO;
+    let mut leader: Option<Timed<'_, '_>> = None;
+    // The notes of the open tuplet so far, and the rounded durations so far.
+    let (mut open, mut members, mut rounded) = (0, 0, 0);
+    // Whether the writer moves the cursor from its count or from the exact time.
+    let mut by_count_moves = None;
+    let mut rows = elements(measure).peekable();
+    while let Some(node) = rows.next() {
         match node.tag_name().name() {
+            "attributes" => {
+                if let Some(raw) = value(node, "divisions") {
+                    divisions = raw.parse().ok().filter(|&n| n > 0)?;
+                }
+            }
             "note" if child(node, "grace").is_none() => {
-                hidden_run &= xml::hidden(node) && child(node, "cue").is_some();
-                if contradictory_move && !hidden_run {
-                    return None;
+                let chord = child(node, "chord").is_some();
+                let note = match &leader {
+                    Some(leader) if chord => Timed {
+                        node,
+                        raw: raw_duration(node, divisions)?,
+                        exact: leader.exact,
+                    },
+                    _ => timed(node, divisions)?,
+                };
+                if note.raw != note.exact {
+                    first.get_or_insert(node);
+                    edits.insert(node.range().start, note.exact);
                 }
-                let next = member(node, divisions)?;
-                if next.scale != first.scale
-                    || next.voice != first.voice
-                    || (offset != 0 && signs(node, "start").next().is_some())
-                {
-                    return None;
-                }
-                if child(node, "chord").is_some() {
-                    if last_ideal != Some(next.ideal) {
+                if chord {
+                    if leader.as_ref().is_some_and(|leader| leader.raw != note.raw) {
                         return None;
                     }
-                } else {
-                    ideal_end = ideal_end.checked_add(next.ideal).ok()?;
-                    last_ideal = Some(next.ideal);
+                    continue;
                 }
-                if next.ideal != next.duration {
-                    edits.push((next.node.range().start, next.ideal));
-                    corrected = true;
+                rounded += i64::from(note.raw != note.exact);
+                counted = counted.checked_add(note.raw).ok()?;
+                cursor = cursor.checked_add(note.exact).ok()?;
+                note_end = cursor;
+                known.insert(cursor);
+                if open == 0 {
+                    members = 0;
                 }
-                if let Some(stop) = signs(node, "stop").next() {
-                    let extent = ideal_end.checked_sub(start).ok()?;
-                    if stop.attribute("number").unwrap_or("1") != number
-                        || extent != first.normal_span
-                    {
-                        return None;
-                    }
-                    closed = true;
-                }
+                members += 1;
+                open += tuplet_signs(node, "start");
+                open = open.saturating_sub(tuplet_signs(note.node, "stop"));
+                leader = Some(note);
             }
             "backup" | "forward" => {
-                let target = rows.get(index + offset + 1).map_or(final_cut, |row| row.1);
-                let before = position.checked_sub(ideal_end).ok()?;
-                let after = target.checked_sub(ideal_end).ok()?;
-                let magnitude = |n: Rational| {
-                    if n < Rational::ZERO {
-                        Rational::ZERO.checked_sub(n).ok()
-                    } else {
-                        Some(n)
-                    }
-                };
-                let tick = Rational::new(1, divisions).ok()?;
-                let crosses = before > Rational::ZERO && after < Rational::ZERO
-                    || before < Rational::ZERO && after > Rational::ZERO;
-                if magnitude(after)? >= magnitude(before)? || crosses && magnitude(after)? >= tick {
-                    // A hidden cue run can overrun its independent printed
-                    // voice before a writer corrects the cursor. Require an
-                    // earlier visible duration proving the group's exact end.
-                    let written_end = start.checked_add(first.normal_span).ok()?;
-                    let external_end = rows[..index].iter().any(|&(other, onset, resolution)| {
-                        other.has_tag_name("note")
-                            && !xml::hidden(other)
-                            && child(other, "cue").is_none()
-                            && child(other, "grace").is_none()
-                            && child(other, "chord").is_none()
-                            && value(other, "voice") != first.voice
-                            && onset >= start
-                            && raw_duration(other, resolution)
-                                .and_then(|duration| onset.checked_add(duration).ok())
-                                == Some(written_end)
-                    });
-                    if !hidden_run || !external_end {
-                        return None;
-                    }
-                    contradictory_move = true;
+                let mut run = vec![node];
+                while let Some(next) =
+                    rows.next_if(|next| matches!(next.tag_name().name(), "backup" | "forward"))
+                {
+                    run.push(next);
                 }
-                edits.push((node.range().start, Rational::ZERO));
+                let distance = run.iter().try_fold(Rational::ZERO, |sum, &row| {
+                    let step = raw_duration(row, divisions)?;
+                    if row.has_tag_name("backup") {
+                        sum.checked_sub(step).ok()
+                    } else {
+                        sum.checked_add(step).ok()
+                    }
+                })?;
+                let by_count = counted.checked_add(distance).ok()?;
+                let by_time = cursor.checked_add(distance).ok()?;
+                // Within a tuplet, a small step between two notes only corrects the count.
+                let drift = open > 0
+                    && cursor == note_end
+                    && near(distance, Rational::ZERO, divisions, members + 1)
+                    && rows.peek().is_some_and(|next| {
+                        next.has_tag_name("note")
+                            && value(*next, "voice")
+                                == leader.as_ref().and_then(|note| value(note.node, "voice"))
+                    });
+                let target = if drift {
+                    cursor
+                } else if by_count == by_time {
+                    by_time
+                } else if by_count.max(by_time) < Rational::ZERO
+                    && near(by_count, Rational::ZERO, divisions, rounded + 1)
+                {
+                    Rational::ZERO
+                } else if let Some(time) = landing(&known, by_count, by_time, divisions) {
+                    if time == by_count || time == by_time {
+                        by_count_moves = Some(time == by_count);
+                    }
+                    time
+                } else if by_count_moves? {
+                    by_count
+                } else {
+                    by_time
+                };
+                counted = by_count;
+                if target != by_time {
+                    let step = target.checked_sub(cursor).ok()?;
+                    let step = if node.has_tag_name("backup") {
+                        Rational::ZERO.checked_sub(step).ok()?
+                    } else {
+                        step
+                    };
+                    first.get_or_insert(node);
+                    edits.insert(node.range().start, step);
+                    edits.extend(
+                        run[1..]
+                            .iter()
+                            .map(|row| (row.range().start, Rational::ZERO)),
+                    );
+                }
+                cursor = target;
             }
-            "attributes"
-                if elements(node).all(|row| row.has_tag_name("clef")) && !contradictory_move =>
-            {
-                hidden_run = false;
-            }
-            "note" | "attributes" | "barline" => return None,
-            _ if !contradictory_move => {
-                hidden_run = false;
-            }
-            _ => return None,
+            _ => {}
         }
     }
-    closed
-        .then(|| {
-            finish_group(
-                rows,
-                rows.len(),
-                final_cut,
-                nominal,
-                ideal_end,
-                corrected,
-                edits,
-            )
-        })
-        .flatten()
+    Some(edits)
 }
 
-fn finish_group(
-    rows: &Rows<'_, '_>,
-    index: usize,
-    final_cut: Rational,
-    nominal: Option<Rational>,
-    ideal_end: Rational,
-    corrected: bool,
-    mut edits: Edits,
-) -> Option<(usize, Edits)> {
-    if !corrected {
-        return None;
+/// The one known time that a movement reaches, whether the writer counted rounded durations or
+/// exact ones.
+fn landing(
+    known: &BTreeSet<Rational>,
+    by_count: Rational,
+    by_time: Rational,
+    divisions: u32,
+) -> Option<Rational> {
+    let exactly = [by_count, by_time]
+        .into_iter()
+        .filter(|time| known.contains(time))
+        .collect::<Vec<_>>();
+    if let [time] = exactly[..] {
+        return Some(time);
     }
-    let Some(&(node, position, divisions)) = rows.get(index) else {
-        return (ideal_end == final_cut || nominal == Some(ideal_end)).then_some((index, edits));
-    };
-    if position == ideal_end {
-        return Some((index, edits));
-    }
-    if nominal == Some(ideal_end)
-        && position == final_cut
-        && rows[index..]
-            .iter()
-            .all(|(node, _, _)| matches!(node.tag_name().name(), "direction" | "barline" | "print"))
-    {
-        return Some((rows.len(), edits));
-    }
-    let movements: Vec<_> = rows[index..]
+    let mut close = known
         .iter()
-        .take_while(|(node, _, _)| matches!(node.tag_name().name(), "backup" | "forward"))
-        .collect();
-    if !movements.is_empty() {
-        let next = index + movements.len();
-        let target = rows.get(next).map_or(final_cut, |row| row.1);
-        if target >= Rational::ZERO && raw_duration(node, divisions).is_some() {
-            let movement = if target < ideal_end {
-                "backup"
-            } else {
-                "forward"
-            };
-            let delta = if target < ideal_end {
-                ideal_end.checked_sub(target)
-            } else {
-                target.checked_sub(ideal_end)
-            }
-            .ok()?;
-            let representative = movements
-                .iter()
-                .position(|(row, _, _)| row.has_tag_name(movement));
-            if representative.is_some() || delta == Rational::ZERO {
-                edits.extend(movements.iter().enumerate().map(|(index, (row, _, _))| {
-                    (
-                        row.range().start,
-                        if Some(index) == representative {
-                            delta
-                        } else {
-                            Rational::ZERO
-                        },
-                    )
-                }));
-                return Some((next, edits));
-            }
-        }
-    }
-    None
+        .filter(|&&time| near(time, by_count, divisions, 1) || near(time, by_time, divisions, 1));
+    close.next().copied().filter(|_| close.next().is_none())
 }

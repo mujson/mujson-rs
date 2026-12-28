@@ -12,41 +12,7 @@ pub(crate) fn string<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
     fields.get(key).and_then(Value::as_str)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum RecordClass {
-    Appearance,
-    Barline,
-    Chord,
-    Clef,
-    CountedEnding,
-    Document,
-    Dynamic,
-    Figure,
-    FiguredBass,
-    GlobalStyle,
-    GraceChord,
-    GraceNote,
-    Hairpin,
-    Harmony,
-    Head,
-    Jump,
-    LyricLine,
-    MarkStyle,
-    Measure,
-    Music,
-    Note,
-    OmissionHeads,
-    OmissionRange,
-    OssiaStyle,
-    PartStyle,
-    Rehearsal,
-    Repeat,
-    Syllable,
-    Tempo,
-    TextDirection,
-    Ordinary,
-}
-use RecordClass::*;
+use crate::schema::RecordClass::{self, *};
 
 pub(crate) enum Location {
     Measure(Option<String>),
@@ -86,12 +52,9 @@ pub(crate) fn leave(location: Location, ctx: &mut Context<'_>) {
 }
 
 pub(crate) fn required_content(kind: RecordClass, fields: &Fields, path: &Path) -> Result<()> {
-    let note = string(fields, "note").unwrap_or("C4");
-    if kind == Head && crate::NoteKind::of(note) != crate::NoteKind::Pitched {
-        let message = format!(
-            "{} cannot be a head of a chord. The heads of a chord are pitched notes.",
-            message::quote(note)
-        );
+    let note = string(fields, "note").map(crate::NoteKind::of);
+    if kind == Head && note == Some(crate::NoteKind::Rest) {
+        let message = "A rest cannot be a head of a chord.";
         return Err(Fault::new(INVALID_CHORD, path, message));
     }
     Ok(())
@@ -146,7 +109,24 @@ pub(crate) fn record(
                 measures[i].as_str().expect("checked name").into()
             }));
         }
+        Instrument => {
+            let position = fields["position"].as_i64().expect("checked position");
+            let notehead = string(fields, "notehead").and_then(|shape| shape.parse().ok());
+            let instrument = crate::index::InstrumentIndex {
+                position: position as i8,
+                notehead: notehead.unwrap_or(crate::schema::NoteheadShape::Normal),
+            };
+            let name = string(fields, "id").expect("checked name").to_owned();
+            ctx.index.instruments.insert(name, instrument);
+        }
         Jump => jump_text(fields, path, ctx)?,
+        Staff if fields.contains_key("lines") && fields.contains_key("tablature") => {
+            return Err(Fault::new(
+                INVALID_TABLATURE,
+                path.field("lines"),
+                "A tablature has a line for each string. Leave \"lines\" out.",
+            ));
+        }
         OssiaStyle
             if string(fields, "side").and_then(|side| side.parse().ok())
                 == Some(crate::schema::OssiaSide::SameStaff) =>
@@ -301,6 +281,7 @@ pub(crate) fn singleton_chord(
         "cue",
         "marks",
         "fingering",
+        "string",
         "graces",
         "tail_graces",
     ] {
@@ -363,11 +344,7 @@ pub(crate) fn singleton_chord(
 }
 
 fn jump_text(fields: &mut Fields, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
-    let default = match fields.get("to").and_then(Value::as_str) {
-        Some("start") => Some("D.C."),
-        Some("end") => Some("Fine"),
-        _ => None,
-    };
+    let default = string(fields, "to").and_then(crate::printed_text::jump_label);
     let text = string(fields, "text");
     if text.is_none() && (default.is_none() || fields.contains_key("optional")) {
         return Err(Fault::new(

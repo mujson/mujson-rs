@@ -1,7 +1,7 @@
 """A short notation for small scores, so that a case fits on a few lines.
 
 `items("a=C4/4 D4/8. r/8 (b=E4,G4)/2 _1/2")`: notes, rests, chords and spaces of a voice; `name=` gives a name,
-dots stand after the value, `s` is the snare drum, `_` a space with its length. `bar(v="...")` is a
+dots stand after the value, `E4~1` is played on string 1, `r` is a rest, a word such as `snare` an instrument of `DRUMS`, `_` a space with its length. `bar(v="...")` is a
 measure, `score(bars)` a document; measures are named m1, m2 ... in order."""
 from pathlib import Path
 import re
@@ -10,13 +10,12 @@ import sys
 sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "spec/tests"))
 from run import keys, patched
 
-HEAD = re.compile(r"(?:([\w.]+)=)?([A-Grs][#b]*-?\d*)")
-PITCH = {"r": "rest", "s": "snare_drum"}
+HEAD = re.compile(r"(?:([\w.]+)=)?(r|[A-G][#b]*-?\d*|[a-z]{2,})(?:~(\d+))?")
 
 
 def head(text, **fields):
-    name, pitch = HEAD.fullmatch(text).groups()
-    return ({"id": name} if name else {}) | {"note": PITCH.get(pitch, pitch)} | fields
+    name, pitch, string = HEAD.fullmatch(text).groups()
+    return ({"id": name} if name else {}) | {"note": "rest" if pitch == "r" else pitch} | ({"string": int(string)} if string else {}) | fields
 
 
 def item(token):
@@ -55,7 +54,17 @@ def part(own="p", staves=("s",), voices=(("v", "s"),), **fields):
 ONE = part()
 TWO = part(voices=(("v", "s"), ("w", "s")))
 PIANO = part(staves=("s", "t"), voices=(("v", "s"), ("w", "t")))
+PERCUSSION = {"context": {"clef": [{"name": "percussion", "staff": "s"}]}}
+DRUMS = part(instruments=[{"id": "kick", "position": 1}, {"id": "snare", "position": 5}, {"id": "hihat", "name": "Closed Hi-Hat", "position": 9, "notehead": "x"}])
+STRINGS = ["E4", "B3", "G3", "D3", "A2", "E2"]
 SECOND = part("q", staves=("u",), voices=(("x", "u"),))
+
+
+def tablature(*staves, voices=(("v", "s"),), **fields):
+    """A guitar whose staff `s` is a tablature; or with other staves, `t` is a tablature that shows `s`."""
+    result = part(staves=staves or ("s",), voices=voices)
+    result["staves"][-1]["tablature"] = {"strings": STRINGS} | ({"shows": "s"} if staves else {}) | fields
+    return result
 
 
 def ossia(kind, *, voices=(("v", "s"),), staves=("s",), member=("o", "s"), ossia_voice="x", **fields):

@@ -11,6 +11,7 @@ import notation
 # Cases in which such an edit changes the breach itself, or takes away what hides a consequence of it.
 REVIEWED = {
     "core-6.4-tuplet-across-an-interior-barline": "the tuplet moves",
+    "core-5.5-drum-on-a-tablature": "the drum loses its instrument",
     "core-7.2-whole-measure-rest-in-a-tuplet": "the rest becomes a note",
     "core-10.8-slur-across-a-choice": "the end of the slur moves",
     "core-10.8-two-note-tremolo-in-an-ossia": "the two notes become unequal",
@@ -19,15 +20,16 @@ REVIEWED = {
     "presentation-3.1-hook-that-is-a-full-beam": "the measure becomes too long",
     "presentation-3.1-two-fermata-rows-without-sides": "the row loses its only choice",
     "presentation-3.6-shared-stem-with-a-beamed-note": "the items are no longer simultaneous",
-    "presentation-5.3-written-key-too-large": "still too large, with another code",
+    "presentation-5.4-written-key-too-large": "still too large, with another code",
     "choices-2.1-overlapping-choices": "a note moves across the start of the choice",
     "choices-2.3-sign-long-before-the-choice": "the choice becomes empty",
     "choices-3.1-tie-of-cue-notes-that-never-connects": "the notes sound",
+    "choices-3.1-tie-that-never-connects": "the notes have two pitches",
     "choices-3.1-two-ties-to-one-note": "the ends of a tie move",
     "choices-3.5-sides-of-different-lengths": "a note of the ossia moves",
 }
-# An edit that takes away what only the broken file refers to, or the last row of a list, shows nothing.
-EMPTY = ("must identify a permitted record", "has no written repeat", "List length is outside")
+# An edit that takes away what only the broken file refers to, or the last thing in a list or a record, shows nothing.
+EMPTY = ("No record has the name", "No repeat goes from", "It must have at least", "This tempo is empty")
 
 
 def edits(value, path=()):

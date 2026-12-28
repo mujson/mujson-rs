@@ -1,7 +1,7 @@
 use super::*;
 use mujson_core::RouteCut;
 
-type Pair<'r, 'a, 'i> = (&'r Endpoint<'a, 'i>, &'r Endpoint<'a, 'i>);
+pub(super) type Pair<'r, 'a, 'i> = (&'r Endpoint<'a, 'i>, &'r Endpoint<'a, 'i>);
 
 struct Mark<'r, 'a, 'i> {
     row: &'r Endpoint<'a, 'i>,
@@ -12,6 +12,44 @@ struct Mark<'r, 'a, 'i> {
 
 pub(super) fn same_stop(left: Xml<'_, '_>, right: Xml<'_, '_>) -> bool {
     xml::hidden(left) == xml::hidden(right) && xml::same_element(left, right)
+}
+
+/// The side to which a slur is curved: its two control points lie on one side of its ends.
+fn drawn_side(start: Xml<'_, '_>, stop: Xml<'_, '_>) -> Option<Placement> {
+    let [start, stop] =
+        [start, stop].map(|row| row.attribute("bezier-y")?.trim().parse::<f64>().ok());
+    let (start, stop) = start.zip(stop)?;
+    if start > 0.0 && stop > 0.0 {
+        Some(Placement::Above)
+    } else if start < 0.0 && stop < 0.0 {
+        Some(Placement::Below)
+    } else {
+        None
+    }
+}
+
+/// The side of a slur that states none, and the reason, from the sides that all the slurs with its
+/// ends state. Where the others state one side only, they were turned away from this one.
+pub(super) fn side_among(
+    start: Xml<'_, '_>,
+    stop: Xml<'_, '_>,
+    stated: &[Option<Placement>],
+) -> Option<(Placement, &'static str)> {
+    if stated.len() < 2 {
+        return None;
+    }
+    if let Some(side) = drawn_side(start, stop) {
+        return Some((side, "its shape (bezier-y) shows it"));
+    }
+    let mut others = stated.iter().flatten();
+    let other = others.next()?;
+    if others.any(|side| side != other) {
+        return None;
+    }
+    Some(match other {
+        Placement::Above => (Placement::Below, "the other one is above"),
+        Placement::Below => (Placement::Above, "the other one is below"),
+    })
 }
 
 pub(super) fn written_key(cut: Position, phase: i64, lengths: &[Rational]) -> (Position, i64) {
@@ -105,7 +143,7 @@ pub(super) fn pair<'r, 'a, 'i>(
             out.notices.push(xml::notice(
                 mark.row.node,
                 SOURCE_REPAIRED,
-                "Omitted redundant slur stop at the same written instant",
+                "Left out a second end of this slur at the same time",
             ));
         }
     }
@@ -148,7 +186,7 @@ pub(super) fn pair<'r, 'a, 'i>(
             return Err(at(
                 mark.row.node,
                 INVALID_MUSICXML_SLUR,
-                "Slur stop has no connectable start",
+                "This slur ends without a matching start. Check its number and first note",
             ));
         }
     }
@@ -157,7 +195,7 @@ pub(super) fn pair<'r, 'a, 'i>(
             return Err(at(
                 mark.row.node,
                 INVALID_MUSICXML_SLUR,
-                "Slur start has no stop",
+                "This slur starts but never ends. Mark its last note",
             ));
         }
     }
@@ -187,7 +225,7 @@ pub(super) fn pair<'r, 'a, 'i>(
             out.notices.push(xml::notice(
                 source,
                 SOURCE_REPAIRED,
-                "Identical slur stops close the compatible open starts at this head",
+                "Used the repeated stop signs on this note to end the matching slurs",
             ));
         }
     }
@@ -234,6 +272,24 @@ fn choose(
             .into_iter()
             .min_by_key(|&front| marks[front].row.node.range().start));
     }
+    // In the order of the document a number is free again after its stop: a start right before
+    // this stop, with no other end of that number between them, is the one it ends.
+    let place = |index: usize| marks[index].row.node.range().start;
+    let number = |index: usize| marks[index].row.node.attribute("number").unwrap_or("1");
+    let last = candidates
+        .iter()
+        .copied()
+        .filter(|&front| number(front) == number(index) && place(front) < place(index))
+        .max_by_key(|&front| place(front));
+    if let Some(front) = last.filter(|&front| {
+        !(0..marks.len()).any(|other| {
+            number(other) == number(index)
+                && place(front) < place(other)
+                && place(other) < place(index)
+        })
+    }) {
+        return Ok(Some(front));
+    }
     let lines = candidates
         .iter()
         .take(6)
@@ -242,8 +298,6 @@ fn choose(
     Err(at(
         stop.row.node,
         INVALID_MUSICXML_SLUR,
-        format!(
-            "Several independent slur starts at lines {lines:?} match this stop (route: {routed})"
-        ),
+        format!("This slur can end any of the slurs that begin on lines {lines:?}"),
     ))
 }

@@ -1,6 +1,8 @@
 use super::Head;
 use crate::codes::*;
 use crate::decode::{Context, Result};
+use crate::derivations::Inputs;
+use crate::drop_derived::{without_derived, STANDARD};
 use crate::index::time;
 use crate::input::child;
 use crate::routes::RouteCut;
@@ -8,7 +10,7 @@ use crate::scalar::{beam_levels, written_duration};
 use crate::{message, Fault, Index, Rational, RecordKind, RouteModel};
 
 use crate::schema::{IndicationKind, LineType, Pedal, PedalKind, PedalStyle, Spans};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,8 +224,14 @@ pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut 
                         .views(index)
                         .any(|view| view.route.reaches_in_order(from.into(), to.into()))
             }
-            // A span between notes joins two different heads.
-            _ if front.zip(back).is_some_and(|(a, b)| a.head.id == b.head.id) => false,
+            // A span between notes joins two different heads, of which one end of a slur may be
+            // a rest.
+            _ if front.zip(back).is_some_and(|(a, b)| {
+                a.head.id == b.head.id || [a, b].iter().all(|end| end.head.kind == RecordKind::Rest)
+            }) =>
+            {
+                false
+            }
             IndicationKind::Slur => {
                 from.part == to.part
                     && (a < b
@@ -250,7 +258,12 @@ pub(crate) fn routed(document: &crate::Document, routes: &RouteModel, ctx: &mut 
                 || from.part == to.part;
             let one_head = front.zip(back).is_some_and(|(a, b)| a.head.id == b.head.id);
             let names = [row_from, row_to].map(message::quote);
-            let message = if one_head {
+            let rests = front
+                .zip(back)
+                .is_some_and(|(a, b)| [a, b].iter().all(|end| end.head.kind == RecordKind::Rest));
+            let message = if rests {
+                format!("This {noun} joins two rests. One of its ends must be a note.")
+            } else if one_head {
                 format!("This {noun} begins and ends at one note. It must join two different ones.")
             } else if !same_part {
                 format!("This {noun} joins notes of two parts. Both must be in the same part.")
@@ -336,7 +349,7 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) {
     let mut used = BTreeMap::new();
     let mut swaps = Vec::new();
     let key = |head: Head<'_>| {
-        let degree = head.head.pitch?.diatonic();
+        let degree = head.head.level?.diatonic();
         Some((head.head.position.staff?, Reverse(degree)))
     };
     let directed = spans
@@ -362,16 +375,16 @@ pub(crate) fn arpeggios(document: &mut crate::Document, ctx: &mut Context<'_>) {
         let at = path(kind, i);
         let noun = kind.noun();
         let error = |message: String| Fault::new(INVALID_ARPEGGIO_TARGET, &at, message);
-        let pitched = |name: &str| {
+        let placed = |name: &str| {
             let head = Head::named(index, name)?;
             Some((head, key(head)?))
         };
         let names = [bottom_name.as_str(), top_name.as_str()];
-        let ends = names.map(pitched);
+        let ends = names.map(placed);
         let [Some((bottom, low)), Some((top, high))] = ends else {
             let wrong = usize::from(ends[0].is_some());
             errors.push(error(format!(
-                "{} is no pitched note. The ends of {} are pitched notes.",
+                "{} is no note. The ends of {} are notes.",
                 message::quote(names[wrong]),
                 message::a(&noun)
             )));
@@ -455,9 +468,9 @@ pub struct DoubledSpan {
 }
 
 /// The exact doubles (presentation, Section 6.3): rows of one table that are
-/// equal without their names and that `appearance` does not tell apart. The
-/// records are compared as they stand; the reader compares their canonical form.
-pub fn doubles(document: &crate::Document) -> Vec<DoubledSpan> {
+/// equal without their names and that `appearance` does not tell apart, as the
+/// records stand.
+pub(crate) fn doubles(document: &crate::Document) -> Vec<DoubledSpan> {
     use crate::order::idless;
     let json = |value: serde_json::Result<Value>| value.expect("records serialize");
     let tables = json(serde_json::to_value(&document.music.spans));
@@ -499,6 +512,57 @@ pub fn doubles(document: &crate::Document) -> Vec<DoubledSpan> {
         }
     }
     found
+}
+
+/// The doubles by the effective values of a checked document: those that are left when no value
+/// is written that holds anyway.
+pub(crate) fn effective_doubles(input: &Inputs<'_>) -> Vec<DoubledSpan> {
+    if alike(input.document) && input.document.derivation_rules == STANDARD {
+        doubles(&without_derived(input).0)
+    } else {
+        doubles(input.document)
+    }
+}
+
+/// The doubles of a document that is not checked yet: those of the records as they stand, or, when
+/// there are none, those by the effective values, if the document is valid but for them.
+pub fn doubled_spans(document: &crate::Document) -> Vec<DoubledSpan> {
+    let written = doubles(document);
+    if !written.is_empty() || !alike(document) {
+        return written;
+    }
+    let Err(refusal) = crate::check(document.clone()) else {
+        return written;
+    };
+    let place = |pointer: &str| {
+        let (table, row) = pointer.strip_prefix("/music/spans/")?.split_once('/')?;
+        Some((table.to_owned(), row.parse().ok()?))
+    };
+    let found = refusal.diagnostics.iter();
+    let found = found.filter(|error| error.code == DUPLICATE_SPAN);
+    found
+        .filter_map(|error| {
+            let (table, row) = place(&error.pointer)?;
+            let (_, first) = place(&error.related.first()?.pointer)?;
+            Some(DoubledSpan { table, first, row })
+        })
+        .collect()
+}
+
+/// Whether two spans have the same content but for what may be derived. Few scores have such spans,
+/// and only those need the derived values.
+fn alike(document: &crate::Document) -> bool {
+    let spans = json!(document.music.spans);
+    let mut tables = spans.as_object().into_iter().flatten();
+    tables.any(|(_, rows)| {
+        let mut seen = BTreeSet::new();
+        let mut rows = rows.as_array().into_iter().flatten();
+        rows.any(|row| {
+            let mut row = row.as_object().expect("a span").clone();
+            row.retain(|field, _| !["id", "text", "times", "of"].contains(&field.as_str()));
+            !seen.insert(Value::Object(row).to_string())
+        })
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -588,12 +652,6 @@ fn strokes(
             measure: from.cut().measure,
             offset: from.item.end,
         };
-        if from.head.kind != RecordKind::Note {
-            return Err(error(
-                "This tremolo begins at an unpitched note. One between two notes needs pitches."
-                    .into(),
-            ));
-        }
         if from.voice.name != to.voice.name || end.joined(index) != to.cut().joined(index) {
             return Err(error(format!(
                 "{} does not follow {} in the same voice. A tremolo is between two notes next to each \

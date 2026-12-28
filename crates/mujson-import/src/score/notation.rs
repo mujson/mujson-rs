@@ -1,10 +1,13 @@
 use super::*;
 use mujson_core::codes::*;
+use mujson_core::interop::{span_label, SpanLabel};
 use mujson_core::{Emphasis, PrintedText};
 use mujson_core::{NoteKind, Pitch};
+use percussion::{Key, Tone};
 use rhythm::SourceHead;
 
 mod slurs;
+use slurs::Pair;
 
 pub(super) fn notations<'a, 'i>(note: Xml<'a, 'i>) -> impl Iterator<Item = Xml<'a, 'i>> {
     children(note, "notations").flat_map(elements)
@@ -41,6 +44,8 @@ pub(super) fn read_head<'a, 'i>(
     name: names::HeadName<'a>,
     staff: u16,
     transpose: (i16, i16),
+    percussion: &percussion::Percussion<'_>,
+    tablatures: &tablature::Tablatures,
     out: &mut Output,
 ) -> Result<SourceHead<'a, 'i>> {
     let pitch = child(node, "pitch");
@@ -48,28 +53,40 @@ pub(super) fn read_head<'a, 'i>(
     let unpitched = child(node, "unpitched");
     let (note, pitch) = match (pitch, rest, unpitched) {
         (Some(pitch), None, None) => {
+            let octave = value(pitch, "octave").filter(|raw| {
+                raw.parse::<i8>()
+                    .is_ok_and(|octave| !(0..=9).contains(&octave))
+            });
+            let source = pitch;
             let (note, pitch) = context::concert_pitch(pitch, transpose)?;
-            (note, Some(pitch))
+            if let Some(octave) = octave {
+                out.notices.push(xml::notice(
+                    source,
+                    SOURCE_REPAIRED,
+                    format!(
+                        "MusicXML has the octaves 0 to 9; octave {octave} was read as going on beyond \
+                         them, as {note}"
+                    ),
+                ));
+            }
+            (note, Some(Tone::pitched(pitch)))
         }
         (None, Some(_), None) => ("rest".into(), None),
-        (None, None, Some(unpitched)) => {
-            let drum = value(node, "instrument");
-            return Err(at(
-                unpitched,
-                UNSUPPORTED_UNPITCHED_TARGET,
-                format!("Unpitched instrument {drum:?} needs a supported declaration"),
-            ));
+        (None, None, Some(_)) => {
+            let tone = percussion.tone(node)?;
+            let index = tone.instrument.expect("an unpitched note");
+            (percussion.instruments[index].id.clone(), Some(tone))
         }
         _ => {
             return Err(at(
                 node,
                 INVALID_MUSICXML_NOTE,
-                "Expected one pitch, rest or unpitched element",
+                "Mark this as exactly one of a pitched note, a rest or an unpitched note",
             ));
         }
     };
     let mut marks = Vec::new();
-    let mut fingerings: Vec<(String, Xml<'a, 'i>)> = Vec::new();
+    let mut fingerings: Vec<(String, (Xml<'a, 'i>, bool))> = Vec::new();
     let mut fingering_stack = None;
     let mut auxiliary = Vec::new();
     let mut seen: Vec<_> = Vec::new();
@@ -123,74 +140,103 @@ pub(super) fn read_head<'a, 'i>(
                                 || mark.attributes().any(|attr| {
                                     !matches!(
                                         attr.name(),
-                                        "placement" | "alternate" | "substitution" | "print-object"
+                                        "placement"
+                                            | "alternate"
+                                            | "substitution"
+                                            | "print-object"
+                                            | "color"
+                                            | "font-family"
+                                            | "font-size"
+                                            | "font-style"
+                                            | "font-weight"
                                     )
                                 })
                             {
                                 return Err(at(
                                     mark,
                                     UNSUPPORTED_MUSICXML_FINGERING,
-                                    "Nested or styled fingering is outside the finite digit profile",
+                                    "This fingering has nested elements or attributes that \
+                                     MuJSON has no field for",
                                 ));
                             }
                             if let Some(raw) = mark.text() {
-                                let raw = raw.trim();
-                                let entries = raw.split_whitespace().collect::<Vec<_>>();
+                                // The arc of a finger change is written as a hyphen.
+                                let raw = raw.trim().replace(['\u{ed20}', '\u{ed21}'], "-");
+                                let entries = raw
+                                    .split_whitespace()
+                                    .map(|token| {
+                                        token
+                                            .strip_prefix('(')
+                                            .and_then(|token| token.strip_suffix(')'))
+                                            .map_or((token, false), |token| (token, true))
+                                    })
+                                    .collect::<Vec<_>>();
                                 if entries.is_empty()
-                                    || !entries.iter().all(|token| {
+                                    || !entries.iter().all(|(token, _)| {
                                         token.split('-').all(|digit| {
                                             matches!(digit, "0" | "1" | "2" | "3" | "4" | "5")
                                         })
                                     })
                                 {
+                                    if !raw.is_empty() {
+                                        out.notices.push(xml::notice(
+                                            mark,
+                                            MUSICXML_FINGERING_DROPPED,
+                                            format!(
+                                                "Left out the fingering {raw:?}. Use only the \
+                                                 digits 0 to 5"
+                                            ),
+                                        ));
+                                    }
                                     continue;
                                 }
                                 if raw.contains(['\n', '\r']) && entries.len() > 1 {
                                     fingering_stack = Some(mark);
                                 }
-                                for (index, token) in entries.into_iter().enumerate() {
+                                for (index, (token, bracketed)) in entries.into_iter().enumerate() {
                                     let substitution =
                                         index == 0 && mark.attribute("substitution") == Some("yes");
-                                    if let Some((previous, before)) =
+                                    if let Some((previous, (before, _))) =
                                         fingerings.last_mut().filter(|_| substitution)
                                     {
                                         if before.attribute("placement")
                                             != mark.attribute("placement")
                                         {
-                                            out.notices.push(xml::notice(mark, MUSICXML_FINGERING_STYLE_LOSS, "A finger change shares its first figure's placement"));
+                                            out.notices.push(xml::notice(
+                                                mark,
+                                                MUSICXML_FINGERING_STYLE_LOSS,
+                                                "The two finger numbers of this change have different \
+                                                 positions. Used the position of the first for both",
+                                            ));
                                         }
                                         previous.push('-');
                                         previous.push_str(token);
                                     } else {
                                         if substitution && !token.contains('-') {
-                                            out.notices.push(xml::notice(mark, MUSICXML_FINGERING_SUBSTITUTION_LOSS, "A substitution without its starting digit keeps its printed figure"));
+                                            out.notices.push(xml::notice(
+                                                mark,
+                                                MUSICXML_FINGERING_SUBSTITUTION_LOSS,
+                                                "This finger change has no starting number. Kept \
+                                                 the number shown",
+                                            ));
                                         }
-                                        fingerings.push((token.to_owned(), mark));
+                                        fingerings.push((token.to_owned(), (mark, bracketed)));
                                     }
                                 }
                             }
                         }
-                        "string" => {
-                            let number = mark
-                                .text()
-                                .unwrap_or("")
-                                .trim()
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|n| *n > 0)
-                                .ok_or_else(|| {
-                                    at(mark, INVALID_STRING_NUMBER, "Invalid string number")
-                                })?;
-                            marks.push(Mark::Detail(Box::new(MarkDetail::String(StringNumber {
-                                number,
-                            }))));
-                        }
-                        "hammer-on" | "pull-off" => {}
+                        "fret" if !tablatures.has(staff) => out.notices.push(xml::notice(
+                            mark,
+                            MUSICXML_TABLATURE_LOSS,
+                            "The fret of this note was left out because its staff is not \
+                             tablature",
+                        )),
+                        "string" | "fret" | "hammer-on" | "pull-off" => {}
                         _ => {
                             return Err(at(
                                 mark,
                                 UNSUPPORTED_MUSICXML_TECHNICAL,
-                                "Unsupported playing technique",
+                                "MuJSON cannot print this playing technique",
                             ));
                         }
                     }
@@ -236,7 +282,37 @@ pub(super) fn read_head<'a, 'i>(
             out.notices.push(xml::notice(
                 point.node,
                 DUPLICATE_MUSICXML_MARK,
-                "Merged the equivalent SMuFL and named articulation on the same head",
+                "This note names the same articulation twice, once by its symbol. Kept one copy",
+            ));
+        }
+    }
+    if let Some(sign) = child(node, "accidental") {
+        let kind = sign.text().unwrap_or("").trim();
+        if child(node, "unpitched").is_some() {
+            out.notices.push(xml::notice(
+                sign,
+                MUSICXML_ACCIDENTAL_LOSS,
+                "Left out the accidental on this unpitched note. MuJSON prints accidentals only \
+                 on pitched notes",
+            ));
+        } else if !matches!(
+            kind,
+            "" | "sharp"
+                | "natural"
+                | "flat"
+                | "double-sharp"
+                | "sharp-sharp"
+                | "flat-flat"
+                | "double-flat"
+                | "natural-sharp"
+                | "natural-flat"
+        ) && sign.attribute("smufl").is_none()
+        {
+            out.notices.push(xml::notice(
+                sign,
+                MUSICXML_ACCIDENTAL_LOSS,
+                format!("MuJSON has no accidental {kind:?}. Kept the pitch and used the usual accidental \
+                 for it"),
             ));
         }
     }
@@ -263,6 +339,7 @@ pub(super) fn read_head<'a, 'i>(
             cue: child(node, "cue").is_some().then_some(true),
             marks: (!marks.is_empty()).then_some(marks),
             fingering,
+            string: tablatures.string(node)?,
         },
     })
 }
@@ -276,7 +353,7 @@ fn duplicate_point<'a, 'i>(
         out.notices.push(xml::notice(
             node,
             DUPLICATE_MUSICXML_MARK,
-            "Merged an identical mark on the same head",
+            "Kept one copy of this repeated sign on the same notehead",
         ));
         true
     } else {
@@ -341,7 +418,7 @@ fn ornaments<'a, 'i>(
                 return Err(at(
                     row,
                     UNSUPPORTED_MUSICXML_ORNAMENT,
-                    "Unsupported ornament",
+                    "MuJSON cannot print this ornament",
                 ));
             }
         };
@@ -377,7 +454,8 @@ fn ornaments<'a, 'i>(
                     return Err(at(
                         next,
                         INVALID_MARK,
-                        "Ornament has two accidentals for the same auxiliary",
+                        "This ornament has two accidentals for the same neighboring note. Choose \
+                         one",
                     ));
                 }
                 elements.next();
@@ -411,11 +489,13 @@ fn ornaments<'a, 'i>(
                     accidental: upper,
                     approach: row
                         .attribute("approach")
-                        .map(|raw| xml::vocabulary(row, raw, INVALID_MARK))
+                        .map(|raw| xml::vocabulary(row, "approach", raw, INVALID_MARK, raw.parse()))
                         .transpose()?,
                     departure: row
                         .attribute("departure")
-                        .map(|raw| xml::vocabulary(row, raw, INVALID_MARK))
+                        .map(|raw| {
+                            xml::vocabulary(row, "departure", raw, INVALID_MARK, raw.parse())
+                        })
                         .transpose()?,
                 };
                 Some(if kind == "mordent" {
@@ -465,7 +545,10 @@ pub(super) fn fermata(node: Xml<'_, '_>) -> Result<Mark> {
             return Err(at(
                 node,
                 UNSUPPORTED_MUSICXML_FERMATA,
-                "Unsupported fermata shape",
+                format!(
+                    "MuJSON has no fermata of the shape {:?}",
+                    node.text().unwrap_or("").trim()
+                ),
             ));
         }
     };
@@ -481,7 +564,7 @@ pub(super) fn fermata_side(node: Xml<'_, '_>) -> Result<Placement> {
         _ => Err(at(
             node,
             INVALID_MUSICXML_FERMATA,
-            "Fermata type requires upright or inverted",
+            "Use upright or inverted for the type of this fermata",
         )),
     }
 }
@@ -500,7 +583,7 @@ pub(super) fn group_marks(note: Xml<'_, '_>, out: &mut Output) -> Result<Vec<Mar
                     return Err(at(
                         row,
                         UNSUPPORTED_MUSICXML_FERMATA,
-                        "One note has different fermata shapes",
+                        "This note has two different fermata shapes. Choose one",
                     ));
                 }
             } else {
@@ -532,7 +615,7 @@ pub(super) fn group_marks(note: Xml<'_, '_>, out: &mut Output) -> Result<Vec<Mar
                     return Err(at(
                         mark,
                         UNSUPPORTED_MUSICXML_ARTICULATION,
-                        "Unsupported articulation",
+                        "MuJSON cannot print this articulation",
                     ));
                 }
             };
@@ -541,14 +624,14 @@ pub(super) fn group_marks(note: Xml<'_, '_>, out: &mut Output) -> Result<Vec<Mar
                     out.notices.push(xml::notice(
                         mark,
                         DUPLICATE_MUSICXML_MARK,
-                        "An identical articulation on the same head was merged",
+                        "Kept one copy of this repeated articulation on the same note",
                     ));
                     continue;
                 }
                 return Err(at(
                     mark,
                     INVALID_SCORE_ARTICULATION,
-                    "Duplicate kind on one source head",
+                    "This note has two different versions of the same sign",
                 ));
             }
             marks.push(Mark::Bare(
@@ -596,7 +679,7 @@ struct Endpoint<'a, 'i> {
     serial: usize,
     name: names::HeadName<'a>,
     scope: (&'a str, u16),
-    pitch: Option<Pitch>,
+    pitch: Option<Tone>,
     position: Position,
     end: Rational,
     node: Xml<'a, 'i>,
@@ -610,9 +693,9 @@ struct Endpoint<'a, 'i> {
 }
 
 impl Endpoint<'_, '_> {
-    fn key(&self) -> (Kind, &str, Option<i32>) {
+    fn key(&self) -> (Kind, &str, Option<Key>) {
         let pitch = if self.kind == Kind::Tie {
-            self.pitch.map(Pitch::midi)
+            self.pitch.map(Tone::key)
         } else {
             None
         };
@@ -630,8 +713,8 @@ pub(super) struct NoteSite<'a, 'i> {
 #[derive(Default)]
 pub(super) struct Relations<'a, 'i> {
     endpoints: Vec<Endpoint<'a, 'i>>,
-    tie_hosts: BTreeMap<(Position, Option<i32>), Vec<TieHost<'a, 'i>>>,
-    hidden_tie_stops: BTreeMap<(Position, Option<i32>, u16), Vec<Xml<'a, 'i>>>,
+    tie_hosts: BTreeMap<(Position, Option<Key>), Vec<TieHost<'a, 'i>>>,
+    hidden_tie_stops: BTreeMap<(Position, Option<Key>, u16), Vec<Xml<'a, 'i>>>,
     counts: BTreeMap<Kind, usize>,
     arpeggios: BTreeMap<(Position, bool, &'a str), Vec<ArpeggioHead<'a>>>,
 }
@@ -639,15 +722,15 @@ pub(super) struct Relations<'a, 'i> {
 pub(super) struct GraceRepitch {
     pub serial: usize,
     pub position: Position,
-    pub old: Pitch,
-    pub new: Pitch,
+    pub old: Tone,
+    pub new: Tone,
 }
 
 struct TieHost<'a, 'i> {
     node: Xml<'a, 'i>,
     name: names::HeadName<'a>,
     scope: (&'a str, u16),
-    pitch: Option<Pitch>,
+    pitch: Option<Tone>,
     cue: bool,
 }
 
@@ -658,7 +741,7 @@ struct ArpeggioHead<'a> {
     staff: u16,
     staff_local: bool,
     unbroken: bool,
-    pitch: Option<Pitch>,
+    pitch: Option<Tone>,
     mark: Option<String>,
 }
 
@@ -671,7 +754,7 @@ impl<'a, 'i> Relations<'a, 'i> {
         staff: u16,
     ) {
         self.hidden_tie_stops
-            .entry((position, Some(pitch.midi()), staff))
+            .entry((position, Some(Tone::pitched(pitch).key()), staff))
             .or_default()
             .push(node);
     }
@@ -711,7 +794,7 @@ impl<'a, 'i> Relations<'a, 'i> {
         }
         let old_keys: BTreeSet<_> = changes
             .iter()
-            .map(|row| (row.position, Some(row.old.midi())))
+            .map(|row| (row.position, Some(row.old.key())))
             .collect();
         let mut moved = BTreeMap::new();
         for key in old_keys {
@@ -734,7 +817,7 @@ impl<'a, 'i> Relations<'a, 'i> {
             if let Some(mut host) = moved.remove(&change.serial) {
                 host.pitch = Some(change.new);
                 self.tie_hosts
-                    .entry((change.position, Some(change.new.midi())))
+                    .entry((change.position, Some(change.new.key())))
                     .or_default()
                     .push(host);
             }
@@ -768,7 +851,7 @@ impl<'a, 'i> Relations<'a, 'i> {
         } = site;
         if source == head.xml && head.pitch.is_some() {
             self.tie_hosts
-                .entry((position, head.pitch.map(Pitch::midi)))
+                .entry((position, head.pitch.map(Tone::key)))
                 .or_default()
                 .push(TieHost {
                     node: head.xml,
@@ -852,7 +935,11 @@ impl<'a, 'i> Relations<'a, 'i> {
                     return Err(at(
                         row,
                         INVALID_MUSICXML_NOTATION,
-                        format!("Invalid {tag} type"),
+                        format!(
+                            "Check the type attribute {:?} on this {}",
+                            row.attribute("type").unwrap_or(""),
+                            tag.replace('-', " ")
+                        ),
                     ));
                 }
             };
@@ -862,7 +949,8 @@ impl<'a, 'i> Relations<'a, 'i> {
                         return Err(at(
                             row,
                             INVALID_MUSICXML_SLUR,
-                            "Two slur stops with one number differ, and cannot be assigned to one start",
+                            "Two slurs end here with the same number but different markings. \
+                             Check which start belongs to each end",
                         ));
                     }
                     if kind == Kind::Slur && !start {
@@ -894,13 +982,6 @@ impl<'a, 'i> Relations<'a, 'i> {
             let sequence = self.counts.entry(kind).or_default();
             if start {
                 *sequence += 1;
-            }
-            if kind == Kind::Slur && NoteKind::of(&head.head.note) == NoteKind::Rest {
-                return Err(at(
-                    node,
-                    INVALID_MUSICXML_SLUR,
-                    "A slur endpoint requires a pitched head",
-                ));
             }
             let sound = if kind == Kind::Tie {
                 children(source, "tie").find(|mark| {
@@ -941,7 +1022,7 @@ impl<'a, 'i> Relations<'a, 'i> {
         lines: &directions::Lines<'_, '_>,
         out: &mut Output,
     ) -> Result<()> {
-        let mut opens = BTreeMap::<(Kind, &str, Option<i32>), Vec<&Endpoint<'_, '_>>>::new();
+        let mut opens = BTreeMap::<(Kind, &str, Option<Key>), Vec<&Endpoint<'_, '_>>>::new();
         let mut unpaired_stops = Vec::new();
         let mut pairs = Vec::new();
         let mut endpoints: Vec<_> = self
@@ -973,7 +1054,10 @@ impl<'a, 'i> Relations<'a, 'i> {
                 out.notices.push(xml::notice(
                     stop.node,
                     SOURCE_REPAIRED,
-                    format!("Omitted unmatched {} stop", stop.kind.label()),
+                    format!(
+                        "Left out the end of a {} with no start",
+                        stop.kind.label().replace('-', " ")
+                    ),
                 ));
             }
         }
@@ -986,7 +1070,7 @@ impl<'a, 'i> Relations<'a, 'i> {
         let tied_starts: BTreeSet<_> = pairs
             .iter()
             .filter(|(row, _)| row.kind == Kind::Tie)
-            .map(|(row, _)| (tie_site(row), row.scope.1, row.pitch.map(Pitch::midi)))
+            .map(|(row, _)| (tie_site(row), row.scope.1, row.pitch.map(Tone::key)))
             .collect();
         let mut missing_starts: Vec<_> = opens
             .values()
@@ -998,7 +1082,7 @@ impl<'a, 'i> Relations<'a, 'i> {
                     && !tied_starts.contains(&(
                         tie_site(row),
                         row.scope.1,
-                        row.pitch.map(Pitch::midi),
+                        row.pitch.map(Tone::key),
                     ))
             })
             .collect();
@@ -1015,14 +1099,23 @@ impl<'a, 'i> Relations<'a, 'i> {
                 return Err(at(
                     row.sound.unwrap_or(row.node),
                     UNSUPPORTED_MUSICXML_TIE_SEMANTICS,
-                    "A sound or print-only cue tie needs a matching endpoint of its own kind",
+                    "This tie has no matching end. Add the matching playback tie or, between \
+                     silent cues, the matching printed tie",
                 ));
             }
             let stop = recover_tie_stop(row, &self.tie_hosts, out)?;
-            emit_pair(row, &stop, part, source_names, names, out, row.sequence)?;
+            emit_pair(
+                (row, &stop),
+                curve_side(row.node),
+                part,
+                source_names,
+                names,
+                out,
+                row.sequence,
+            )?;
             let hidden = self.hidden_tie_stops.get(&(
                 stop.position,
-                stop.pitch.map(Pitch::midi),
+                stop.pitch.map(Tone::key),
                 stop.scope.1,
             ));
             if let Some([node]) = hidden.map(Vec::as_slice).filter(|nodes| {
@@ -1034,7 +1127,7 @@ impl<'a, 'i> Relations<'a, 'i> {
                 out.notices.push(xml::notice(
                     *node,
                     SOURCE_REPAIRED,
-                    "Retained the sound tie at the removed endpoint's cut",
+                    "Kept the playback tie at the time of the note left out",
                 ));
             } else {
                 out.notices.push(
@@ -1065,10 +1158,26 @@ impl<'a, 'i> Relations<'a, 'i> {
             } else {
                 start.sequence
             };
-            emit_pair(start, stop, part, source_names, names, out, sequence)?;
+            emit_pair(
+                (start, stop),
+                curve_side(start.node),
+                part,
+                source_names,
+                names,
+                out,
+                sequence,
+            )?;
         }
         for (start, stop) in alternate_stops {
-            emit_pair(start, stop, part, source_names, names, out, start.sequence)?;
+            emit_pair(
+                (start, stop),
+                curve_side(start.node),
+                part,
+                source_names,
+                names,
+                out,
+                start.sequence,
+            )?;
             let from = start.name.resolve(part, source_names);
             let to = stop.name.resolve(part, source_names);
             let styles = out.appearance.tie.get_or_insert_with(Vec::new);
@@ -1098,7 +1207,10 @@ impl<'a, 'i> Relations<'a, 'i> {
             out.notices.push(xml::notice(
                 row.node,
                 SOURCE_REPAIRED,
-                format!("Omitted unmatched {} start", row.kind.label()),
+                format!(
+                    "Left out the start of a {} with no end",
+                    row.kind.label().replace('-', " ")
+                ),
             ));
         }
         let mut arpeggios = BTreeMap::new();
@@ -1169,7 +1281,7 @@ impl<'a, 'i> Relations<'a, 'i> {
                     return Err(xml::failure(
                         INVALID_MUSICXML_NON_ARPEGGIATE,
                         None,
-                        "Non-arpeggiate requires exactly one bottom and one top",
+                        "Mark just one bottom and one top for this non-arpeggio bracket",
                     ));
                 }
             }
@@ -1194,8 +1306,11 @@ impl<'a, 'i> Relations<'a, 'i> {
                     head.name.resolve(part, source_names)
                 });
                 if arpeggio {
-                    let rank = |staff, pitch: Option<Pitch>| {
-                        (std::cmp::Reverse(staff), pitch.map(Pitch::diatonic))
+                    let rank = |staff, pitch: Option<Tone>| {
+                        (
+                            std::cmp::Reverse(staff),
+                            pitch.map(|tone| tone.pitch.diatonic()),
+                        )
                     };
                     let limits = rank(bottom.staff, bottom.pitch)..=rank(top.staff, top.pitch);
                     let mut enclosed = Vec::new();
@@ -1216,7 +1331,8 @@ impl<'a, 'i> Relations<'a, 'i> {
                                 mujson_core::Severity::Info,
                                 format!("{part}-arpeggio{}", arpeggio_ordinals[&site]),
                                 format!(
-                                    "The written range includes untagged heads {}",
+                                    "This bracket also covers notes {} that lack the sign. \
+                                     Include those notes or shorten the bracket",
                                     enclosed.join(", ")
                                 ),
                             )
@@ -1315,7 +1431,7 @@ fn match_start(
             return Err(at(
                 stop.node,
                 AMBIGUOUS_MUSICXML_TIE,
-                "Several voices can supply this tie start",
+                "More than one voice could start this tie. Match each end to a single voice",
             ));
         }
     }
@@ -1339,7 +1455,7 @@ fn adjacent(start: &Endpoint<'_, '_>, stop: &Endpoint<'_, '_>, out: &Output) -> 
 
 fn recover_tie_stop<'a, 'i>(
     front: &Endpoint<'a, 'i>,
-    hosts: &BTreeMap<(Position, Option<i32>), Vec<TieHost<'a, 'i>>>,
+    hosts: &BTreeMap<(Position, Option<Key>), Vec<TieHost<'a, 'i>>>,
     out: &Output,
 ) -> Result<Endpoint<'a, 'i>> {
     let end = Position {
@@ -1354,7 +1470,7 @@ fn recover_tie_stop<'a, 'i>(
             at: Rational::ZERO,
         });
     }
-    let pitch = front.pitch.map(Pitch::midi);
+    let pitch = front.pitch.map(Tone::key);
     let candidates: Vec<_> = cuts
         .into_iter()
         .flat_map(|cut| {
@@ -1393,10 +1509,19 @@ fn recover_tie_stop<'a, 'i>(
             .all(|(other_cut, other)| other_cut == cut || rank(other) < rank(host))
     });
     let Some((cut, host)) = result else {
+        let place = front.sound.unwrap_or(front.node);
+        let broken = candidates.is_empty().then(|| {
+            let note = place.ancestors().find(|row| row.has_tag_name("note"))?;
+            super::source::broken_tie(note)
+        });
         return Err(at(
-            front.sound.unwrap_or(front.node),
+            place,
             INVALID_MUSICXML_TIE,
-            "A tie start has no unique connectable endpoint",
+            broken.flatten().unwrap_or_else(|| {
+                "It is not certain which note ends this tie: several notes of its pitch follow it \
+                 at once"
+                    .into()
+            }),
         ));
     };
     Ok(Endpoint {
@@ -1422,7 +1547,7 @@ fn report_repeat_tie(start: &Endpoint<'_, '_>, out: &mut Output) {
     out.notices.push(xml::notice(
         start.node,
         INFERRED_REPEAT_TIE,
-        "The tie connects only on the route visits where the same pitch continues",
+        "The tie sounds only on passes when the same pitch continues",
     ));
 }
 
@@ -1433,7 +1558,13 @@ fn tremolo_count(row: Xml<'_, '_>) -> Result<u8> {
         .parse::<u8>()
         .ok()
         .filter(|n| (1..=8).contains(n))
-        .ok_or_else(|| at(row, INVALID_TREMOLO, "A tremolo needs 1–8 slashes"))
+        .ok_or_else(|| {
+            at(
+                row,
+                INVALID_TREMOLO,
+                "Give this tremolo a whole number of strokes from 1 to 8",
+            )
+        })
 }
 
 fn curve_side(node: Xml<'_, '_>) -> Option<Placement> {
@@ -1450,7 +1581,7 @@ fn slur_side(start: &Endpoint<'_, '_>, stop: &Endpoint<'_, '_>) -> Option<Placem
 }
 
 fn finish_slurs(
-    mut pairs: Vec<(&Endpoint<'_, '_>, &Endpoint<'_, '_>)>,
+    mut pairs: Vec<Pair<'_, '_, '_>>,
     part: &str,
     source_names: &names::SourceNames<'_>,
     names: &mut BTreeSet<usize>,
@@ -1473,10 +1604,44 @@ fn finish_slurs(
         )
     };
     pairs.sort_by_cached_key(order);
+    let mut stated = BTreeMap::<_, Vec<Option<Placement>>>::new();
+    for (start, stop) in &pairs {
+        let sides = stated.entry((start.serial, stop.serial)).or_default();
+        sides.push(slur_side(start, stop));
+    }
     let mut duplicates = BTreeMap::<_, Vec<usize>>::new();
-    let mut kept = Vec::<(&Endpoint<'_, '_>, &Endpoint<'_, '_>)>::new();
+    let mut kept = Vec::<(Pair<'_, '_, '_>, Option<Placement>)>::new();
     for (start, stop) in pairs {
-        let lane = duplicates.entry((start.serial, stop.serial)).or_default();
+        if start.pitch.is_none() && stop.pitch.is_none() {
+            return Err(at(
+                start.node,
+                INVALID_MUSICXML_SLUR,
+                "This slur joins two rests. In MuJSON one of its ends is a note",
+            ));
+        }
+        let ends = (start.serial, stop.serial);
+        let mut side = slur_side(start, stop);
+        if side.is_none() {
+            if let Some((found, reason)) = slurs::side_among(start.node, stop.node, &stated[&ends])
+            {
+                let name = if found == Placement::Above {
+                    "above"
+                } else {
+                    "below"
+                };
+                out.notices.push(xml::notice(
+                    start.node,
+                    SOURCE_REPAIRED,
+                    format!(
+                        "Slur number {} has the same ends as another one and states no side; {reason}, so \
+                         it is {name}",
+                        start.number
+                    ),
+                ));
+                side = Some(found);
+            }
+        }
+        let lane = duplicates.entry(ends).or_default();
         let compare = |a: &Endpoint<'_, '_>, b: &Endpoint<'_, '_>| {
             // Copies with source IDs are merged with the other spans.
             a.node.attribute("id").is_none()
@@ -1485,34 +1650,39 @@ fn finish_slurs(
                     .iter()
                     .all(|attribute| a.node.attribute(*attribute) == b.node.attribute(*attribute))
         };
-        // A slur without a side is another one than a slur with a side: often a
-        // chord has one above, which is written, and one below, which is not.
+        // Those that are equal only by the rules are merged with the other spans.
         if lane.iter().any(|&index| {
-            let (left, right) = kept[index];
-            compare(left, start)
-                && compare(right, stop)
-                && slur_side(left, right) == slur_side(start, stop)
+            let ((left, right), other) = kept[index];
+            compare(left, start) && compare(right, stop) && other == side
         }) {
             out.notices.push(xml::notice(
                 start.node,
                 SOURCE_REPAIRED,
-                "Identical slurs on the same pair of heads were merged",
+                "Kept one copy of the slur between these two notes",
             ));
         } else {
             lane.push(kept.len());
-            kept.push((start, stop));
+            kept.push(((start, stop), side));
         }
     }
-    kept.sort_by_cached_key(order);
-    for (index, (start, stop)) in kept.into_iter().enumerate() {
-        emit_pair(start, stop, part, source_names, names, out, index + 1)?;
+    kept.sort_by_cached_key(|(pair, _)| order(pair));
+    for (index, ((start, stop), side)) in kept.into_iter().enumerate() {
+        emit_pair(
+            (start, stop),
+            side,
+            part,
+            source_names,
+            names,
+            out,
+            index + 1,
+        )?;
     }
     Ok(())
 }
 
 fn emit_pair(
-    start: &Endpoint<'_, '_>,
-    stop: &Endpoint<'_, '_>,
+    (start, stop): Pair<'_, '_, '_>,
+    side: Option<Placement>,
     part: &str,
     source_names: &names::SourceNames<'_>,
     names: &mut BTreeSet<usize>,
@@ -1529,15 +1699,13 @@ fn emit_pair(
                 out.notices.push(xml::notice(
                     node,
                     MUSICXML_TREMOLO_PLACEMENT_LOSS,
-                    "Measured tremolo strokes follow the stems; the explicit placement is omitted",
+                    "The tremolo strokes follow the stems. Left out the separate position",
                 ));
             }
         }
         None
-    } else if start.kind == Kind::Slur {
-        slur_side(start, stop)
     } else {
-        curve_side(start.node)
+        side
     };
     let color = start.node.attribute("color").map(str::to_owned);
     let line_type = start
@@ -1545,16 +1713,33 @@ fn emit_pair(
         .attribute("line-type")
         .filter(|line| *line != "solid" || start.kind == Kind::Slide)
         .map(|line| {
-            line.parse().map_err(|()| {
-                at(
-                    start.node,
-                    INVALID_APPEARANCE_PROPERTIES,
-                    "Value is outside the permitted vocabulary",
-                )
-            })
+            xml::vocabulary(
+                start.node,
+                "line type",
+                line,
+                INVALID_APPEARANCE_PROPERTIES,
+                line.parse(),
+            )
         })
         .transpose()?;
-    let style = placement.is_some() || color.is_some() || line_type.is_some();
+    let inscription = start
+        .node
+        .text()
+        .map(|raw| printed(start.node, raw))
+        .filter(|text| !text.is_empty());
+    let default = match start.kind {
+        Kind::HammerOn => span_label("hammer_on", None),
+        Kind::PullOff => span_label("pull_off", None),
+        _ => None,
+    };
+    let label = match default {
+        Some(SpanLabel::Letter(default)) => inscription
+            .as_ref()
+            .filter(|text| *text != default)
+            .cloned(),
+        _ => None,
+    };
+    let style = placement.is_some() || color.is_some() || line_type.is_some() || label.is_some();
     let id = if start.kind == Kind::Slur {
         source_names
             .authored(start.node)
@@ -1579,11 +1764,6 @@ fn emit_pair(
     } else {
         None
     };
-    let inscription = start
-        .node
-        .text()
-        .map(|raw| printed(start.node, raw))
-        .filter(|text| !text.is_empty());
     match start.kind {
         Kind::Tie => {
             if let Some(sound) = start.sound.or(stop.sound) {
@@ -1591,7 +1771,8 @@ fn emit_pair(
                     return Err(at(
                         sound,
                         UNSUPPORTED_MUSICXML_TIE_SEMANTICS,
-                        "A sound tie has no matching printed tied pair; fix the source before import",
+                        "This playback tie has no matching printed tie. Add both ends of the \
+                         printed tie",
                     ));
                 }
             } else if !(start.cue && stop.cue) {
@@ -1599,13 +1780,14 @@ fn emit_pair(
                     return Err(at(
                         start.node,
                         UNSUPPORTED_MUSICXML_TIE_SEMANTICS,
-                        "Printed tied endpoints require a lawful sound connection with matching sound markers, or two silent cues",
+                        "This printed tie touches a grace note. Add matching playback ties to \
+                         both notes unless both are silent cues",
                     ));
                 }
                 let mut notice = xml::notice(
                     start.node,
                     MUSICXML_TIED_WITHOUT_TIE,
-                    "Printed tied endpoints have no sound tie markers",
+                    "Kept the printed tie even though the file gives no matching playback tie",
                 );
                 notice.severity = mujson_core::Severity::Warning;
                 out.notices.push(notice);
@@ -1682,7 +1864,6 @@ fn emit_pair(
                 id: id.clone(),
                 from,
                 to,
-                text: inscription.filter(|s| s != "H"),
             },
             |row| row.id.as_deref(),
             start.node,
@@ -1694,7 +1875,6 @@ fn emit_pair(
                 id: id.clone(),
                 from,
                 to,
-                text: inscription.filter(|s| s != "P"),
             },
             |row| row.id.as_deref(),
             start.node,
@@ -1717,10 +1897,9 @@ fn emit_pair(
         }
     }
     if let Some(of) = id.filter(|_| style) {
-        push(
-            &mut out.appearance.span,
-            span_style(of, placement, color, line_type),
-        );
+        let mut row = span_style(of, placement, color, line_type);
+        row.text = label;
+        push(&mut out.appearance.span, row);
     }
     report_retained_span(start, stop, out);
     Ok(())
@@ -1732,8 +1911,8 @@ fn report_retained_span(start: &Endpoint<'_, '_>, stop: &Endpoint<'_, '_>, out: 
             source,
             SOURCE_REPAIRED,
             format!(
-                "Retained the printed {} at the same written cut",
-                start.kind.label()
+                "Kept the printed {} at the time of the note left out",
+                start.kind.label().replace('-', " ")
             ),
         ));
     }
@@ -1750,6 +1929,7 @@ pub(super) fn span_style(
         placement,
         color,
         line_type,
+        text: None,
         spread: None,
         enclosure: None,
         language: None,
@@ -1762,558 +1942,6 @@ pub(super) fn span_style(
     }
 }
 
-#[derive(Default)]
-pub(super) struct Lyrics<'a, 'i> {
-    lines: BTreeMap<&'a str, Vec<LyricClaim<'a, 'i>>>,
-    lost: BTreeMap<&'a str, Vec<(Position, &'a str, Xml<'a, 'i>)>>,
-}
-
-fn verse<'a>(row: Xml<'a, '_>) -> &'a str {
-    row.attribute("number")
-        .or_else(|| row.attribute("name"))
-        .unwrap_or("1")
-}
-
-fn lyric_language<'a>(
-    lyric: Xml<'a, '_>,
-    first_text: Option<Xml<'a, '_>>,
-) -> Result<Option<String>> {
-    let lang = ("http://www.w3.org/XML/1998/namespace", "lang");
-    let explicit = first_text
-        .and_then(|text| text.attribute(lang))
-        .or_else(|| lyric.attribute(lang));
-    if let Some(tag) = explicit {
-        return Ok(Some(tag.to_owned()));
-    }
-    let defaults = child(lyric.document().root_element(), "defaults");
-    let mut best = None::<(usize, &'a str)>;
-    let mut conflict = false;
-    for row in defaults
-        .into_iter()
-        .flat_map(|node| children(node, "lyric-language"))
-    {
-        let number = row.attribute("number");
-        let name = row.attribute("name");
-        if number.is_some_and(|number| number != lyric.attribute("number").unwrap_or("1"))
-            || name.is_some() && name != lyric.attribute("name")
-        {
-            continue;
-        }
-        let tag = row.attribute(lang).ok_or_else(|| {
-            at(
-                row,
-                INVALID_MUSICXML_LYRIC_LANGUAGE,
-                "lyric-language needs xml:lang",
-            )
-        })?;
-        let specificity = usize::from(number.is_some()) + usize::from(name.is_some());
-        match best {
-            Some((prior, _)) if specificity < prior => {}
-            Some((prior, old)) if specificity == prior => {
-                conflict |= !tag.eq_ignore_ascii_case(old)
-            }
-            _ => {
-                best = Some((specificity, tag));
-                conflict = false;
-            }
-        }
-    }
-    if conflict {
-        return Err(at(
-            lyric,
-            INVALID_MUSICXML_LYRIC_LANGUAGE,
-            "Conflicting lyric-language defaults match this line",
-        ));
-    }
-    Ok(best.map(|(_, tag)| tag.to_owned()))
-}
-
-struct LyricClaim<'a, 'i> {
-    node: Xml<'a, 'i>,
-    at: Position,
-    voice: &'a str,
-    staff: u16,
-    language: Option<String>,
-    syllable: Syllable,
-    /// Whether every head of its item is a silent cue head.
-    silent: bool,
-    starts_word: bool,
-    ends_word: bool,
-    times: Option<Vec<u32>>,
-    style: Option<LyricStyle>,
-}
-
-impl<'a, 'i> Lyrics<'a, 'i> {
-    pub(super) fn mark_loss(&mut self, row: Xml<'a, 'i>, at: Position, voice: &'a str) {
-        if !xml::hidden(row)
-            && children(row, "text").any(|text| {
-                !xml::hidden(text)
-                    && text
-                        .text()
-                        .is_some_and(|ink| !mujson_core::blank_printed_text(ink))
-            })
-        {
-            self.lost
-                .entry(verse(row))
-                .or_default()
-                .push((at, voice, row));
-        }
-    }
-
-    pub(super) fn observe(
-        &mut self,
-        head: &SourceHead<'a, 'i>,
-        at_pos: Position,
-        voice: &'a str,
-        silent: bool,
-        out: &mut Output,
-        target: impl Fn() -> String,
-    ) -> Result<bool> {
-        let mut used = false;
-        let mut seen = Vec::new();
-        for row in children(head.xml, "lyric") {
-            if seen.iter().any(|&old| xml::same_element(old, row)) {
-                out.notices.push(xml::notice(
-                    row,
-                    DUPLICATE_MUSICXML_LYRIC,
-                    "Identical duplicate syllable on this head was merged",
-                ));
-                continue;
-            }
-            seen.push(row);
-            if !xml::printed_lyric(head.xml, row) {
-                out.notices.push(xml::notice(
-                    row,
-                    UNPRINTED_LYRIC_DROPPED,
-                    "Omitted an unprinted lyric",
-                ));
-                continue;
-            }
-            let is_arc = |text| matches!(text, "\u{203f}" | "\u{e550}" | "\u{e551}" | "\u{e552}");
-            let unsupported_elision = elements(row).any(|piece| {
-                let raw = piece
-                    .text()
-                    .unwrap_or("")
-                    .trim_matches(|ch: char| ch.is_ascii_whitespace());
-                if piece.has_tag_name("elision") {
-                    piece.attribute("smufl").map_or_else(
-                        || !raw.trim().is_empty() && !is_arc(raw),
-                        |glyph| !glyph.starts_with("lyricsElision"),
-                    )
-                } else {
-                    piece.has_tag_name("text")
-                        && !is_arc(raw)
-                        && raw.chars().any(|ch| matches!(ch, '\u{e550}' | '\u{e552}'))
-                }
-            });
-            if unsupported_elision {
-                self.mark_loss(row, at_pos, voice);
-                out.notices.push(xml::notice(
-                    row,
-                    MUSICXML_LYRIC_ELISION_LOSS,
-                    "Omitted a lyric with an unsupported elision",
-                ));
-                continue;
-            }
-            let mut runs: Vec<_> = elements(row)
-                .filter_map(|piece| match piece.tag_name().name() {
-                    "text" if xml::hidden(piece) => {
-                        out.notices.push(xml::notice(
-                            piece,
-                            UNPRINTED_LYRIC_DROPPED,
-                            "Omitted an unprinted lyric fragment",
-                        ));
-                        None
-                    }
-                    "text" => piece.text().map(|text| (piece, text)),
-                    "elision" => Some((piece, "")),
-                    _ => None,
-                })
-                .collect();
-            let mut underscore = None;
-            for (piece, raw) in runs.iter_mut().rev() {
-                if piece.has_tag_name("elision") {
-                    break;
-                }
-                let prefix = raw.trim_end_matches(|character: char| {
-                    character == '_' || character.is_whitespace()
-                });
-                if raw[prefix.len()..].contains('_') {
-                    underscore.get_or_insert(*piece);
-                }
-                if underscore.is_some() {
-                    *raw = prefix;
-                }
-                if !prefix.is_empty() {
-                    break;
-                }
-            }
-            if let Some(piece) = underscore {
-                out.notices.push(xml::notice(
-                    piece,
-                    MUSICXML_LYRIC_UNDERSCORE_EXTENDER,
-                    "Read trailing underscores as a lyric extender",
-                ));
-            }
-            let mut first_run: Option<Xml<'_, '_>> = None;
-            let mut text = PrintedText::default();
-            for (piece, raw) in runs {
-                if piece.has_tag_name("elision") {
-                    if piece.text().is_none_or(|raw| raw.trim().is_empty())
-                        && !piece.has_attribute("smufl")
-                    {
-                        text.push_text(" ", Emphasis::Plain);
-                    } else {
-                        text.push_glyph(
-                            mujson_core::printed_glyph("lyricsElision").expect("lyric glyph"),
-                        );
-                    }
-                } else if !mujson_core::blank_printed_text(raw) {
-                    // A standalone undertie is a separator, including when
-                    // MusicXML writes it as a styled text run.
-                    if !is_arc(raw.trim()) {
-                        if let Some(first) = first_run {
-                            if [
-                                "font-family",
-                                "font-size",
-                                "font-style",
-                                "font-weight",
-                                "color",
-                            ]
-                            .iter()
-                            .any(|&attr| first.attribute(attr) != piece.attribute(attr))
-                            {
-                                out.notices.push(xml::notice(
-                                    piece,
-                                    MUSICXML_PRINTED_RUN_STYLE_LOSS,
-                                    "Lyric fragments share one syllable style",
-                                ));
-                            }
-                        } else {
-                            first_run = Some(piece);
-                        }
-                    }
-                    let raw = if is_arc(raw.trim()) { raw.trim() } else { raw };
-                    presentation::append(&mut text, raw, Emphasis::Plain);
-                } else if raw.chars().all(char::is_whitespace) {
-                    text.push_text(raw, Emphasis::Plain);
-                }
-            }
-            let text = text.tidy().to_string();
-            if text.is_empty() {
-                continue;
-            }
-            if NoteKind::of(&head.head.note) == NoteKind::Rest {
-                self.mark_loss(row, at_pos, voice);
-                out.notices.push(xml::notice(
-                    row,
-                    MUSICXML_REST_LYRIC_LOSS,
-                    "Omitted the unsupported lyric",
-                ));
-                continue;
-            }
-            let number = verse(row);
-            let first_text = child(row, "text");
-            let language = lyric_language(row, first_text)?;
-            let extender = (underscore.is_some()
-                || child(row, "extend")
-                    .is_some_and(|node| node.attribute("type").is_none_or(|kind| kind == "start")))
-            .then_some(true);
-            let times = row
-                .attribute("time-only")
-                .map(|raw| routes::passes(row, raw))
-                .transpose()?;
-            let font_node = first_text
-                .filter(|text| {
-                    text.attributes().any(|attr| {
-                        matches!(attr.name(), "font-style" | "font-weight" | "font-size")
-                    })
-                })
-                .unwrap_or(row);
-            let font = presentation::font(font_node, true)?;
-            let placement = row
-                .attribute("placement")
-                .map(|side| xml::vocabulary(row, side, INVALID_APPEARANCE_PROPERTIES))
-                .transpose()?;
-            let alignment = row
-                .attribute("halign")
-                .or_else(|| row.attribute("justify"))
-                .or_else(|| first_text.and_then(|text| text.attribute("halign")))
-                .map(str::to_owned);
-            let color = row
-                .attribute("color")
-                .or_else(|| first_text.and_then(|text| text.attribute("color")))
-                .map(str::to_owned);
-            let id = target();
-            let style =
-                (font.is_some() || placement.is_some() || color.is_some() || alignment.is_some())
-                    .then(|| LyricStyle {
-                        of: id.clone(),
-                        line: 0,
-                        bracketed: None,
-                        enclosure: None,
-                        alignment,
-                        placement,
-                        color,
-                        size: None,
-                        font,
-                    });
-            let syllable = Syllable {
-                note_id: id,
-                extender,
-                text,
-            };
-            let (starts_word, ends_word) = match value(row, "syllabic").unwrap_or("single") {
-                "single" => (true, true),
-                "begin" => (true, false),
-                "middle" => (false, false),
-                "end" => (false, true),
-                _ => return Err(at(row, INVALID_MUSICXML_LYRIC, "Invalid syllabic value")),
-            };
-            self.lines.entry(number).or_default().push(LyricClaim {
-                node: row,
-                syllable,
-                at: at_pos,
-                voice,
-                staff: head.staff,
-                language,
-                silent,
-                starts_word,
-                ends_word,
-                times,
-                style,
-            });
-            used = true;
-        }
-        Ok(used)
-    }
-
-    pub(super) fn finish(
-        mut self,
-        part: &str,
-        homes: &BTreeMap<&str, (String, u16)>,
-        out: &mut Output,
-    ) -> Result<()> {
-        let mut rows = Vec::new();
-        let mut lines: Vec<_> = self.lines.into_iter().collect();
-        lines.sort_by_key(|(_, claims)| claims.iter().map(|row| row.node.range().start).min());
-        let number = |label: &str| label.parse::<u32>().ok().filter(|n| *n != 0);
-        let mut numeric: Vec<_> = lines
-            .iter_mut()
-            .filter_map(|(label, claims)| number(label).map(|rank| (rank, std::mem::take(claims))))
-            .collect();
-        numeric.sort_by_key(|(rank, _)| *rank);
-        // Named verses keep the slots in which the source first prints them.
-        let mut numeric = numeric.into_iter();
-        let mut parallel = Vec::new();
-        let mut primary = Vec::new();
-        let mut rounds = BTreeMap::<Option<String>, u32>::new();
-        for (label, claims) in lines {
-            let (label, claims) = if number(label).is_some() {
-                let (_, claims) = numeric.next().expect("numbered verse slot");
-                (verse(claims[0].node), claims)
-            } else {
-                (label, claims)
-            };
-            let language = claims
-                .iter()
-                .find_map(|claim| claim.language.as_ref())
-                .cloned();
-            let round = rounds
-                .entry(language.as_ref().map(|lang| lang.to_ascii_lowercase()))
-                .or_default();
-            *round += 1;
-            let mut locations = BTreeMap::<_, BTreeSet<_>>::new();
-            let mut cuts = BTreeMap::new();
-            let mut shared = None;
-            for claim in &claims {
-                locations.entry(claim.voice).or_default().insert((
-                    claim.staff,
-                    claim.node.attribute("placement") == Some("above"),
-                ));
-                // Words under a cue note are not sung beside those of a voice.
-                if !claim.silent
-                    && cuts
-                        .insert(claim.at, claim.voice)
-                        .is_some_and(|earlier| earlier != claim.voice)
-                {
-                    shared.get_or_insert(claim.node);
-                }
-            }
-            let distinct = locations.values().all(|places| places.len() == 1)
-                && locations.values().flatten().collect::<BTreeSet<_>>().len() == locations.len();
-            if let Some(source) = shared.filter(|_| distinct) {
-                out.notices.push(xml::notice(source, MUSICXML_PARALLEL_LYRIC_LINES,
-                    "A shared lyric number on simultaneous voices with distinct print positions was split into parallel lines"));
-                let mut by_voice = BTreeMap::<_, Vec<_>>::new();
-                for claim in claims {
-                    by_voice.entry(claim.voice).or_default().push(claim);
-                }
-                let mut lines: Vec<_> = by_voice.into_values().collect();
-                lines.sort_by_key(|claims| homes.get(claims[0].voice).map(|(name, _)| name));
-                let mut lines = lines.into_iter();
-                primary.push((
-                    label,
-                    language.clone(),
-                    lines.next().expect("parallel voices"),
-                    None,
-                ));
-                parallel
-                    .extend(lines.map(|claims| (label, language.clone(), claims, Some(*round))));
-            } else {
-                primary.push((label, language, claims, None));
-            }
-        }
-        for (label, language, mut claims, parallel_round) in primary.into_iter().chain(parallel) {
-            // Of two notes at one moment, one may end the word before the other's.
-            claims.sort_by_key(|row| (row.at, row.starts_word, row.silent));
-            claims.dedup_by(|a, b| {
-                a.at == b.at
-                    && a.syllable == b.syllable
-                    && a.starts_word == b.starts_word
-                    && a.ends_word == b.ends_word
-                    && a.language == b.language
-                    && a.times == b.times
-                    && a.style == b.style
-            });
-            let mut slots = BTreeSet::new();
-            for claim in &claims {
-                if !slots.insert((claim.at, claim.voice)) {
-                    return Err(at(
-                        claim.node,
-                        LYRIC_SLOT_CONFLICT,
-                        "One lyric line can have only one written syllable at each onset in a voice",
-                    ));
-                }
-            }
-            let times = claims.first().and_then(|row| row.times.clone());
-            let mut words = Vec::new();
-            let mut pending = Vec::new();
-            let voice = claims
-                .first()
-                .map(|row| row.voice)
-                .filter(|&voice| claims.iter().all(|row| row.voice == voice));
-            let losses = self.lost.entry(label).or_default();
-            losses.sort_by_key(|(cut, _, row)| (*cut, row.range().start));
-            let mut lost = losses
-                .iter()
-                .filter(|(_, lane, _)| voice.is_none_or(|voice| voice == *lane))
-                .peekable();
-            let mut broken = false;
-            let mut after_cue = false;
-            let mut last = None;
-            let line = u32::try_from(rows.len() + 1).expect("bounded lyric count");
-            let path = format!("/lyrics/{}/{}", super::source::escape(part), rows.len());
-            if let Some(first) = claims.first() {
-                out.origins.record(path.clone(), None, first.node);
-            }
-            for claim in claims {
-                last = Some(claim.node);
-                if claim.times != times {
-                    return Err(at(
-                        claim.node,
-                        UNSUPPORTED_MUSICXML_LYRIC,
-                        "One lyric line requires the same time-only pass set",
-                    ));
-                }
-                while lost.peek().is_some_and(|(cut, _, row)| {
-                    (*cut, row.range().start) < (claim.at, claim.node.range().start)
-                }) {
-                    let (_, _, row) = lost.next().expect("next loss");
-                    apply_lyric_loss(*row, &mut broken, &mut pending, &mut words);
-                }
-                if !broken && claim.starts_word != pending.is_empty() {
-                    if !(claim.silent || after_cue) {
-                        return Err(at(
-                            claim.node,
-                            INVALID_MUSICXML_LYRIC,
-                            "Syllabic sequence cannot form complete words",
-                        ));
-                    }
-                    divided(claim.node, out);
-                }
-                after_cue = claim.silent;
-                if claim.starts_word && !pending.is_empty() {
-                    words.push(LyricWord(std::mem::take(&mut pending)));
-                }
-                if claim.starts_word || claim.ends_word {
-                    broken = false;
-                }
-                out.origins.record(
-                    format!("{path}/words/{}/{}", words.len(), pending.len()),
-                    None,
-                    claim.node,
-                );
-                pending.push(claim.syllable);
-                if claim.ends_word {
-                    words.push(LyricWord(std::mem::take(&mut pending)));
-                }
-                if let Some(mut style) = claim.style {
-                    style.line = line;
-                    out.origins.push(
-                        &mut out.appearance.lyric,
-                        "/appearance/lyric",
-                        style,
-                        |_| None,
-                        claim.node,
-                    );
-                }
-            }
-            for (_, _, row) in lost {
-                apply_lyric_loss(*row, &mut broken, &mut pending, &mut words);
-            }
-            if !pending.is_empty() {
-                let last = last.expect("open word contains a syllable");
-                if !after_cue {
-                    return Err(at(last, INVALID_MUSICXML_LYRIC, "Unclosed lyric word"));
-                }
-                divided(last, out);
-                words.push(LyricWord(pending));
-            }
-            if !words.is_empty() {
-                rows.push(LyricLine {
-                    language,
-                    times: times.or_else(|| parallel_round.map(|round| vec![round])),
-                    of: None,
-                    words,
-                });
-            }
-        }
-        if !rows.is_empty() {
-            out.lyrics.push((part.into(), rows));
-        }
-        Ok(())
-    }
-}
-
-/// Report a word that a syllable under a cue note leaves without its beginning
-/// or end: its syllables are kept, as words of their own.
-fn divided(node: Xml<'_, '_>, out: &mut Output) {
-    out.notices.push(xml::notice(
-        node,
-        MUSICXML_CUE_LYRIC_DIVIDED,
-        "The syllables at a cue note form no complete word and were kept as separate words",
-    ));
-}
-
-fn apply_lyric_loss(
-    row: Xml<'_, '_>,
-    broken: &mut bool,
-    pending: &mut Vec<Syllable>,
-    words: &mut Vec<LyricWord>,
-) {
-    match xml::value(row, "syllabic") {
-        Some("begin" | "middle") => *broken = true,
-        Some("end") => {
-            *broken = false;
-            if !pending.is_empty() {
-                words.push(LyricWord(std::mem::take(pending)));
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(super) fn observe_grace_stem(node: Xml<'_, '_>, out: &mut Output) {
     if let Some(stem) = child(node, "stem").filter(|stem| {
         xml::hidden(*stem) || matches!(stem.text().map(str::trim), Some("none" | "double"))
@@ -2321,7 +1949,7 @@ pub(super) fn observe_grace_stem(node: Xml<'_, '_>, out: &mut Output) {
         out.notices.push(xml::notice(
             stem,
             MUSICXML_GRACE_STEM_LOSS,
-            "The grace uses its default stem",
+            "Left out the separate stem setting for this grace note. Used its usual stem",
         ));
     }
 }
@@ -2340,7 +1968,7 @@ impl PartReader<'_, '_, '_> {
             .collect::<Vec<_>>();
         if let [owner] = stacks.as_slice() {
             let mut pitch_order: Vec<_> = (0..heads.len()).collect();
-            let pitch = |index: usize| heads[index].pitch.map(Pitch::midi);
+            let pitch = |index: usize| heads[index].pitch.map(Tone::key);
             pitch_order.sort_by_key(|&index| std::cmp::Reverse(pitch(index)));
             let entries = heads[*owner]
                 .head
@@ -2371,24 +1999,38 @@ impl PartReader<'_, '_, '_> {
                 out.notices.push(xml::notice(
                     source,
                     MUSICXML_FINGERING_STACK_LOSS,
-                    "The figures remain on their source head because the stack has no unique distribution",
+                    "Kept the numbers on the original note because it is unclear how to divide them \
+                     among the notes",
                 ));
             }
-            for (index, &source) in head.fingering_sources.iter().enumerate() {
-                if let Some(side) = source.attribute("placement") {
-                    let side = xml::vocabulary(source, side, INVALID_APPEARANCE_PROPERTIES)?;
+            for (index, &(source, bracketed)) in head.fingering_sources.iter().enumerate() {
+                let side = source
+                    .attribute("placement")
+                    .map(|side| {
+                        xml::vocabulary(
+                            source,
+                            "placement",
+                            side,
+                            INVALID_APPEARANCE_PROPERTIES,
+                            side.parse(),
+                        )
+                    })
+                    .transpose()?;
+                let font = presentation::font(source, true)?;
+                let color = source.attribute("color").map(str::to_owned);
+                if side.is_some() || font.is_some() || color.is_some() || bracketed {
                     self.names.insert(head.serial());
                     push(
                         &mut out.appearance.fingering,
                         FingeringStyle {
                             of: head.name(&self.id, self.source_names),
                             entry: (index + 1) as u32,
-                            bracketed: None,
+                            bracketed: bracketed.then(|| "round".into()),
                             enclosure: None,
-                            placement: Some(side),
-                            color: None,
+                            placement: side,
+                            color,
                             size: None,
-                            font: None,
+                            font,
                         },
                     );
                 }
@@ -2396,10 +2038,13 @@ impl PartReader<'_, '_, '_> {
         }
         Ok(())
     }
+}
 
+impl<'a, 'i> PartReader<'a, 'i, '_> {
     pub(super) fn note_appearance(
         &mut self,
-        head: &SourceHead<'_, '_>,
+        head: &SourceHead<'a, 'i>,
+        place: Position,
         playable_cue: bool,
         out: &mut Output,
     ) -> Result<()> {
@@ -2413,31 +2058,38 @@ impl PartReader<'_, '_, '_> {
                 out.notices.push(xml::notice(
                     notehead,
                     MUSICXML_REST_NOTEHEAD_LOSS,
-                    "The rest uses its standard glyph",
+                    "Used the usual sign for this rest",
                 ));
             }
             match (value(rest, "display-step"), value(rest, "display-octave")) {
+                (Some(_), _) if self.tablatures.has(head.staff) => out.notices.push(xml::notice(
+                    rest,
+                    MUSICXML_TABLATURE_LOSS,
+                    "The place of this rest on a tablature was left out",
+                )),
                 (Some(step), Some(octave))
-                    if matches!(step, "A" | "B" | "C" | "D" | "E" | "F" | "G")
-                        && octave.parse::<u8>().is_ok_and(|octave| octave <= 9) =>
+                    if octave.parse::<u8>().is_ok_and(|octave| octave <= 9)
+                        && percussion::diatonic(step, octave).is_some() =>
                 {
-                    self.names.insert(head.serial());
-                    push(
-                        &mut out.appearance.position,
-                        PositionStyle {
-                            of: head.name(&self.id, self.source_names),
-                            pitch: format!("{step}{octave}"),
-                        },
-                    );
+                    self.rests.push(RestPlace {
+                        node,
+                        of: head.name,
+                        staff: head.staff,
+                        at: place,
+                        diatonic: percussion::diatonic(step, octave).expect("checked"),
+                    });
                 }
                 (None, None) => {}
-                _ => {
-                    return Err(at(
-                        rest,
-                        INVALID_MUSICXML_APPEARANCE,
-                        "Rest display requires a step A..G and octave pair",
-                    ));
-                }
+                (step, octave) => out.notices.push(xml::notice(
+                    rest,
+                    SOURCE_REPAIRED,
+                    format!(
+                        "The position {}{} given for this rest is not a pitch MuJSON can write. \
+                         Used the usual position for the rest",
+                        step.unwrap_or("(no step)"),
+                        octave.unwrap_or("(no octave)")
+                    ),
+                )),
             }
         }
         let mut dots = children(node, "dot");
@@ -2454,7 +2106,15 @@ impl PartReader<'_, '_, '_> {
                     DotStyle {
                         of: head.name(&self.id, self.source_names),
                         placement: side
-                            .map(|side| xml::vocabulary(dot, side, INVALID_APPEARANCE_PROPERTIES))
+                            .map(|side| {
+                                xml::vocabulary(
+                                    dot,
+                                    "placement",
+                                    side,
+                                    INVALID_APPEARANCE_PROPERTIES,
+                                    side.parse(),
+                                )
+                            })
                             .transpose()?,
                         color: ink,
                         size: None,
@@ -2463,26 +2123,60 @@ impl PartReader<'_, '_, '_> {
             }
         }
         if NoteKind::of(note) != NoteKind::Rest {
-            if let Some(notehead) = child(node, "notehead") {
-                let shape = notehead
-                    .text()
-                    .map(str::trim)
-                    .filter(|shape| !matches!(*shape, "normal" | "other"))
-                    .map(|shape| {
-                        shape.replace([' ', '-'], "_").parse().map_err(|()| {
-                            at(
-                                notehead,
-                                INVALID_APPEARANCE_PROPERTIES,
-                                "Value is outside the permitted vocabulary",
+            let shape = percussion::notehead(node)?;
+            let instrument = head.pitch.and_then(|tone| tone.instrument);
+            let instrument = instrument.map(|index| &self.percussion.instruments[index]);
+            let usual = instrument.and_then(|row| row.notehead);
+            let shape = (shape != usual.unwrap_or(NoteheadShape::Normal)).then_some(shape);
+            if let Some(instrument) = instrument {
+                let position = self.percussion.place(node)?;
+                if position.is_none() {
+                    out.notices.push(xml::notice(
+                        node,
+                        SOURCE_REPAIRED,
+                        if percussion::without_place(node) {
+                            "This unpitched note has no place on the staff. Used the usual place for its \
+                             instrument or the middle line if none is given".into()
+                        } else {
+                            format!(
+                                "This note stands at {}, far from any staff; it was read at the usual place of \
+                                 its instrument",
+                                percussion::written_place(node)
                             )
-                        })
-                    })
-                    .transpose()?;
-                let filled = notehead.attribute("filled").map(|value| value == "yes");
-                let color = notehead.attribute("color").map(str::to_owned);
-                let bracketed =
-                    (notehead.attribute("parentheses") == Some("yes")).then(|| "round".into());
-                let smufl = notehead.attribute("smufl").map(str::to_owned);
+                        },
+                    ));
+                }
+                if let Some(position) = position.filter(|place| *place != instrument.position) {
+                    self.names.insert(head.serial());
+                    let of = head.name(&self.id, self.source_names);
+                    push(&mut out.appearance.position, PositionStyle { of, position });
+                }
+            }
+            let tablature = self.tablatures.has(head.staff);
+            let fret =
+                |shape: &NoteheadShape| matches!(shape, NoteheadShape::Normal | NoteheadShape::X);
+            let notehead = child(node, "notehead");
+            if let Some(row) = notehead.filter(|row| {
+                tablature
+                    && (shape.is_some_and(|shape| !fret(&shape))
+                        || row.has_attribute("filled")
+                        || row.has_attribute("smufl"))
+            }) {
+                out.notices.push(xml::notice(
+                    row,
+                    MUSICXML_TABLATURE_LOSS,
+                    "A tablature prints frets and crosses, no other notehead; the look of this one \
+                     was left out",
+                ));
+            }
+            let shape = shape.filter(|shape| !tablature || fret(shape));
+            if shape.is_some() || notehead.is_some() {
+                let written = |name| notehead.and_then(|row| row.attribute(name));
+                let glyph = |name| written(name).filter(|_| !tablature);
+                let filled = glyph("filled").map(|value| value == "yes");
+                let color = written("color").map(str::to_owned);
+                let bracketed = (written("parentheses") == Some("yes")).then(|| "round".into());
+                let smufl = glyph("smufl").map(str::to_owned);
                 if shape.is_some()
                     || filled.is_some()
                     || bracketed.is_some()
@@ -2505,6 +2199,7 @@ impl PartReader<'_, '_, '_> {
                 }
             }
         }
+        self.string_appearance(head, out)?;
         let color = node.attribute("color").map(str::to_owned);
         let size = child(node, "type")
             .filter(|value| xml::printed_note_sign(node, *value))
@@ -2656,8 +2351,8 @@ fn mark_styles(
                 "strong-accent" if mark.attribute("type") == Some("down") => {
                     "strong_accent_down".into()
                 }
-                "fingering" | "other-articulation" | "hammer-on" | "pull-off" | "tremolo"
-                | "wavy-line" => continue,
+                "fingering" | "string" | "fret" | "other-articulation" | "hammer-on"
+                | "pull-off" | "tremolo" | "wavy-line" => continue,
                 tag => tag.replace('-', "_"),
             };
             let parsed = kind.parse::<MarkKind>();
@@ -2678,13 +2373,13 @@ fn mark_styles(
                 _ => None,
             };
             if placement.is_some() || color.is_some() || glyph.is_some() {
-                let kind = parsed.map_err(|()| {
-                    at(
-                        mark,
-                        INVALID_APPEARANCE_PROPERTIES,
-                        "Value is outside the permitted vocabulary",
-                    )
-                })?;
+                let kind = xml::vocabulary(
+                    mark,
+                    "printed sign",
+                    mark.tag_name().name(),
+                    INVALID_APPEARANCE_PROPERTIES,
+                    parsed,
+                )?;
                 let mut style = mark_style(of(), kind, placement, color);
                 style.smufl = glyph.map(str::to_owned);
                 if let Some(copy) = styles.iter_mut().find(|earlier| {
@@ -2718,18 +2413,17 @@ pub(super) fn mark_style(
         mark,
         order: None,
         bracketed: None,
-        enclosure: None,
         smufl: None,
         with_natural: None,
         placement,
         color,
         size: None,
-        font: None,
     }
 }
 
 pub(super) fn representative(heads: &[SourceHead<'_, '_>]) -> usize {
-    mujson_core::representative_head(heads.iter().map(|head| head.pitch)).unwrap_or(0)
+    mujson_core::representative_head(heads.iter().map(|head| head.pitch.map(|tone| tone.pitch)))
+        .unwrap_or(0)
 }
 
 pub(super) fn item_appearance(
@@ -2784,7 +2478,7 @@ pub(super) fn item_appearance(
             out.notices.push(xml::notice(
                 stem,
                 MUSICXML_GRACE_STEM_LOSS,
-                "The grace uses its default stem",
+                "Left out the separate stem setting for this grace note. Used its usual stem",
             ));
             None
         } else {

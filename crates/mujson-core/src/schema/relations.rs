@@ -2,6 +2,7 @@ use super::*;
 use crate::codes::*;
 use crate::names::{target, RecordKind as Kind, Target};
 use crate::scalar::{Auto, Rule::*, NOTE, SCOPE, STAFF};
+use crate::DerivationRule as By;
 
 const TEXT: &str = INVALID_PRINTED_TEXT;
 const DIR_LOCAL: crate::scalar::Rule = Local(INVALID_DIRECTION_POSITION);
@@ -10,6 +11,10 @@ const ROUTE: &str = INVALID_ROUTE;
 const SPAN_P: crate::scalar::Rule = Position(false, INVALID_ANCHOR_POSITION);
 const PEDAL_P: crate::scalar::Rule = Position(false, INVALID_PEDAL_POSITION);
 const SIGN: Target = target(&[Kind::Text, Kind::Line], INVALID_CHOICE);
+const NOTE_OR_REST: Target = target(
+    &[Kind::Note, Kind::GraceNote, Kind::Rest],
+    INVALID_ANCHOR_EVENT,
+);
 const DIRECTION_STAFF: Target = target(&[Kind::Staff, Kind::OssiaStaff], INVALID_DIRECTION_SCOPE);
 
 record!(
@@ -35,8 +40,8 @@ record!(
     at [default]: Option<String> => DIR_LOCAL;
     /// The printed mark.
     text: String => Print(false, Auto::Forbid, TEXT);
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
 });
 record!(
     /// A chord symbol.
@@ -50,8 +55,8 @@ record!(
     /// The text printed in place of the symbol; omitted, the symbol in its style (rule
     /// `harmony_style`).
     text [default]: Option<String> => Print(false, Auto::Omit, TEXT);
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
 });
 record!(
     /// The figured bass at one cut.
@@ -60,8 +65,8 @@ record!(
     at [default]: Option<String> => DIR_LOCAL;
     /// The staff at which the figures stand.
     staff: String => Required(INVALID_DIRECTION), Ref(DIRECTION_STAFF);
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
     /// The figures, from top to bottom.
     figures: Vec<Figure>;
 });
@@ -90,8 +95,8 @@ record!(
     value [default]: Option<String> => Dynamic;
     /// The text printed in place of the dynamic sign; `${auto}` inserts the sign.
     text [default]: Option<String> => Print(false, Auto::Allow, TEXT);
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
 });
 record!(
     /// Printed words at a staff.
@@ -102,8 +107,8 @@ record!(
     staff: String => Required(INVALID_DIRECTION), Ref(DIRECTION_STAFF);
     /// The words.
     text: String => Print(false, Auto::Forbid, TEXT);
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
 });
 record!(
     /// A tempo mark, for the whole score.
@@ -120,8 +125,8 @@ record!(
     bpm [default]: Option<serde_json::Number> => Bpm;
     /// The right side of an equation of note values, in place of `bpm`.
     equals [default]: Option<String> => MetronomeValue;
-    times [default]: Option<Vec<u32>> => Times(DIR_PASSES);
-    of [default]: Option<[String; 2]> => Range(DIR_PASSES);
+    times [default]: Option<Vec<u32>> => Times(DIR_PASSES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(DIR_PASSES), Derived(&[By::PassSetOf]);
 });
 
 record!(
@@ -168,10 +173,10 @@ record!(
     /// A slur.
     Slur, "$record", Span {
     id [default]: Option<String>;
-    /// The head where the slur starts.
-    from: String => NotePoint(NOTE, false);
-    /// The head where the slur ends.
-    to: String => NotePoint(NOTE, false);
+    /// The head or rest where the slur starts.
+    from: String => NotePoint(NOTE_OR_REST, false);
+    /// The head or rest where the slur ends.
+    to: String => NotePoint(NOTE_OR_REST, false);
 });
 record!(
     /// A line that shows the course of a voice; printed only.
@@ -183,7 +188,7 @@ record!(
     to: String => NotePoint(NOTE, false);
 });
 macro_rules! labeled_span {
-    ($(#[doc = $doc:literal])+ $name:ident, $default:literal, $auto:ident) => {
+    ($(#[doc = $doc:literal])+ $name:ident) => {
         record!(
             $(#[doc = $doc])+
             $name, "$record", Span {
@@ -192,27 +197,37 @@ macro_rules! labeled_span {
             from: String => NotePoint(NOTE, true);
             /// The point where the line ends: a head, or `n@end` for the end of its note.
             to: String => NotePoint(NOTE, true);
-            /// The printed text; empty, only the line or arc is printed.
-            text [default]: Option<String> => Print(true, Auto::$auto, TEXT), Default($default);
+            /// The printed text; empty, only the line is printed.
+            text [default]: Option<String> => Print(true, Auto::Forbid, TEXT), Default("");
         });
     };
 }
 labeled_span!(
     /// A glissando between two points.
-    Glissando, "", Forbid
+    Glissando
 );
 labeled_span!(
     /// A slide between two points.
-    Slide, "", Forbid
+    Slide
 );
-labeled_span!(
+record!(
     /// A hammer-on between two points.
-    HammerOn, "H", Omit
-);
-labeled_span!(
+    HammerOn, "$record", Span {
+    id [default]: Option<String>;
+    /// The point where the arc starts: a head, or `n@end` for the end of its note.
+    from: String => NotePoint(NOTE, true);
+    /// The point where the arc ends: a head, or `n@end` for the end of its note.
+    to: String => NotePoint(NOTE, true);
+});
+record!(
     /// A pull-off between two points.
-    PullOff, "P", Omit
-);
+    PullOff, "$record", Span {
+    id [default]: Option<String>;
+    /// The point where the arc starts: a head, or `n@end` for the end of its note.
+    from: String => NotePoint(NOTE, true);
+    /// The point where the arc ends: a head, or `n@end` for the end of its note.
+    to: String => NotePoint(NOTE, true);
+});
 record!(
     /// A chord broken from one head to another.
     Arpeggio, "$record", Span {
@@ -238,7 +253,7 @@ record!(
     Tremolo, "$record", Span {
     id [default]: Option<String>;
     /// The first or only note; for a chord, its representative head.
-    from: String => Ref(target(&[Kind::Note, Kind::Unpitched], INVALID_ANCHOR_EVENT));
+    from: String => Ref(target(&[Kind::Note], INVALID_ANCHOR_EVENT));
     /// The second note; omitted, the first is repeated.
     to [default]: Option<String> => Ref(target(&[Kind::Note], INVALID_ANCHOR_EVENT));
     /// The number of slashes.
@@ -256,8 +271,8 @@ record!(
     kind: HairpinKind;
     /// The part, staff or voice concerned; omitted, the whole score.
     scope [default]: Option<String> => Ref(SCOPE);
-    times [default]: Option<Vec<u32>> => Times(INVALID_HAIRPIN_TIMES);
-    of [default]: Option<[String; 2]> => Range(INVALID_HAIRPIN_TIMES);
+    times [default]: Option<Vec<u32>> => Times(INVALID_HAIRPIN_TIMES), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(INVALID_HAIRPIN_TIMES), Derived(&[By::PassSetOf]);
     /// Whether it comes from silence, or goes to silence.
     niente [default]: Option<bool> => Default("false");
 });
@@ -293,13 +308,11 @@ record!(
     from: String => SPAN_P;
     /// The global cut where the line ends.
     to: String => SPAN_P;
-    /// The displacement, which is also the default label.
+    /// The displacement.
     sign: String => OneOf("8va 8vb 15ma 15mb 22ma 22mb", INVALID_OCTAVE_LINE);
     /// The staff on which the line acts.
     staff: String => Ref(STAFF);
     after_graces [default]: Option<bool> => Default("false");
-    /// The printed label; omitted, that of `sign`; empty, none.
-    text [default]: Option<String> => Print(true, Auto::Omit, TEXT), Stated;
 });
 record!(
     /// A position line: a line at a place of the score, printed only.
@@ -527,8 +540,8 @@ record!(
     signs [default]: Option<Vec<String>> => RefList(SIGN), Distinct(INVALID_CHOICE), Empty;
     /// The ordinary voices whose notes may be left out.
     voices: Vec<String> => RefList(target(&[Kind::Voice], INVALID_CHOICE)), Count(1, usize::MAX, INVALID_CHOICE);
-    times [default]: Option<Vec<u32>> => Times(INVALID_CHOICE);
-    of [default]: Option<[String; 2]> => Range(INVALID_CHOICE);
+    times [default]: Option<Vec<u32>> => Times(INVALID_CHOICE), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(INVALID_CHOICE), Derived(&[By::PassSetOf]);
 });
 record!(
     /// Single notes that may be left out.
@@ -538,6 +551,6 @@ record!(
     heads: Vec<String> => RefList(target(&[Kind::Note], INVALID_CHOICE)), Count(1, usize::MAX, INVALID_CHOICE);
     /// The text directions or position lines that tell the player about the choice.
     signs [default]: Option<Vec<String>> => RefList(SIGN), Distinct(INVALID_CHOICE), Empty;
-    times [default]: Option<Vec<u32>> => Times(INVALID_CHOICE);
-    of [default]: Option<[String; 2]> => Range(INVALID_CHOICE);
+    times [default]: Option<Vec<u32>> => Times(INVALID_CHOICE), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(INVALID_CHOICE), Derived(&[By::PassSetOf]);
 });

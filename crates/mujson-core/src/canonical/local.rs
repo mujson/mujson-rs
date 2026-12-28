@@ -36,6 +36,7 @@ pub(super) fn finish(parts: &[Part], measures: &mut [Measure], ctx: &mut Context
             label_defaults(context, parts, &child(&path, "label"), ctx);
             if context.clef.is_none()
                 && context.key.is_none()
+                && context.time.is_none()
                 && context.transpose.is_none()
                 && context.label.is_none()
             {
@@ -166,10 +167,10 @@ fn context_tables(
     ctx: &mut Context<'_>,
 ) {
     macro_rules! table {
-        ($table:ident, $type:ident, $row:ident, $scope:expr, $after_graces:expr, $omit:expr) => {
+        ($table:ident, $type:ident, $row:ident, $at:expr, $scope:expr, $after_graces:expr, $omit:expr) => {
             if let Some(rows) = &mut context.$table {
                 let read: fn(&crate::schema::$type) -> ContextRecord<'_> = |$row| ContextRecord {
-                    at: $row.at.as_deref(),
+                    at: $at,
                     scope: $scope,
                     after_graces: $after_graces,
                     omit: $omit,
@@ -193,20 +194,39 @@ fn context_tables(
         clef,
         Clef,
         row,
+        row.at.as_deref(),
         Some(row.staff.as_str()),
         row.after_graces,
         false
     );
-    table!(key, Key, row, row.scope.as_deref(), None, false);
+    table!(
+        key,
+        Key,
+        row,
+        row.at.as_deref(),
+        row.scope.as_deref(),
+        None,
+        false
+    );
+    table!(time, Time, row, None, Some(row.scope.as_str()), None, false);
     table!(
         transpose,
         Transpose,
         row,
+        row.at.as_deref(),
         Some(row.part.as_str()),
         None,
         row.transpose == "+P1" && row.key_signature.is_none()
     );
-    table!(label, Label, row, Some(row.part.as_str()), None, false);
+    table!(
+        label,
+        Label,
+        row,
+        row.at.as_deref(),
+        Some(row.part.as_str()),
+        None,
+        false
+    );
 }
 
 fn context_table<T>(
@@ -218,6 +238,7 @@ fn context_table<T>(
     ctx: &mut Context<'_>,
     read: impl for<'a> Fn(&'a T) -> ContextRecord<'a>,
 ) {
+    let errors = ctx.errors();
     let mut seen = BTreeMap::new();
     let mut omit = Vec::new();
     for (i, row) in rows.iter().map(&read).enumerate() {
@@ -256,7 +277,8 @@ fn context_table<T>(
         );
     }
     remove_rows(rows, path, ctx, &omit);
-    if kind != crate::schema::ContextKind::Clef {
+    // A refused row may have no place in the measure.
+    if kind != crate::schema::ContextKind::Clef && ctx.errors() == errors {
         sorted(rows, path, ctx, |row, index| {
             let row = read(row);
             (
@@ -286,6 +308,7 @@ fn context_row<'a>(
     let noun = match kind {
         ContextKind::Clef => "clef",
         ContextKind::Key => "key signature",
+        ContextKind::Time => "time signature",
         ContextKind::Transpose => "transposition",
         ContextKind::Label => "part name",
     };

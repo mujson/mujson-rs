@@ -12,7 +12,7 @@
 //! cargo test -p mujson-core --lib json_schema                          # fails when it is not up to date
 //! ```
 use crate::harmony::{ChordQuality, ACCIDENTAL_SPELLINGS, QUALITY_SPELLINGS, SOLFEGE};
-use crate::scalar::{Auto, PitchKind, Rule};
+use crate::scalar::{Auto, Rule};
 use crate::schema::*;
 use serde_json::{json, Map, Value};
 
@@ -140,7 +140,7 @@ impl Schema {
         }
         let mut value = field.value;
         match field.name {
-            "id" => value = self.string("Name"),
+            "id" if field.rules.is_empty() => value = self.string("Name"),
             "smufl" => value = self.string("GlyphName"),
             _ => {}
         }
@@ -248,15 +248,12 @@ impl Schema {
             Rule::Position(..) => "GlobalCut".into(),
             Rule::NotePoint(_, end) => if end { "NotePoint" } else { "NoteAttack" }.into(),
             Rule::Ref(_) | Rule::SamePart(_) => "Name".into(),
-            Rule::Pitch(kind) => match kind {
-                PitchKind::Note => "PitchOrRest",
-                PitchKind::Pitched => "Pitch",
-                PitchKind::Natural => "NaturalPitch",
-            }
-            .into(),
+            Rule::InstrumentId => "InstrumentName".into(),
+            Rule::Note => "NoteValue".into(),
+            Rule::PitchName => "Pitch".into(),
             Rule::MetronomeValue => "MetronomeValue".into(),
             Rule::Tuplet => "TupletRatio".into(),
-            Rule::Meter => "TimeSignature".into(),
+            Rule::Meter | Rule::BeatGroups => "TimeSignature".into(),
             Rule::Transpose => "Interval".into(),
             Rule::Harmony => "ChordSymbol".into(),
             Rule::Rules => "RuleSet".into(),
@@ -378,6 +375,11 @@ impl Describe for MarkText {
         schema.string("PlainText")
     }
 }
+impl Describe for OpenString {
+    fn describe(schema: &mut Schema) -> Value {
+        schema.string("Pitch")
+    }
+}
 impl Describe for LyricWord {
     fn describe(schema: &mut Schema) -> Value {
         json!({
@@ -403,7 +405,6 @@ impl Describe for Mark {
                 bare.push(kind.as_str());
             }
             let detail = match kind {
-                MarkKind::String => StringNumber::describe(schema),
                 MarkKind::Fermata => Fermata::describe(schema),
                 MarkKind::OtherArticulation => OtherArticulation::describe(schema),
                 MarkKind::OtherOrnament => OtherOrnament::describe(schema),
@@ -468,6 +469,7 @@ fn conditions(record: &str) -> Value {
     let is = |field: &str, value: Value| with(field, json!({"const": value}));
     let stemless = json!({"not": {"enum": ["maxima", "long", "breve", "1", "measure"]}});
     let not_measure = json!({"not": {"const": "measure"}});
+    let not_rest = json!({"not": {"const": "rest"}});
     let text = |kind: &str| reference(&format!("PrintedText{kind}"));
     match record {
         "Document" => json!({"properties": {"format_version": {"const": crate::FORMAT_VERSION}}}),
@@ -484,6 +486,10 @@ fn conditions(record: &str) -> Value {
                 }],
             },
         }}),
+        "Staff" => json!({
+            "if": {"required": ["tablature"]},
+            "then": {"properties": {"lines": {"const": 5}}},
+        }),
         "PartGroup" => json!({"properties": {"parts": {"uniqueItems": true}}}),
         "SharedStemStyle" => json!({"properties": {"items": {"uniqueItems": true}}}),
         "OmissionRange" => json!({"properties": {"voices": {"uniqueItems": true}}}),
@@ -494,9 +500,8 @@ fn conditions(record: &str) -> Value {
             "then": {"properties": {"main_voices": false}},
         }),
         "Measure" => json!({
-            "properties": {"grouping": {"items": {"minimum": 1, "maximum": 1024}}},
             "if": is("time", json!("senza_misura")),
-            "then": {"required": ["length"], "properties": {"grouping": false}},
+            "then": {"required": ["length"]},
         }),
         "Clef" => json!({
             "properties": {"at": reference("NonnegativeRational")},
@@ -508,6 +513,8 @@ fn conditions(record: &str) -> Value {
                 {"if": is("after_graces", json!(true)), "then": {"required": ["at"]}},
             ],
         }),
+        "Time" => json!({"properties": {"time": {"not": {"const": "senza_misura"}}}}),
+        "TimeFormStyle" => json!({"properties": {"grouping": {"not": {"const": "senza_misura"}}}}),
         "Key" | "Transpose" | "Label" => {
             json!({"properties": {"at": reference("PositiveRational")}})
         }
@@ -520,17 +527,8 @@ fn conditions(record: &str) -> Value {
                 "if": is("note", json!("rest")),
                 "then": {"properties": {"marks": {"items": marks(|kind| {
                     matches!(kind, MarkKind::Fermata | MarkKind::BreathMark | MarkKind::Caesura)
-                })}}},
+                })}, "fingering": false, "string": false}},
                 "else": {"properties": {"type": not_measure}},
-            },
-            {
-                "if": with("note", json!({"enum": ["rest", "snare_drum"]})),
-                "then": {"properties": {
-                    "fingering": false,
-                    "marks": {"items": marks(|kind| {
-                        !matches!(kind, MarkKind::LetRing | MarkKind::String)
-                    })},
-                }},
             },
             {
                 "if": is("type", json!("measure")),
@@ -548,8 +546,9 @@ fn conditions(record: &str) -> Value {
                 }}},
             }},
         }),
+        "Head" => json!({"properties": {"note": not_rest}}),
         "GraceNote" => json!({
-            "properties": {"type": not_measure},
+            "properties": {"type": not_measure, "note": not_rest},
             "if": is("slash", json!(true)),
             "then": {"properties": {"type": stemless}},
         }),
@@ -826,6 +825,7 @@ fn language_tag() -> String {
 /// The pattern of a kind of string, and what it means.
 fn pattern(kind: &str) -> (String, &'static str) {
     const PITCH: &str = "[A-G](?:##?|bb?)?(?:0*[0-8]|-0+)|(?:C(?:##?)?|[D-GAB](?:##?|bb?)?)-0*1|B##?-0*2|(?:[C-F](?:##?|bb?)?|G(?:bb?)?|Abb)0*9";
+    const PITCH_FORM: &str = "[A-G](?:##?|bb?)?-?[0-9]+";
     let of = |pattern: &str| pattern.to_owned();
     match kind {
         "Name" => (
@@ -878,17 +878,17 @@ fn pattern(kind: &str) -> (String, &'static str) {
             format!("^{}(?:@(?:end|{}))?$", name(), zero_offset()),
             "The name n of a head for its attack, or `n@end` for the end of its note.",
         ),
+        "InstrumentName" => (
+            format!("^(?!rest$|{PITCH_FORM}$){}$", name()),
+            "A name that has not the form of a pitch and is not `rest`.",
+        ),
         "Pitch" => (
             format!("^(?:{PITCH})$"),
-            "A concert pitch from `C-1` to `G9`; `C4` is middle C.",
+            "A concert pitch from `C-1` to `G9`, where `C4` is middle C.",
         ),
-        "PitchOrRest" => (
-            format!("^(?:rest|snare_drum|{PITCH})$"),
-            "A concert pitch from `C-1` to `G9`, `rest` or `snare_drum`; `C4` is middle C.",
-        ),
-        "NaturalPitch" => (
-            of("^(?:[A-G](?:0*[0-8]|-0*[01])|[C-G]0*9)$"),
-            "A step and an octave; `C4` is middle C.",
+        "NoteValue" => (
+            format!("^(?:{PITCH}|(?!{PITCH_FORM}$){})$", name()),
+            "A concert pitch from `C-1` to `G9`, where `C4` is middle C; `rest`; or the name of an unpitched instrument.",
         ),
         "PitchClass" => (
             of("^[A-G](?:##?|bb?)?$"),

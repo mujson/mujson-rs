@@ -36,19 +36,21 @@ The examples use files of this repository.
 
 ```console
 $ mujson-import crates/mujson-import/examples/data/scale.musicxml -o scale.mujson
-info[DEFAULTED_VOICE]: Missing voice labels use voice 1.
+info[DEFAULTED_VOICE]: Used voice 1 as the default where the file gives no voice
   --> crates/mujson-import/examples/data/scale.musicxml:7:3
 
-info[DEFAULTED_STAFF]: Missing staff labels or staff count use staff 1.
+info[DEFAULTED_STAFF]: Used 1 as the default staff number and staff count
   --> crates/mujson-import/examples/data/scale.musicxml:7:3
 
+info[PAGE_TEXT_FROM_METADATA]: The source prints no title or names of its own; they were taken from its metadata
+  --> crates/mujson-import/examples/data/scale.musicxml:2:1
 $ mujson-check check scale.mujson
 canonical
 $ mujson-check check crates/mujson-core/examples/data/refused.mujson
-error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a note, a grace note or a rest.
   --> crates/mujson-core/examples/data/refused.mujson:9:33 /music/spans/slur/0/from
 
-error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a note, a grace note or a rest.
   --> crates/mujson-core/examples/data/refused.mujson:9:45 /music/spans/slur/0/to
 
 2 errors
@@ -60,7 +62,7 @@ error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitch
 
 ```toml
 [dependencies]
-mujson-core = "0.2"
+mujson-core = "0.3"
 ```
 
 ```rust

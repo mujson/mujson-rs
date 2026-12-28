@@ -2,34 +2,51 @@ use super::{time, WrittenPosition, WrittenRecord};
 use crate::codes::*;
 use crate::decode::Context;
 use crate::input::child;
-use crate::scalar::{Meter, Rational};
-use crate::schema::Measure;
+use crate::scalar::{Meter, MeterTerm, Rational};
+use crate::schema::{Measure, Part};
 use crate::{message, Fault};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::VoiceIndex;
 
-/// One nominal cycle of the beat grid. Clip the cycle to the written length
-/// starting at `phase`, repeating the cycle for long measures.
+/// The time signature of a staff that is not the one of the measure.
 #[derive(Debug)]
-pub struct BeatGrid {
-    pub unit: Rational,
-    pub groups: Arc<[u16]>,
-    pub phase: Rational,
+pub(crate) struct StaffMeter {
+    meter: Arc<Meter>,
+    /// The length of the measure under `time` divided by that under this signature: what a note
+    /// value on this staff is multiplied by (core, Section 7.1).
+    scale: Rational,
 }
 
 #[derive(Debug)]
 pub struct MeasureIndex {
     pub name: Option<String>,
+    /// The time signature of the measure, which its length and all positions count in.
     pub meter: Arc<Meter>,
+    /// The staves with another time signature, by rank.
+    pub(crate) staff_meters: BTreeMap<usize, StaffMeter>,
     pub start: Rational,
     pub length: Rational,
     pub number: i64,
-    pub grid: Option<BeatGrid>,
+    /// Where the measure begins in a full one: not 0 for a short measure aligned `right`.
+    pub phase: Rational,
     pub voices: Vec<VoiceIndex>,
 }
 
 impl MeasureIndex {
+    /// The time signature of a staff, by its rank (rule `meter_in_force`).
+    pub fn meter_on(&self, staff: usize) -> &Meter {
+        let own = self.staff_meters.get(&staff);
+        own.map_or(&self.meter, |own| &own.meter)
+    }
+
+    /// What the note values of a staff are multiplied by.
+    pub fn scale_on(&self, staff: usize) -> Rational {
+        let own = self.staff_meters.get(&staff);
+        own.map_or(Rational::ONE, |own| own.scale)
+    }
+
     pub fn voice(&self, name: &str) -> Option<&VoiceIndex> {
         self.voices.iter().find(|voice| voice.name == name)
     }
@@ -94,32 +111,36 @@ impl MeasureNumbering {
 struct Extent {
     meter: Arc<Meter>,
     length: Rational,
-    grid: Option<BeatGrid>,
+    phase: Rational,
 }
+
+/// The staves with a time signature that is not the one of the measure.
+type OwnMeters = BTreeMap<usize, Arc<Meter>>;
 
 /// Lays out the measures and reports their errors. A measure whose length is not known gets one
 /// that nothing may rely on, and is in `ctx.unsound_measures`.
-pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) {
+pub(crate) fn build(parts: &[Part], rows: &mut [Measure], ctx: &mut Context<'_>) {
     let mut meter = None;
-    let mut previous_groups: Arc<[u16]> = Arc::from([]);
+    let mut own = OwnMeters::new();
     let mut start = Rational::ZERO;
     let mut numbering = MeasureNumbering::default();
     for (ordinal, row) in rows.iter_mut().enumerate() {
         let path = child("/music/measures", ordinal);
         if let Some(value) = row.time.as_deref() {
             let parsed = Arc::new(Meter::parse(value).expect("checked meter"));
-            previous_groups = default_groups(&parsed);
             meter = Some(parsed);
+            own.clear();
         }
+        staff_rows(parts, row, meter.as_deref(), &mut own, &path, ctx);
         let known = !ctx.unsound_measures.contains(&ordinal);
-        let extent = known.then(|| extent(row, meter.as_ref(), &previous_groups, &path, ctx));
+        let extent = known.then(|| extent(row, meter.as_ref(), &path, ctx));
         let extent = extent.flatten().unwrap_or_else(|| {
             ctx.unsound_measures.insert(ordinal);
             let meter = Meter::parse("4/4").expect("a meter");
             Extent {
                 length: meter.nominal_length().expect("a counted meter"),
                 meter: Arc::new(meter),
-                grid: None,
+                phase: Rational::ZERO,
             }
         });
         // One report is enough for the measures without a time signature at the start.
@@ -129,11 +150,12 @@ pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) {
         let number = numbering.advance(row);
         ctx.index.measures.push(MeasureIndex {
             name: row.id.clone(),
+            staff_meters: staff_meters(&own, &extent),
             meter: extent.meter,
             start,
             length: extent.length,
             number,
-            grid: extent.grid,
+            phase: extent.phase,
             voices: Vec::new(),
         });
         ctx.index.remember_name(
@@ -155,11 +177,63 @@ pub(crate) fn build(rows: &mut [Measure], ctx: &mut Context<'_>) {
     ctx.measure = None;
 }
 
+/// Lets the rows of `context.time` take effect: those of parts, then those of staves.
+fn staff_rows(
+    parts: &[Part],
+    row: &Measure,
+    meter: Option<&Meter>,
+    own: &mut OwnMeters,
+    path: &str,
+    ctx: &mut Context<'_>,
+) {
+    let rows = row.context.iter().flat_map(|row| row.time.iter().flatten());
+    let mut rows: Vec<_> = rows.enumerate().collect();
+    rows.sort_by_key(|(_, row)| ctx.index.scope_rank(Some(&row.scope)));
+    for (i, row) in rows {
+        let written = Arc::new(Meter::parse(&row.time).expect("checked meter"));
+        let free = |meter: &Meter| meter.nominal_length().is_none();
+        if free(&written) || meter.is_some_and(free) {
+            ctx.report_written(Fault::new(
+                INVALID_TIME_SIGNATURE,
+                child(&child(&child(path, "context"), "time"), i),
+                "\"senza_misura\" is for all staves. A part or staff has no time signature of its own \
+                 beside it.",
+            ));
+            continue;
+        }
+        for part in parts {
+            let whole = part.id.as_deref() == Some(&row.scope);
+            let hosts = part.staves.iter().filter_map(|staff| staff.id.as_deref());
+            let hosts: Vec<_> = hosts.filter(|&id| whole || id == row.scope).collect();
+            let ossias = part.ossia.iter().flatten().flat_map(|ossia| &ossia.staves);
+            let ossias = ossias.filter(|staff| hosts.contains(&staff.host.as_str()));
+            let ossias = ossias.filter_map(|staff| staff.id.as_deref());
+            for staff in hosts.iter().copied().chain(ossias) {
+                let staff = ctx.index.rank(staff);
+                if meter == Some(&*written) {
+                    own.remove(&staff);
+                } else {
+                    own.insert(staff, written.clone());
+                }
+            }
+        }
+    }
+}
+
+fn staff_meters(own: &OwnMeters, measure: &Extent) -> BTreeMap<usize, StaffMeter> {
+    let staff = |(&staff, meter): (&usize, &Arc<Meter>)| {
+        let length = measure.meter.nominal_length()?;
+        let scale = length.checked_div(meter.nominal_length()?).ok()?;
+        let meter = meter.clone();
+        Some((staff, StaffMeter { meter, scale }))
+    };
+    own.iter().filter_map(staff).collect()
+}
+
 /// None, after a report, when the length is not known.
 fn extent(
     row: &Measure,
     meter: Option<&Arc<Meter>>,
-    previous_groups: &Arc<[u16]>,
     path: &str,
     ctx: &mut Context<'_>,
 ) -> Option<Extent> {
@@ -194,91 +268,49 @@ fn extent(
         );
         ctx.report_written(Fault::new(INVALID_DURATION, child(path, "align"), message));
     }
-    let Some((nominal, finest)) = nominal.zip(meter.finest_unit()) else {
-        if row.grouping.is_some() {
-            ctx.report_written(Fault::new(
-                INVALID_METER_GROUPING,
-                child(path, "grouping"),
-                "A measure without a meter (\"senza_misura\") has no beats to group.",
-            ));
-        }
-        return Some(Extent {
-            meter,
-            length,
-            grid: None,
-        });
-    };
-    let unit = Rational::new(4, finest.into()).expect("validated denominator");
-    let groups = match &row.grouping {
-        Some(groups) => {
-            let total = groups.iter().map(|&group| i64::from(group)).sum::<i64>();
-            let units = nominal.checked_div(unit).ok().and_then(Rational::whole);
-            if groups.contains(&0) || units != Some(total) {
-                let sum = groups.iter().map(u16::to_string).collect::<Vec<_>>();
-                let message = format!(
-                    "The beat groups {} make {total}. They must fill the time signature {meter}, \
-                     which has {} units of 1/{finest}, and none may be 0.",
-                    sum.join("+"),
-                    units.unwrap_or_default(),
-                );
-                ctx.report_written(Fault::new(
-                    INVALID_METER_GROUPING,
-                    child(path, "grouping"),
-                    message,
-                ));
-            }
-            Arc::from(groups.as_slice())
-        }
-        None => previous_groups.clone(),
-    };
     let right = row.align == Some(crate::schema::MeasureAlignment::Right);
-    let phase = if right {
-        match time(nominal.checked_sub(length), path) {
+    let phase = match nominal.filter(|_| right) {
+        Some(nominal) => match time(nominal.checked_sub(length), path) {
             Ok(phase) => phase,
             Err(error) => {
                 ctx.report_written(error);
                 return None;
             }
-        }
-    } else {
-        Rational::ZERO
+        },
+        None => Rational::ZERO,
     };
     Some(Extent {
         meter,
         length,
-        grid: Some(BeatGrid {
-            unit,
-            groups,
-            phase,
-        }),
+        phase,
     })
 }
 
-pub(crate) fn default_groups(meter: &Meter) -> Arc<[u16]> {
-    let Some(finest) = meter.finest_unit() else {
-        return Arc::from([]);
-    };
-    let mut groups = Vec::new();
-    for term in &meter.terms {
-        let multiplier = finest / term.denominator;
-        if let [count] = term.numerators.as_slice() {
-            let count = *count;
-            let unit = term.denominator;
-            if count % 3 == 0 && (count > 3 || unit >= 8) {
-                groups.extend(std::iter::repeat_n(3 * multiplier, usize::from(count / 3)));
-            } else if unit <= 4 || count == 1 {
-                groups.extend(std::iter::repeat_n(multiplier, usize::from(count)));
-            } else {
-                groups.extend(std::iter::repeat_n(2 * multiplier, usize::from(count / 2)));
-                if count % 2 != 0 {
-                    *groups.last_mut().expect("odd count greater than one") = 3 * multiplier;
-                }
+/// The beat groups of a time signature without a written `grouping` (rule `beat_grouping`): each
+/// term divided into groups of its own unit.
+pub(crate) fn default_groups(meter: &Meter) -> Meter {
+    let groups = |term: &MeterTerm| {
+        let unit = term.denominator;
+        let numerators = match term.numerators[..] {
+            [count] if unit > 2 && count % 3 == 0 => {
+                vec![3; usize::from(count / 3)]
             }
-        } else {
-            groups.extend(term.numerators.iter().map(|&group| group * multiplier));
+            [count] if unit <= 2 || count == 1 => vec![1; usize::from(count)],
+            [count] => {
+                let mut groups = vec![2; usize::from(count / 2)];
+                *groups.last_mut().expect("a count greater than one") += count % 2;
+                groups
+            }
+            _ => term.numerators.clone(),
+        };
+        MeterTerm {
+            numerators,
+            denominator: unit,
         }
+    };
+    Meter {
+        terms: meter.terms.iter().map(groups).collect(),
     }
-    groups.into()
 }
 
 pub(crate) fn default_count(right_aligned_pickup: bool) -> bool {

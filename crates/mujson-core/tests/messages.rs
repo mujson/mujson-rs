@@ -10,7 +10,7 @@ const SCORE: &str = r##"{
   "music": {
     "parts": [
       {"id": "p", "staves": [{"id": "s"}], "voices": [{"id": "v", "staff": "s"}, {"id": "w", "staff": "s"}]},
-      {"id": "drums", "staves": [{"id": "t"}], "voices": [{"id": "u", "staff": "t"}]}
+      {"id": "drums", "instruments": [{"id": "snare", "position": 5}], "staves": [{"id": "t"}], "voices": [{"id": "u", "staff": "t"}]}
     ],
     "measures": [
       {
@@ -27,7 +27,7 @@ const SCORE: &str = r##"{
             {"chord": [{"id": "e", "note": "C4"}, {"note": "E4"}], "type": "2"},
             {"id": "f", "note": "rest", "type": "2"}
           ],
-          "u": [{"id": "x", "note": "snare_drum", "type": "1"}]
+          "u": [{"id": "x", "note": "snare", "type": "1"}]
         },
         "directions": {
           "dynamic": [{"id": "loud", "at": "0", "scope": "p", "value": "f"}],
@@ -91,7 +91,7 @@ fn changed(changes: Value) -> Value {
 #[test]
 fn a_message_says_what_is_written_and_what_is_expected() {
     let cases = [
-        (json!({"/music/measures/0/voices/v/0/velocity": 5}), r#"This record has no field "velocity". Its fields are "id", "staff", "note", "type", "dots", "times", "of", "cue", "marks", "fingering", "graces" and "tail_graces"."#),
+        (json!({"/music/measures/0/voices/v/0/velocity": 5}), r#"This record has no field "velocity". Its fields are "id", "staff", "note", "type", "dots", "times", "of", "cue", "marks", "fingering", "string", "graces" and "tail_graces"."#),
         (json!({"/music/measures/0/voices/v/0/type": null}), r#""type" is missing. Allowed: "maxima", "long", "breve", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1024" and "measure"."#),
         (json!({"/music/measures/0/voices/v/0/type": 4}), r#""type" is the number 4. It must be a string."#),
         (json!({"/music/measures/0/voices/v/0/type": "5"}), r#""5" is not a value for "type". Allowed: "maxima", "long", "breve", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1024" and "measure"."#),
@@ -103,8 +103,7 @@ fn a_message_says_what_is_written_and_what_is_expected() {
         (json!({"/lyrics/0": 1}), r#""0" is the number 1. It must be a list."#),
         (json!({"/music/measures/0/voices/7": []}), r#"No record has the name "7". The key must name a voice."#),
         (json!({"/music/measures/0/voices/v/0/staff": "staff"}), r#"No record has the name "staff". "staff" must name a staff or an ossia staff."#),
-        (json!({"/music/measures/0/voices/v/0/marks": ["strin"]}), r#""strin" is not a value for entry 1 of "marks". Allowed: "staccato", "staccatissimo", "tenuto", "detached_legato", "spiccato", "accent" and 32 others. Did you mean {"string":{"number":1}}?"#),
-        (json!({"/music/measures/0/voices/v/0/marks": ["string"]}), r#"The mark "string" needs a number. For example, write {"string":{"number":1}}."#),
+        (json!({"/music/measures/0/voices/v/0/marks": ["strin"]}), r#""strin" is not a value for entry 1 of "marks". Allowed: "staccato", "staccatissimo", "tenuto", "detached_legato", "spiccato", "accent" and 32 others."#),
         (
             json!({"/music/measures/3/voices/v/0": {"chord": [{"note": "C4", "marks": ["bad"]}], "type": "1", "marks": ["staccato"]}}),
             r#""bad" is not a value for entry 1 of "marks". Allowed: "staccato", "staccatissimo", "tenuto", "detached_legato", "spiccato", "accent" and 32 others."#,
@@ -118,14 +117,14 @@ fn a_message_says_what_is_written_and_what_is_expected() {
             json!({"/music/measures/0/voices/v/0/marks": ["accent", "accent"]}),
             r#"The mark "accent" is in this list twice."#,
         ),
-        (json!({"/music/measures/0/voices/v/0/note": "H4"}), r#""H4" is not a pitch. Write a step, its accidental and its octave, such as "C4" or "F#3"; or "rest" or "snare_drum"."#),
+        (json!({"/music/measures/0/voices/v/0/note": "H4"}), r#""H4" is not a pitch, and no instrument has this name. Write a step, its accidental and its octave, such as "C4" or "F#3"; or the name of an instrument of the part."#),
         (json!({"/music/measures/0/voices/v/0/fingering": "9"}), r#""9" is not a fingering. Write fingers from 0 to 5, a hyphen for a change of finger and one space between fingers, such as "1" or "2-3 5"."#),
         (
             json!({"/music/measures/0/voices/v/0/note": "rest", "/music/measures/0/voices/v/0/fingering": "1"}),
             r#"A rest cannot have the mark "staccato". Allowed: "breath_mark", "caesura" and "fermata"."#,
         ),
         (json!({"/music/measures/0/voices/v/0/staff": "t"}), r#""t" is a staff of another part. "staff" must name a staff or an ossia staff of the same part."#),
-        (json!({"/music/measures/0/voices/v/0/id": "b"}), r#"The name "b" is already used by a pitched note. Give this pitched note another name, or leave its "id" out."#),
+        (json!({"/music/measures/0/voices/v/0/id": "b"}), r#"The name "b" is already used by a note. Give this note another name, or leave its "id" out."#),
         (json!({"/music/parts/0/voices/1/id": "v"}), r#"The name "v" is already used by a voice. Give this voice another name, or leave its "id" out."#),
         (json!({"/music/measures/0/voices/v/0/id": ""}), "This name is empty. Write at least one character, or leave the field out."),
         (json!({"/music/measures/0/voices/v/0/id": "m 1"}), r#"The name "m 1" contains a blank. Write a name without blanks."#),
@@ -139,17 +138,17 @@ fn a_message_says_what_is_written_and_what_is_expected() {
             r#""5th" is not a value for "type". Allowed: "maxima", "long", "breve", "1", "2", "4", "8", "16", "32", "64", "128", "256", "512", "1024" and "measure"."#,
         ),
         (json!({"/music/measures/0/context/clef/1/name": "bass"}), r#"This staff has an unpitched note under a clef for pitches. It needs the clef "percussion" there."#),
-        (json!({"/music/spans/slur/0/to": "zz"}), r#"No record has the name "zz". "to" must name a pitched note or a grace note."#),
+        (json!({"/music/spans/slur/0/to": "zz"}), r#"No record has the name "zz". "to" must name a note, a grace note or a rest."#),
         (json!({"/music/spans/slur/0/to": "score"}), r#""score" cannot be the name of a record: it means the whole score. Write the name of a record, with an offset after "@" where one is meant."#),
-        (json!({"/music/spans/slur/0/to": "spee"}), r#"No record has the name "spee". "to" must name a pitched note or a grace note."#),
-        (json!({"/music/spans/slur/0/to": "loud"}), r#""loud" is a dynamic. "to" must name a pitched note or a grace note."#),
-        (json!({"/music/spans/slur/0/to": "x"}), r#""x" is an unpitched note. "to" must name a pitched note or a grace note."#),
+        (json!({"/music/spans/slur/0/to": "spee"}), r#"No record has the name "spee". "to" must name a note, a grace note or a rest."#),
+        (json!({"/music/spans/slur/0/to": "loud"}), r#""loud" is a dynamic. "to" must name a note, a grace note or a rest."#),
+        (json!({"/music/spans/slur/0/to": "x"}), "This slur joins notes of two parts. Both must be in the same part."),
         (json!({"/music/spans/slur/0/to": "a"}), "This slur begins and ends at one note. It must join two different ones."),
         (
             json!({"/music/spans/slur/0/from": "b", "/music/spans/slur/0/to": "a"}),
             r#"This slur goes from "b" to "a", and its end does not come after its start."#,
         ),
-        (json!({"/music/spans/tie/0/to": "h"}), r#""c" and "h" have different pitches, E5 and D5. A tie joins two notes of the same pitch."#),
+        (json!({"/music/spans/tie/0/to": "h"}), r#""c" is E5 and "h" is D5. A tie joins two notes of the same pitch or instrument."#),
         (
             json!({"/music/measures/1/voices/v/1/items/2/id": "last", "/music/spans/tie/0/to": "last"}),
             r#""c" does not go on into "last". A tie joins a note to the next one of its pitch."#,
@@ -181,11 +180,11 @@ fn a_message_says_what_is_written_and_what_is_expected() {
             r#"No record has the name "parts". "scope" must name a part, a staff, an ossia staff or a voice."#,
         ),
         (json!({"/lyrics/p/0/words/1/0/note_id": "a"}), r#""a" already has a syllable of this line."#),
-        (json!({"/lyrics/p/0/words/0/0/note_id": "f"}), r#""f" is a rest. "note_id" must name a pitched note."#),
+        (json!({"/lyrics/p/0/words/0/0/note_id": "f"}), r#""f" is a rest. "note_id" must name a note."#),
         (json!({"/appearance/notehead/0/color": "red"}), r##""red" is not a colour that can be seen. Write "#RRGGBB", or "#AARRGGBB" with an opacity AA above 00, such as "#FF0000" for red."##),
         (
             json!({"/appearance/notehead/-": {"of": "a", "color": "#00FF00"}}),
-            r#"This is the second row of "notehead" for the same object, "a", a pitched note. Write its fields in one row."#,
+            r#"This is the second row of "notehead" for the same object, "a", a note. Write its fields in one row."#,
         ),
         (json!({"/appearance/notehead/0/colour": "#00FF00"}), r#"This record has no field "colour". Its fields are "of", "smufl", "shape", "filled", "bracketed", "color" and "size"."#),
         (json!({"/appearance/span/0/of": "ark"}), r#"No record has the name "ark". "of" must name a span between notes, a hairpin, a line, an octave line or a pedal. Did you mean "arc"?"#),
@@ -210,12 +209,7 @@ fn a_message_says_what_is_written_and_what_is_expected() {
 #[test]
 fn the_examples_of_marks_are_valid() {
     let mark = "/music/measures/0/voices/v/0/marks";
-    for word in [
-        "string",
-        "accidental_mark",
-        "other_articulation",
-        "other_ornament",
-    ] {
+    for word in ["accidental_mark", "other_articulation", "other_ornament"] {
         let refusal = refusal(&changed(json!({mark: [word]})));
         let message = &refusal.diagnostics[0].message;
         let example = message

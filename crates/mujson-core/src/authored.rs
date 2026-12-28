@@ -21,17 +21,6 @@ pub(crate) fn check_with_paths(
     check_from(document, Source::default(), budget)
 }
 
-/// The same with the notices about what the canonical form writes otherwise.
-pub(crate) fn check_with_rewritings(
-    document: Document,
-) -> std::result::Result<(Read, crate::interop::SourcePaths), Refusal> {
-    let source = Source {
-        authored_bytes: true,
-        ..Source::default()
-    };
-    check_from(document, source, crate::MAX_DOCUMENT_BYTES)
-}
-
 fn check_from(
     mut document: Document,
     source: Source<'_>,

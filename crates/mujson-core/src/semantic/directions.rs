@@ -11,19 +11,19 @@ use std::collections::BTreeMap;
 type Fields = Map<String, Value>;
 
 pub(crate) fn inscription(
-    kind: crate::order::RecordClass,
+    kind: crate::schema::RecordClass,
     fields: &mut Fields,
     path: &Path,
     ctx: &mut Context<'_>,
 ) -> Result<()> {
     let text = string(fields, "text").map(|text| PrintedText::parse(text).expect("checked text"));
     let returns = fields.contains_key("return_to");
-    let automatic = if kind == crate::order::RecordClass::Dynamic {
+    let automatic = if kind == crate::schema::RecordClass::Dynamic {
         fields.contains_key("value")
     } else {
         fields.contains_key("bpm") || fields.contains_key("equals")
     };
-    if kind == crate::order::RecordClass::Tempo {
+    if kind == crate::schema::RecordClass::Tempo {
         for field in ["beat", "equals"] {
             let dots = |s: &str| s.len() - s.trim_end_matches('.').len();
             if let Some(value) = string(fields, field).filter(|value| dots(value) > 2) {
@@ -40,12 +40,12 @@ pub(crate) fn inscription(
             }
         }
     }
-    let code = if kind == crate::order::RecordClass::Dynamic {
+    let code = if kind == crate::schema::RecordClass::Dynamic {
         INVALID_DIRECTION
     } else {
         INVALID_SCORE_TEMPO_POINT
     };
-    let dynamic = kind == crate::order::RecordClass::Dynamic;
+    let dynamic = kind == crate::schema::RecordClass::Dynamic;
     let contradiction = if returns && automatic {
         Some(if dynamic {
             "A dynamic has either \"value\" or \"return_to\", and this one has both."
@@ -82,7 +82,7 @@ pub(crate) fn inscription(
         if text.is_auto() {
             fields.shift_remove("text");
             crate::scalar::default_text(&text_path, ctx);
-        } else if kind == crate::order::RecordClass::Tempo && automatic && !text.has_auto() {
+        } else if kind == crate::schema::RecordClass::Tempo && automatic && !text.has_auto() {
             return Err(Fault::new(
                 code,
                 &text_path,

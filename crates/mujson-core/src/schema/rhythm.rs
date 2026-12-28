@@ -14,6 +14,7 @@ pub(crate) struct HeadRecord<'a> {
     pub cue: bool,
     pub marks: &'a [Mark],
     pub fingering: Option<&'a str>,
+    pub string: Option<u32>,
 }
 
 impl<'a> RhythmicRecord<'a> {
@@ -83,6 +84,7 @@ impl<'a> RhythmicRecord<'a> {
                     cue: $cue,
                     marks: $row.marks.as_deref().unwrap_or_default(),
                     fingering: $row.fingering.as_deref(),
+                    string: $row.string,
                 }
             };
         }

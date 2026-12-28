@@ -390,6 +390,18 @@ fn paired_trill_side(input: &Inputs<'_>, row: &Indication<'_>) -> Option<Placeme
     super::notation::trill_side(input, cut.into(), input.index().rank(staff))
 }
 
+pub(super) fn single_staff_with_lyrics(input: &Inputs<'_>, part: &crate::schema::Part) -> bool {
+    part.staves.len() == 1
+        && part.id.as_deref().is_some_and(|name| {
+            input
+                .document
+                .lyrics
+                .iter()
+                .flat_map(|table| &table.0)
+                .any(|(part, rows)| part == name && !rows.is_empty())
+        })
+}
+
 fn placement(input: &Inputs<'_>, row: &Indication<'_>) -> Option<Placement> {
     if let Some(side) = paired_trill_side(input, row) {
         return Some(side);
@@ -406,17 +418,7 @@ fn placement(input: &Inputs<'_>, row: &Indication<'_>) -> Option<Placement> {
             let part = default_staff(input, row)
                 .and_then(|staff| input.index().name(staff)?.part)
                 .and_then(|part| input.document.music.parts.get(part));
-            let upper = part.is_some_and(|part| {
-                part.staves.len() == 1
-                    && part.id.as_deref().is_some_and(|name| {
-                        input
-                            .document
-                            .lyrics
-                            .iter()
-                            .flat_map(|table| &table.0)
-                            .any(|(part, rows)| part == name && !rows.is_empty())
-                    })
-            });
+            let upper = part.is_some_and(|part| single_staff_with_lyrics(input, part));
             Some(if upper {
                 Placement::Above
             } else {

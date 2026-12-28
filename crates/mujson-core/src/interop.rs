@@ -12,13 +12,15 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use crate::semantic::spans::{doubles as doubled_spans, DoubledSpan};
+pub use crate::semantic::spans::{doubled_spans, DoubledSpan};
 
-pub use crate::derivations::{default_page_text_area, ornament_pattern_rank};
+pub use crate::derivations::{default_page_text_area, lowest_line, ornament_pattern_rank};
 pub use crate::drop_derived::drop_lost_names;
 pub use crate::finding::MADE;
 pub use crate::index::MeasureNumbering;
-pub use crate::printed_text::{is_private_use, printed_glyph_at};
+pub use crate::printed_text::{
+    is_private_use, jump_label, printed_glyph_at, span_label, SpanLabel,
+};
 pub use crate::routes::{
     authored_pass_reading, authored_reading, authored_short_measure_pairs,
     default_repeat_print_start, BoundaryCause, RoutedTieGap, SectionBoundary,

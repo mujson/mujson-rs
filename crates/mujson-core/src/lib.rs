@@ -5,7 +5,7 @@
 //! directions, spans, routes, lyrics) and the author's explicit presentation
 //! choices. Values the file does not write are derived by a declared rule set
 //! (`"derivation_rules": "standard/1"`). This crate implements format version
-//! [`FORMAT_VERSION`] and the 61 rules of `standard/1`.
+//! [`FORMAT_VERSION`] and the 65 rules of `standard/1`.
 //!
 //! # What the crate does
 //!
@@ -199,7 +199,9 @@ pub mod schema;
 mod semantic;
 mod similar;
 mod smufl_glyphs;
+mod tablature;
 mod text;
+mod time_signatures;
 pub use text::blank as blank_printed_text;
 
 pub use derivations::{
@@ -210,7 +212,7 @@ pub use drop_derived::{drop_derived, Dropped, RulesNotStandard};
 pub(crate) use fault::Fault;
 pub use finding::Related;
 pub(crate) use index::{
-    BeatGrid, CutSide, GraceAttachment, HeadIndex, ItemIndex, ItemKind, MeasureIndex, VoiceIndex,
+    CutSide, GraceAttachment, HeadIndex, ItemIndex, ItemKind, MeasureIndex, VoiceIndex,
     WrittenPosition,
 };
 pub use names::valid as valid_record_name;
@@ -267,6 +269,7 @@ pub enum Severity {
 /// `{"kind": "mxl", "member": "score.xml"}`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DiagnosticOrigin {
     /// The MuJSON input bytes (`"mujson"`).
     #[default]
@@ -287,6 +290,7 @@ pub enum DiagnosticOrigin {
 
 /// A class of diagnostics that programs may want to treat alike.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
 pub enum DiagnosticCategory {
     /// The input exceeds a size or work limit (`"ResourceLimit"`).
     ResourceLimit,
@@ -476,6 +480,7 @@ impl std::error::Error for Refusal {}
 /// The input was canonical when [`write()`] gives back its bytes. Notices tell about
 /// most other writings, but not about white space between tokens.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Read {
     /// The checked score.
     pub score: Score,

@@ -14,8 +14,12 @@ mod directions;
 mod doubles;
 mod dynamics;
 mod harmony;
+pub(crate) mod hidden_notes;
+mod lyrics;
+mod meters;
 mod names;
 mod notation;
+mod percussion;
 mod point;
 mod presentation;
 pub(crate) use presentation::word_attribute;
@@ -23,6 +27,7 @@ mod rhythm;
 mod rounding;
 mod routes;
 pub(crate) mod source;
+mod tablature;
 
 type Xml<'a, 'i> = Node<'a, 'i>;
 
@@ -95,7 +100,15 @@ impl Output {
                 }
             )+};
         }
-        rename_styles!(dot, event, mark, notehead, ornament_accidental, position);
+        rename_styles!(
+            dot,
+            event,
+            mark,
+            notehead,
+            ornament_accidental,
+            position,
+            string
+        );
         for row in self.spans.tremolo.iter_mut().flatten() {
             names.resolve_adopted(&mut row.from);
         }
@@ -294,6 +307,7 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
             }
         }
     }
+    let meters = meters::Meters::read(&source.parts, &mut output.notices)?;
     let mut parts = Vec::new();
     let mut part_readers = Vec::new();
     let mut clocks = vec![BarClock::default(); source.count];
@@ -301,14 +315,12 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
     let mut route_owners = Vec::new();
     let mut source_notes = 0;
     let source_has_beams = root.descendants().any(|node| node.has_tag_name("beam"));
-    let source_measured_beams = source_has_beams
-        && root.descendants().any(|node| {
-            node.has_tag_name("tuplet")
-                || node.has_tag_name("beam")
-                    && node.parent_element().is_some_and(|note| {
-                        note.has_tag_name("note") && child(note, "grace").is_none()
-                    })
-        });
+    let source_measured_beams = root.descendants().any(|node| {
+        node.has_tag_name("beam")
+            && node
+                .parent_element()
+                .is_some_and(|note| note.has_tag_name("note") && child(note, "grace").is_none())
+    });
     let single_part = source.parts.len() == 1;
     for (index, (declaration, cells)) in source.parts.into_iter().enumerate() {
         let id = source_names.authored(declaration).map_or_else(
@@ -325,6 +337,7 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
             (source_has_beams, source_measured_beams),
             single_part,
             &source_names,
+            &meters,
         );
         for detail in cells
             .iter()
@@ -346,6 +359,14 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         } else {
             cells[0].1
         };
+        reader.tablatures = tablature::Tablatures::read(&cells, &mut output)?;
+        reader.percussion = percussion::Percussion::read(
+            declaration,
+            &cells,
+            &reader.tablatures,
+            &source_names,
+            &mut output,
+        )?;
         let mut part_cells = Vec::with_capacity(cells.len());
         for (bar, (header, content)) in cells.into_iter().enumerate() {
             let cell = reader.measure(header, content, bar, &mut output, &mut source_notes)?;
@@ -360,9 +381,10 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
                     mujson_core::Severity::Warning,
                     "",
                     format!(
-                    "The exporter encoded small playable notes as cue in a single-Part score: {}",
-                    reader.playable_cues
-                ),
+                        "This score has one part. Kept {} notes marked as cues as small notes \
+                         that sound",
+                        reader.playable_cues
+                    ),
                 )
                 .with_origin(mujson_core::DiagnosticOrigin::MusicXml),
             );
@@ -373,6 +395,25 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         part_readers.push((reader, name, part_cells));
     }
     let lengths = assign_measure_lengths(root, &clocks, &mut output.measures)?;
+    let ids: Vec<_> = part_readers.iter().map(|(reader, ..)| &reader.id).collect();
+    let unprinted = assign_meters(&clocks, &ids, &mut output.measures);
+    for (_, _, cells) in &part_readers {
+        for (cell, length) in cells.iter().zip(&lengths) {
+            if let Some((_, rest)) = cell.overrun.filter(|(end, _)| end > length) {
+                output.notices.push(xml::notice(
+                    rest,
+                    SOURCE_REPAIRED,
+                    if hidden_notes::was_removed(rest) {
+                        "This hidden note extends past the barline and nothing follows it. Shortened it \
+                         to end at the barline"
+                    } else {
+                        "This hidden rest extends past the barline and nothing follows it. Shortened it \
+                         to end at the barline"
+                    },
+                ));
+            }
+        }
+    }
     let routes = routes::build(
         route_claims,
         &route_owners,
@@ -414,31 +455,25 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
     for (reader, name, part_cells) in part_readers {
         parts.push(reader.finish(name, part_cells, &mut output)?);
     }
-    for (bar, clock) in clocks.iter().enumerate() {
-        if !clock.printed_meter.iter().any(|&printed| printed) {
-            continue;
-        }
-        for (part, printed) in parts.iter().zip(&clock.printed_meter) {
-            if !printed {
-                let of = output.measures[bar]
-                    .id
-                    .get_or_insert_with(|| measure_name(bar, &source_names))
-                    .clone();
-                push(
-                    &mut output.appearance.time_form,
-                    TimeFormStyle {
-                        of,
-                        scope: part.id.clone(),
-                        form: Some(TimeForm::Name(TimeFormName::None)),
-                        alignment: None,
-                        language: None,
-                        color: None,
-                        size: None,
-                        font: None,
-                    },
-                );
-            }
-        }
+    for (bar, part) in unprinted {
+        let of = output.measures[bar]
+            .id
+            .get_or_insert_with(|| measure_name(bar, &source_names))
+            .clone();
+        push(
+            &mut output.appearance.time_form,
+            TimeFormStyle {
+                of,
+                scope: parts[part].id.clone(),
+                form: Some(TimeForm::Name(TimeFormName::None)),
+                grouping: None,
+                alignment: None,
+                language: None,
+                color: None,
+                size: None,
+                font: None,
+            },
+        );
     }
     output.resolve_head_aliases(&source_names);
     context::merge_keys(&parts, &mut output);
@@ -449,8 +484,9 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         root,
         &clocks,
         &lengths,
-        &mut output.measures,
+        &source_names,
         routes.as_ref(),
+        &mut output,
     )?;
     crate::notices::printed_candidates(
         std::mem::take(&mut output.words_candidates),
@@ -462,7 +498,15 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
         let credits = presentation::page_credits(root, &source_names, &mut output)?;
         (!credits.is_empty()).then_some(credits)
     } else {
-        page_texts(&metadata, options)
+        let texts = page_texts(&metadata, options);
+        if texts.is_some() {
+            output.notices.push(xml::notice(
+                root,
+                PAGE_TEXT_FROM_METADATA,
+                "The source prints no title or names of its own; they were taken from its metadata",
+            ));
+        }
+        texts
     };
     let mut document = Document {
         format_version: FORMAT_VERSION,
@@ -493,7 +537,7 @@ pub(super) fn build<'a>(root: Xml<'a, '_>, options: ImportOptions) -> Result<Bui
                 mujson_core::Severity::Info,
                 "",
                 format!(
-                    "Omitted {} harmonic analysis labels",
+                    "Left out {} harmonic analysis labels",
                     output.dropped_analysis_labels
                 ),
             )
@@ -529,7 +573,7 @@ impl<'a, 'i> ScoreSource<'a, 'i> {
             return Err(at(
                 root,
                 UNSUPPORTED_MUSICXML_FORMAT,
-                "Expected a partwise or timewise score",
+                "Save this file as a partwise or timewise MusicXML score",
             ));
         }
         if !matches!(
@@ -539,16 +583,20 @@ impl<'a, 'i> ScoreSource<'a, 'i> {
             return Err(at(
                 root,
                 UNSUPPORTED_MUSICXML_VERSION,
-                "Supported versions are 1.0 through 4.0",
+                "Use MusicXML version 1.0, 1.1, 2.0, 3.0, 3.1 or 4.0",
             ));
         }
         let list = xml::required(root, "part-list")?;
         let declarations: Vec<_> = children(list, "score-part").collect();
         if declarations.len() > MAX_PARTS {
-            return Err(at(list, RESOURCE_LIMIT, "Too many Part declarations"));
+            return Err(at(list, RESOURCE_LIMIT, "The file lists too many parts"));
         }
         if declarations.is_empty() {
-            return Err(at(list, INVALID_MUSICXML_PART, "Invalid number of Parts"));
+            return Err(at(
+                list,
+                INVALID_MUSICXML_PART,
+                "The list of parts is empty",
+            ));
         }
         let mut ids = BTreeSet::new();
         for declaration in &declarations {
@@ -559,7 +607,7 @@ impl<'a, 'i> ScoreSource<'a, 'i> {
                 return Err(at(
                     *declaration,
                     INVALID_MUSICXML_PART,
-                    "Expected a unique Part ID",
+                    "Give every part in the list a nonempty ID of its own",
                 ));
             }
         }
@@ -585,17 +633,21 @@ impl<'a, 'i> ScoreSource<'a, 'i> {
             return Err(at(
                 root,
                 INCONSISTENT_PART_MEASURES,
-                "Parts must share the same measures",
+                "Give every part the same number of measures",
             ));
         }
         if count > MAX_MEASURES {
-            return Err(at(root, RESOURCE_LIMIT, "Too many measures"));
+            return Err(at(
+                root,
+                RESOURCE_LIMIT,
+                "This score has more measures than the importer can read",
+            ));
         }
         if count == 0 {
             return Err(at(
                 root,
                 INVALID_MUSICXML_MEASURE,
-                "Invalid number of measures",
+                "This score has no measures",
             ));
         }
         Ok(Self { list, parts, count })
@@ -608,19 +660,23 @@ impl<'a, 'i> ScoreSource<'a, 'i> {
                 at(
                     parent,
                     INVALID_MUSICXML_PART,
-                    "Part is missing from the score",
+                    "The list of parts names a part missing from the music",
                 )
             })?;
             if part.attribute("id") != declaration.attribute("id") {
                 return Err(at(
                     part,
                     INVALID_MUSICXML_PART,
-                    "Parts must match part-list order",
+                    "Arrange the parts in the order given in the list of parts",
                 ));
             }
         }
         if let Some(extra) = rows.next() {
-            return Err(at(extra, INVALID_MUSICXML_PART, "Unexpected Part"));
+            return Err(at(
+                extra,
+                INVALID_MUSICXML_PART,
+                "This part is missing from the list of parts",
+            ));
         }
         Ok(())
     }
@@ -631,9 +687,16 @@ struct BarClock {
     number: Option<String>,
     text: Option<String>,
     implicit: bool,
+    /// The common time signature.
     meter: Option<Meter>,
-    printed_meter: Vec<bool>,
+    /// Per part, its own time signature and whether it is printed here.
+    parts: Vec<(Meter, bool)>,
     used: Rational,
+    /// The longest extent among the Parts whose content tells one, and whether they differ.
+    told: Option<Rational>,
+    disagree: bool,
+    at_least: Rational,
+    at_most: Option<Rational>,
     measure_rest: Option<Rational>,
 }
 
@@ -646,52 +709,70 @@ impl BarClock {
                 at(
                     header,
                     INVALID_MUSICXML_MEASURE,
-                    "Measure requires a nonempty number label",
+                    "Give this measure a number",
                 )
             })?;
         if self.number.as_deref().is_some_and(|old| old != number) {
             return Err(at(
                 header,
                 INCONSISTENT_PART_MEASURES,
-                "Measures disagree on numbering",
+                "The parts give different numbers to this measure. Use the same number in each \
+                 part",
             ));
         }
         self.number = Some(number.to_owned());
         self.text = header.attribute("text").map(xml::text);
         self.implicit |= header.attribute("implicit") == Some("yes");
-        if cell.meter.is_none() {
+        let Some(own) = &cell.meter else {
             return Err(at(
                 header,
                 INVALID_MUSICXML_METER,
-                "Part must establish a time signature or senza-misura",
+                "The first measure of this part has no time signature. MusicXML allows that, but \
+                 MuJSON needs one there; write it, or senza-misura for free time",
             ));
-        }
-        if self
-            .meter
-            .as_ref()
-            .zip(cell.meter.as_ref())
-            .is_some_and(|(previous, meter)| previous != meter)
-        {
+        };
+        let meter = cell.common.as_ref().unwrap_or(own);
+        if let Some(other) = self.meter.as_ref().filter(|&other| other != meter) {
             return Err(at(
                 header,
                 UNSUPPORTED_MUSICXML_NON_ALIGNED_METER,
-                "Parts have different actual measure extents or nominal meters; an overfull cadenza in one Part and nominal rests in another require an explicit shared measure interval",
+                format!(
+                    "In this measure this part is in {own}, but the parts before it are in {other}, \
+                     and under neither do the notes and rests of all parts fill the measures \
+                     together. It is not known how long they last"
+                ),
             ));
         }
-        if let Some(nominal) = cell.meter.as_ref().and_then(Meter::nominal_length) {
-            if self.meter.is_some() && self.used != cell.used && self.used.max(cell.used) > nominal
+        if let Some((end, _)) = cell.overrun {
+            // Blanks that run on past the bar tell only that it is not longer than they are.
+            self.at_most = Some(self.at_most.map_or(end, |most| most.min(end)));
+            self.at_least = self.at_least.max(cell.used);
+        } else if self.told.is_some_and(|told| told != cell.used) {
+            self.disagree = true;
+            self.told = self.told.max(Some(cell.used));
+        } else {
+            self.told = Some(cell.used);
+        }
+        let nominal = meter.nominal_length();
+        if let Some(told) = self
+            .told
+            .filter(|&told| nominal.is_some_and(|nominal| told.max(self.at_least) > nominal))
+        {
+            if self.disagree || self.at_least > told || self.at_most.is_some_and(|most| most < told)
             {
                 return Err(at(
                     header,
                     INCONSISTENT_PART_MEASURES,
-                    "Part lengths disagree on a measure that exceeds its nominal meter",
+                    format!(
+                        "This measure is longer than its time signature, and the parts give it different \
+                         lengths: here it lasts {} quarter notes, in other parts up to {}",
+                        cell.used, told
+                    ),
                 ));
             }
         }
-        if let Some(meter) = &cell.meter {
-            self.meter = Some(meter.clone());
-        }
-        self.printed_meter.push(cell.printed_meter);
+        self.meter = Some(meter.clone());
+        self.parts.push((own.clone(), cell.printed_meter));
         self.used = self.used.max(cell.used);
         if let Some(duration) = cell.measure_rest {
             self.measure_rest = Some(self.measure_rest.unwrap_or(duration).max(duration));
@@ -706,12 +787,12 @@ fn assign_measure_lengths(
     measures: &mut [Measure],
 ) -> Result<Vec<Rational>> {
     let mut lengths = Vec::with_capacity(clocks.len());
-    for (index, (clock, row)) in clocks.iter().zip(measures).enumerate() {
+    for (clock, row) in clocks.iter().zip(measures) {
         let meter = clock.meter.as_ref().ok_or_else(|| {
             at(
                 root,
                 INVALID_MUSICXML_METER,
-                "The first measure must establish a meter",
+                "Write the time signature in the first measure",
             )
         })?;
         let nominal = meter.nominal_length();
@@ -720,14 +801,9 @@ fn assign_measure_lengths(
             return Err(at(
                 root,
                 INVALID_MUSICXML_MEASURE,
-                "A measure must contain positive musical time",
+                "This measure has no length. Give it a time signature or write a note or rest \
+                 that takes time",
             ));
-        }
-        if index == 0
-            || clock.printed_meter.iter().any(|&printed| printed)
-            || clocks[index - 1].meter.as_ref() != Some(meter)
-        {
-            row.time = Some(meter.to_string());
         }
         if Some(length) != nominal {
             row.length = Some(length.to_string());
@@ -737,13 +813,60 @@ fn assign_measure_lengths(
     Ok(lengths)
 }
 
+/// Writes the time signatures: `time` for the parts with the common one, `context.time` for a
+/// part with its own. Returns the measures and parts where one is written that the source does
+/// not print.
+fn assign_meters(
+    clocks: &[BarClock],
+    ids: &[&String],
+    measures: &mut [Measure],
+) -> Vec<(usize, usize)> {
+    let mut unprinted = Vec::new();
+    let mut common = None;
+    // The time signature that holds for each part.
+    let mut held = vec![None; ids.len()];
+    for (bar, (clock, row)) in clocks.iter().zip(measures).enumerate() {
+        let meter = clock.meter.as_ref();
+        // A part that returns to the common signature has a row; one that repeats it has `time`.
+        let mut parts = clock.parts.iter().zip(&held);
+        let repeats = |((own, printed), held): (&(Meter, bool), &Option<&Meter>)| {
+            *printed && Some(own) == meter && *held == meter
+        };
+        let time = common != meter || parts.any(repeats);
+        if time {
+            common = meter;
+            held.fill(meter);
+            row.time = meter.map(Meter::to_string);
+        }
+        for (part, (own, printed)) in clock.parts.iter().enumerate() {
+            let by_time = time && Some(own) == meter;
+            let by_row = !by_time && (*printed || Some(own) != held[part]);
+            if by_row {
+                held[part] = Some(own);
+                let context = row.context.get_or_insert_with(MeasureContext::default);
+                let time = Time {
+                    scope: ids[part].clone(),
+                    time: own.to_string(),
+                };
+                context.time.get_or_insert_with(Vec::new).push(time);
+            }
+            if (by_time || by_row) && !printed {
+                unprinted.push((bar, part));
+            }
+        }
+    }
+    unprinted
+}
+
 fn assign_measure_numbers(
     root: Xml<'_, '_>,
     clocks: &[BarClock],
     lengths: &[Rational],
-    measures: &mut [Measure],
+    names: &names::SourceNames<'_>,
     routes: Option<&Routes>,
+    out: &mut Output,
 ) -> Result<()> {
+    let measures = &mut out.measures;
     let short = |index: usize| {
         clocks[index]
             .meter
@@ -770,7 +893,7 @@ fn assign_measure_numbers(
         let closing = left.contains(&index);
         let right_aligned = short(index) && !closing && (index == 0 || right.contains(&index));
         row.align = right_aligned.then_some(MeasureAlignment::Right);
-        row.text = clock.text.clone();
+        let mut text = clock.text.clone();
         let source = clock.number.as_deref().expect("required in BarClock");
         let unnumbered = source
             .strip_prefix('X')
@@ -788,26 +911,46 @@ fn assign_measure_numbers(
                             at(
                                 root,
                                 INVALID_MEASURE_NUMBER,
-                                "Measure numbering restart is out of range",
+                                "The new measure number is too large to write in MuJSON",
                             )
                         })?);
                     }
                 }
-            } else if row
-                .text
-                .as_ref()
-                .is_some_and(|text| *text != xml::text(source))
-            {
+            } else if text.as_ref().is_some_and(|text| *text != xml::text(source)) {
                 return Err(at(
                     root,
                     CONFLICTING_MEASURE_LABEL,
-                    "Source number conflicts with printed measure text",
+                    "The file gives this measure two different labels to print. Choose one",
                 ));
             } else {
-                row.text = Some(xml::text(source));
+                text = Some(xml::text(source));
+            }
+        }
+        // The source prints the number of a measure that is not implicit, also if it is not counted.
+        let counted = row.numbered.unwrap_or(!right_aligned);
+        if !counted && !clock.implicit && !unnumbered && text.is_none() {
+            if row.number_from.is_some() {
+                row.numbered = Some(true);
+            } else {
+                text = Some("${auto}".into());
             }
         }
         numbering.advance(row);
+        // Nothing is printed at an implicit measure, which is not counted.
+        if let Some(text) = text.filter(|_| !clock.implicit) {
+            let of = row.id.get_or_insert_with(|| measure_name(index, names));
+            push(
+                &mut out.appearance.measure,
+                MeasureStyle {
+                    of: of.clone(),
+                    text: Some(text),
+                    enclosure: None,
+                    color: None,
+                    size: None,
+                    font: None,
+                },
+            );
+        }
     }
     Ok(())
 }
@@ -828,7 +971,9 @@ pub(super) struct PartReader<'a, 'i, 'names> {
     ordinal: usize,
     grace_ordinal: usize,
     source_names: &'names names::SourceNames<'a>,
-    clefs_seen: BTreeSet<u16>,
+    meters: &'names meters::Meters,
+    /// The clefs of each staff, as written.
+    clefs: BTreeMap<u16, Vec<(Position, ClefKind, i8)>>,
     ossia_staves: BTreeSet<u16>,
     cutaway_staves: BTreeSet<u16>,
     dynamic_claims: directions::DynamicClaims<'a, 'i>,
@@ -843,7 +988,10 @@ pub(super) struct PartReader<'a, 'i, 'names> {
     source_fifths: BTreeMap<u16, i8>,
     shared_stems: BTreeSet<usize>,
     names: BTreeSet<usize>,
+    percussion: percussion::Percussion<'a>,
+    tablatures: tablature::Tablatures,
     relations: notation::Relations<'a, 'i>,
+    rests: Vec<RestPlace<'a, 'i>>,
     routes: routes::Claims<'a, 'i>,
     direction_lines: directions::Lines<'a, 'i>,
 }
@@ -901,6 +1049,7 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
         (source_has_beams, source_measured_beams): (bool, bool),
         single_part: bool,
         source_names: &'names names::SourceNames<'a>,
+        meters: &'names meters::Meters,
     ) -> Self {
         Self {
             id: id.into(),
@@ -918,7 +1067,8 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
             ordinal: 0,
             grace_ordinal: 0,
             source_names,
-            clefs_seen: BTreeSet::new(),
+            meters,
+            clefs: BTreeMap::new(),
             ossia_staves: BTreeSet::new(),
             cutaway_staves: BTreeSet::new(),
             dynamic_claims: directions::DynamicClaims::default(),
@@ -933,7 +1083,10 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
             source_fifths: BTreeMap::new(),
             shared_stems: BTreeSet::new(),
             names: BTreeSet::new(),
+            percussion: percussion::Percussion::default(),
+            tablatures: tablature::Tablatures::default(),
             relations: notation::Relations::default(),
+            rests: Vec::new(),
             routes: routes::Claims::default(),
             direction_lines: directions::Lines::default(),
         }
@@ -945,6 +1098,7 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
         mut cells: Vec<rhythm::Cell<'a, 'i>>,
         out: &mut Output,
     ) -> Result<Part> {
+        self.place_rests(out);
         rhythm::attach_boundary_graces(&mut cells, &self, out)?;
         rhythm::finish_shared_stems(&cells, &mut self, out)?;
         rhythm::finish_fingerings(&mut cells, &mut self, out)?;
@@ -1002,7 +1156,7 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
             });
         }
         self.finish_voice_dynamics(&homes, out);
-        let disable_beams = !self.source_has_beams
+        let disable_beams = !self.source_measured_beams
             && self.options.source_without_beams == SourceWithoutBeams::Literal;
         if disable_beams || self.multi_rest {
             push(
@@ -1019,7 +1173,7 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
                 },
             );
         }
-        let mut lyric_lines = notation::Lyrics::default();
+        let mut lyric_lines = lyrics::Lyrics::default();
         for &(at, voice, row) in &self.lost_lyrics {
             lyric_lines.mark_loss(row, at, voice);
         }
@@ -1034,15 +1188,58 @@ impl<'a, 'i, 'names> PartReader<'a, 'i, 'names> {
         let staves = (1..=self.staves)
             .map(|index| Staff {
                 id: Some(staff(&self.id, index, self.source_names)),
+                lines: self.percussion.lines(index).filter(|lines| *lines != 5),
+                tablature: self
+                    .tablatures
+                    .of(index, |shown| staff(&self.id, shown, self.source_names)),
             })
             .collect();
+        let instruments = self.percussion.instruments;
         Ok(Part {
             id: Some(self.id),
             name,
+            instruments: (!instruments.is_empty()).then_some(instruments),
             staves,
             ossia: None,
             voices,
         })
+    }
+}
+
+/// A rest that is printed at a place of its own.
+struct RestPlace<'a, 'i> {
+    node: Xml<'a, 'i>,
+    of: names::HeadName<'a>,
+    staff: u16,
+    at: Position,
+    diatonic: i32,
+}
+
+impl PartReader<'_, '_, '_> {
+    /// Writes the places of rests, which MusicXML gives as pitches, as positions on the staff.
+    fn place_rests(&mut self, out: &mut Output) {
+        for rest in std::mem::take(&mut self.rests) {
+            let clefs = self.clefs.get(&rest.staff).into_iter().flatten();
+            let clef = clefs
+                .filter(|(at, ..)| *at <= rest.at)
+                .max_by_key(|(at, ..)| *at);
+            // Without a pitched clef a place is read as in the treble clef.
+            let (name, octave) = clef.map_or((ClefKind::Treble, 0), |row| (row.1, row.2));
+            let lowest = mujson_core::interop::lowest_line(name).unwrap_or(30);
+            let steps = rest.diatonic - i32::from(lowest) - 7 * i32::from(octave);
+            if let Some(position) = percussion::position(steps) {
+                self.names.insert(rest.node.range().start);
+                let of = rest.of.resolve(&self.id, self.source_names);
+                push(&mut out.appearance.position, PositionStyle { of, position });
+            } else {
+                out.notices.push(xml::notice(
+                    rest.node,
+                    SOURCE_REPAIRED,
+                    "The display position of this rest is far from the staff; the rest takes its \
+                     default position",
+                ));
+            }
+        }
     }
 }
 
@@ -1059,10 +1256,6 @@ fn metadata(root: Xml<'_, '_>) -> Metadata {
         work_number: work.and_then(|node| text(node, "work-number")),
         movement_title: text(root, "movement-title"),
         movement_number: text(root, "movement-number"),
-        opus: work
-            .and_then(|node| child(node, "opus"))
-            .and_then(|row| row.attribute(("http://www.w3.org/1999/xlink", "href")))
-            .map(str::to_owned),
         remarks: identification
             .and_then(|node| child(node, "miscellaneous"))
             .and_then(|node| {

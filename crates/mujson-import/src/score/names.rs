@@ -22,11 +22,8 @@ impl<'a> SourceNames<'a> {
                 if mujson_core::valid_record_name(id) {
                     *counts.entry(id).or_default() += 1;
                 } else {
-                    let mut notice = xml::notice(
-                        node,
-                        INVALID_ID,
-                        "Source identity cannot name a MuJSON record",
-                    );
+                    let mut notice =
+                        xml::notice(node, INVALID_ID, "MuJSON cannot use this ID. Left it out");
                     notice.severity = mujson_core::Severity::Warning;
                     out.notices.push(notice);
                 }
@@ -77,7 +74,7 @@ impl<'a> SourceNames<'a> {
             at(
                 other,
                 INVALID_MUSICXML_CHORD,
-                "Duplicate chord heads have different source IDs",
+                "The same notehead in this chord has two different IDs. Give it one ID",
             )
         })?;
         if let (None, Some(source)) = (prior.name.source, source) {
@@ -108,14 +105,29 @@ impl<'a> SourceNames<'a> {
         if let Some(name) = generated.by_base.get(&base) {
             return name.clone();
         }
-        let mut name = base.clone();
+        let name = self.unused(&mut generated, &base);
+        generated.by_base.insert(base, name.clone());
+        name
+    }
+
+    /// A name for an instrument, another one on every call.
+    pub(super) fn fresh(&self, base: &str) -> String {
+        self.unused(&mut self.generated.borrow_mut(), base)
+    }
+
+    fn unused(&self, generated: &mut Generated, base: &str) -> String {
+        let taken = |name: &str| {
+            self.counts.contains_key(name)
+                || generated.used.contains(name)
+                || matches!(name, "rest" | "score")
+        };
+        let mut name = base.to_owned();
         let mut suffix = 2;
-        while self.counts.contains_key(name.as_str()) || generated.used.contains(&name) {
+        while taken(&name) {
             name = format!("{base}-{suffix}");
             suffix += 1;
         }
         generated.used.insert(name.clone());
-        generated.by_base.insert(base, name.clone());
         name
     }
 }

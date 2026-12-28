@@ -1,6 +1,7 @@
 use super::*;
 use mujson_core::codes::*;
 use mujson_core::written_value_duration;
+use percussion::Tone;
 use std::cmp::Ordering;
 
 const DURATION: &str = INVALID_MUSICXML_DURATION;
@@ -22,7 +23,16 @@ impl Ratio {
         let part = |name| -> Result<u32> {
             number::<u32>(node, name, TUPLET)?
                 .filter(|value| (1..=64).contains(value))
-                .ok_or_else(|| at(node, TUPLET, format!("Invalid {name}")))
+                .ok_or_else(|| {
+                    at(
+                        node,
+                        TUPLET,
+                        format!(
+                            "Give {} a whole number from 1 to 64",
+                            name.replace('-', " ")
+                        ),
+                    )
+                })
         };
         Ok(Self {
             actual: part(actual)?,
@@ -60,10 +70,11 @@ pub(super) struct SourceHead<'a, 'i> {
     pub(super) name: names::HeadName<'a>,
     pub(super) staff: u16,
     pub(super) head: Head,
-    pub(super) pitch: Option<mujson_core::Pitch>,
+    pub(super) pitch: Option<Tone>,
     pub(super) auxiliary: Vec<notation::OrnamentAux<'a, 'i>>,
     pub(super) points: Vec<point::Point<'a, 'i>>,
-    pub(super) fingering_sources: Vec<Xml<'a, 'i>>,
+    /// The source of each figure, and whether it stands in round brackets.
+    pub(super) fingering_sources: Vec<(Xml<'a, 'i>, bool)>,
     pub(super) fingering_stack: Option<Xml<'a, 'i>>,
 }
 
@@ -107,7 +118,7 @@ fn check_grace_time(grace: Xml<'_, '_>) -> Result<()> {
         return Err(at(
             grace,
             timing,
-            "Grace make-time changes written timing, which MuJSON does not record",
+            "This grace note specifies extra time. MuJSON cannot record that setting",
         ));
     }
     for attribute in ["steal-time-previous", "steal-time-following"] {
@@ -117,14 +128,17 @@ fn check_grace_time(grace: Xml<'_, '_>) -> Result<()> {
                 return Err(at(
                     grace,
                     INVALID_MUSICXML_GRACE,
-                    "Grace percentage must be between zero and 100",
+                    "Give the percentage of time borrowed for the grace note as a number from 0 \
+                     to 100",
                 ));
             }
             if value != Rational::ZERO {
                 return Err(at(
                     grace,
                     timing,
-                    "Explicit grace timing (steal-time) is not recorded in MuJSON",
+                    "This grace note specifies how much time to borrow from a neighboring \
+                     note. MuJSON cannot record that amount, so remove the timing percentage \
+                     to import it",
                 ));
             }
         }
@@ -136,7 +150,7 @@ fn grace_attachment(note: Xml<'_, '_>) -> crate::ImportError {
     at(
         note,
         UNSUPPORTED_MUSICXML_GRACE_ATTACHMENT,
-        "Grace group needs a unique printed host at its voice cut",
+        "It is unclear which note in this voice the grace notes belong to",
     )
 }
 
@@ -165,10 +179,16 @@ fn grace_has_slur(graces: &[Written<'_, '_>], host: &Written<'_, '_>, tail: bool
 
 #[derive(Default)]
 pub(super) struct Cell<'a, 'i> {
+    /// The time signature of the part, and the common one of the measure.
     pub(super) meter: Option<Meter>,
+    pub(super) common: Option<Meter>,
     pub(super) printed_meter: bool,
+    /// What the note values of the part are multiplied by.
+    scale: Rational,
     pub(super) used: Rational,
     pub(super) measure_rest: Option<Rational>,
+    /// The latest end of hidden rests that run on past the bar, and the first of them.
+    pub(super) overrun: Option<(Rational, Xml<'a, 'i>)>,
     voices: BTreeMap<&'a str, Vec<Written<'a, 'i>>>,
     boundary_graces: Vec<Vec<Written<'a, 'i>>>,
 }
@@ -184,21 +204,46 @@ struct HiddenSigns<'a, 'i> {
     signs: Vec<Xml<'a, 'i>>,
 }
 
-fn read_duration(node: Xml<'_, '_>, divisions: u32) -> Result<Rational> {
+/// Exact lengths of notes, rests and movements that replace the lengths in the file,
+/// indexed by the start of each element in the source.
+#[derive(Clone, Copy)]
+pub(super) struct Durations<'m>(pub(super) &'m BTreeMap<usize, Rational>);
+
+impl Durations<'_> {
+    pub(super) fn of(self, node: Xml<'_, '_>, divisions: u32) -> Result<Rational> {
+        self.0
+            .get(&node.range().start)
+            .copied()
+            .map_or_else(|| read_duration(node, divisions), Ok)
+    }
+}
+
+pub(super) fn read_duration(node: Xml<'_, '_>, divisions: u32) -> Result<Rational> {
     if divisions == 0 {
         return Err(at(
             node,
             INVALID_MUSICXML_DIVISIONS,
-            "Positive divisions must be declared before duration",
+            "Set divisions to a positive number before the first duration",
         ));
     }
-    let ticks = number::<i64>(node, "duration", DURATION)?
-        .ok_or_else(|| at(node, DURATION, "Expected a duration"))?;
-    if ticks <= 0 {
+    let ticks = number::<i64>(node, "duration", DURATION)?.ok_or_else(|| {
+        at(
+            node,
+            DURATION,
+            "This note, rest or change of position needs a duration",
+        )
+    })?;
+    // A movement by nothing is outside MusicXML, but says where it goes.
+    let least = i64::from(node.has_tag_name("note"));
+    if ticks < least {
         return Err(at(
             child(node, "duration").unwrap_or(node),
             INVALID_MUSICXML_NUMBER,
-            "Expected a positive duration",
+            if least == 0 {
+                "Use a duration of zero or more"
+            } else {
+                "Give this note or rest a duration greater than zero"
+            },
         ));
     }
     Rational::new(ticks, divisions).map_err(|error| at(node, DURATION, error))
@@ -208,7 +253,7 @@ fn prove_cursor_start<'a, 'i>(
     row: Xml<'a, 'i>,
     movement: Xml<'a, 'i>,
     divisions: u32,
-    rounded: &BTreeMap<usize, Rational>,
+    rounded: Durations<'_>,
     expected: Rational,
 ) -> Result<(Xml<'a, 'i>, Rational)> {
     let tail = movement
@@ -221,7 +266,8 @@ fn prove_cursor_start<'a, 'i>(
             at(
                 row,
                 AMBIGUOUS_MUSICXML_CURSOR,
-                "Backup/forward leaves the measure without a uniquely aligned complete voice",
+                "Moving between voices takes the music to a time that fits no other voice. Check \
+                 how far the file moves back or forward",
             )
         })
 }
@@ -230,7 +276,7 @@ fn transposition_changes(
     content: Xml<'_, '_>,
     part: &str,
     mut divisions: u32,
-    rounded: &BTreeMap<usize, Rational>,
+    rounded: Durations<'_>,
     nominal: Option<Rational>,
 ) -> Result<BTreeMap<Rational, (i16, i16)>> {
     let mut changes = BTreeMap::new();
@@ -239,6 +285,8 @@ fn transposition_changes(
     }
     let mut cursor = Rational::ZERO;
     let mut furthest = Rational::ZERO;
+    // Two transpositions with no note or movement between them: the later one holds.
+    let mut superseded = false;
     let mut rows = elements(content).peekable();
     while let Some(row) = rows.next() {
         match row.tag_name().name() {
@@ -250,17 +298,20 @@ fn transposition_changes(
                     let (_, interval) = context::transpose(transpose, part, cursor)?;
                     if changes
                         .insert(cursor, interval)
-                        .is_some_and(|prior| prior != interval)
+                        .is_some_and(|prior| prior != interval && !superseded)
                     {
                         return Err(at(
                             transpose,
                             INVALID_MUSICXML_TRANSPOSE,
-                            "Conflicting transpositions at one written cut",
+                            "Two different transpositions begin here. Choose one transposition \
+                             for this part",
                         ));
                     }
+                    superseded = true;
                 }
             }
             "backup" | "forward" => {
+                superseded = false;
                 let movement = move_cursor(row, &mut rows, &mut cursor, divisions, rounded)?;
                 if cursor < Rational::ZERO {
                     prove_cursor_start(
@@ -274,11 +325,9 @@ fn transposition_changes(
                 }
             }
             "note" if child(row, "grace").is_none() && child(row, "chord").is_none() => {
-                let duration = rounded
-                    .get(&row.range().start)
-                    .copied()
-                    .map_or_else(|| read_duration(row, divisions), Ok)?;
+                let duration = rounded.of(row, divisions)?;
                 cursor = xml::add(row, cursor, duration)?;
+                superseded = false;
             }
             _ => {}
         }
@@ -292,14 +341,11 @@ fn move_cursor<'a, 'i>(
     rows: &mut std::iter::Peekable<impl Iterator<Item = Xml<'a, 'i>>>,
     cursor: &mut Rational,
     divisions: u32,
-    rounded: &BTreeMap<usize, Rational>,
+    rounded: Durations<'_>,
 ) -> Result<Xml<'a, 'i>> {
     let mut movement = row;
     loop {
-        let duration = rounded
-            .get(&movement.range().start)
-            .copied()
-            .map_or_else(|| read_duration(movement, divisions), Ok)?;
+        let duration = rounded.of(movement, divisions)?;
         *cursor = if movement.has_tag_name("backup") {
             xml::sub(movement, *cursor, duration)?
         } else {
@@ -355,7 +401,7 @@ fn infer_written(
     Err(at(
         node,
         UNREPRESENTABLE_DURATION,
-        "Cannot infer a written value from the source duration",
+        "The duration does not tell which note value to print. Give the note a type",
     ))
 }
 
@@ -368,11 +414,11 @@ fn unit(
     if let Some(kind) = value(node, name) {
         let dots = children(node, dot).count();
         let kind = written_type(kind)
-            .ok_or_else(|| at(node, TUPLET, "Invalid source tuplet note value"))?;
+            .ok_or_else(|| at(node, TUPLET, "This tuplet has an unknown note value"))?;
         u8::try_from(dots)
             .ok()
             .and_then(|dots| written_value_duration(kind, dots))
-            .ok_or_else(|| at(node, TUPLET, "Invalid source tuplet dots"))
+            .ok_or_else(|| at(node, TUPLET, "Check the number of dots on this tuplet"))
     } else {
         Ok(fallback)
     }
@@ -416,12 +462,17 @@ fn tuplet_claims<'a, 'i>(
                         at(
                             row,
                             TUPLET,
-                            "Normal notes must be countable in the actual note value",
+                            "Check the number and value of the ordinary notes in this tuplet. They must fill a \
+                             whole number of the written note values",
                         )
                     })?;
                 let ratio = Ratio { actual, normal };
                 if !(1..=64).contains(&actual) {
-                    return Err(at(row, TUPLET, "Tuplet start needs a supported ratio"));
+                    return Err(at(
+                        row,
+                        TUPLET,
+                        "MuJSON cannot write this tuplet ratio. Check the two note counts",
+                    ));
                 }
                 starts.push(TupletStart {
                     node: row,
@@ -432,7 +483,7 @@ fn tuplet_claims<'a, 'i>(
                     last: 0,
                 });
             }
-            _ => return Err(at(row, TUPLET, "Invalid tuplet type")),
+            _ => return Err(at(row, TUPLET, "Give this tuplet a start or stop mark")),
         }
     }
     Ok((starts, stops))
@@ -446,14 +497,19 @@ fn pair_tuplets(items: &mut [Written<'_, '_>]) -> Result<()> {
                 return Err(at(
                     claim.node,
                     UNSUPPORTED_MUSICXML_TUPLET,
-                    "Overlapping numbered tuplet starts",
+                    "Another tuplet with this number is still open. Mark its end or give the \
+                     two tuplets different numbers",
                 ));
             }
         }
         let stops = items[i].stop_tuplets.clone();
         for (number, stop) in stops {
             let Some((from, index)) = active.remove(number) else {
-                return Err(at(stop, TUPLET, "Tuplet stop has no corresponding start"));
+                return Err(at(
+                    stop,
+                    TUPLET,
+                    "This tuplet ends without a start. Mark its first note",
+                ));
             };
             items[from].start_tuplets[index].stop = Some(stop);
             items[from].start_tuplets[index].last = i;
@@ -463,7 +519,8 @@ fn pair_tuplets(items: &mut [Written<'_, '_>]) -> Result<()> {
         return Err(at(
             items[i].start_tuplets[index].node,
             TUPLET,
-            "Tuplet does not close in the measure",
+            "This tuplet does not end in this measure. Mark its last note here or split it at \
+             the barline",
         ));
     }
     for item in items {
@@ -477,11 +534,46 @@ fn pair_tuplets(items: &mut [Written<'_, '_>]) -> Result<()> {
             return Err(at(
                 item.xml,
                 TUPLET,
-                "Equal-span tuplets have ambiguous nesting",
+                "These tuplets cover the same notes. Mark the inner group separately so it is \
+                 clear which goes inside the other",
             ));
         }
     }
     Ok(())
+}
+
+/// Leaves out the tuplet marks of a group whose notes all have their ordinary values: they
+/// change no time, and a MuJSON tuplet always does.
+fn drop_plain_groups(items: &mut [Written<'_, '_>], notices: &mut Vec<Diagnostic>) {
+    for first in 0..items.len() {
+        let plain = |claim: &TupletStart<'_, '_>| {
+            claim.ratio == Ratio::ONE
+                && items[first..=claim.last]
+                    .iter()
+                    .all(|item| item.ratio == Ratio::ONE)
+        };
+        let keep: Vec<_> = items[first]
+            .start_tuplets
+            .iter()
+            .map(|claim| !plain(claim))
+            .collect();
+        for claim in items[first]
+            .start_tuplets
+            .iter()
+            .zip(&keep)
+            .filter_map(|(claim, keep)| (!keep).then_some(claim))
+        {
+            notices.push(xml::notice(
+                claim.node,
+                SOURCE_REPAIRED,
+                "These notes take their usual time. Left out the tuplet bracket and number",
+            ));
+        }
+        let mut keep = keep.into_iter();
+        items[first]
+            .start_tuplets
+            .retain(|_| keep.next() == Some(true));
+    }
 }
 
 impl<'a, 'i> PartReader<'a, 'i, '_> {
@@ -493,7 +585,12 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         out: &mut Output,
         notes: &mut usize,
     ) -> Result<Cell<'a, 'i>> {
-        let mut cell = Cell::default();
+        let meters = self.meters;
+        let mut cell = Cell {
+            common: meters.common(bar).cloned(),
+            scale: meters.scale(self.part_index, bar),
+            ..Cell::default()
+        };
         if bar == 0 && !children(content, "attributes").any(|row| child(row, "staves").is_some()) {
             self.default_staff = true;
         }
@@ -501,21 +598,25 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         let nominal = children(content, "attributes")
             .find_map(|block| child(block, "time"))
             .and_then(|time| context::meter(time).ok())
-            .or_else(|| self.meter.clone())
-            .as_ref()
-            .and_then(Meter::nominal_length);
-        let rounded = rounding::prove(content, self.divisions, nominal, &mut out.notices);
-        let changes = transposition_changes(content, &self.id, self.divisions, &rounded, nominal)?;
+            .or_else(|| self.meter.clone());
+        let nominal = cell.common.as_ref().or(nominal.as_ref());
+        let nominal = nominal.and_then(Meter::nominal_length);
+        let proved;
+        let rounded = Durations(
+            if let Some(times) = meters.durations(self.part_index, bar) {
+                times
+            } else {
+                proved = rounding::prove(content, self.divisions, nominal, &mut out.notices);
+                &proved
+            },
+        );
+        let changes = transposition_changes(content, &self.id, self.divisions, rounded, nominal)?;
         let inherited = self.transpose;
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let interval_at = |upper| {
-            changes
-                .range((Unbounded, upper))
-                .next_back()
-                .map_or(inherited, |(_, &interval)| interval)
-        };
+        use std::ops::Bound::{Excluded, Included};
+        let unchanged = BTreeMap::new();
         let mut last = None;
-        let mut unprinted_end = None;
+        let mut unprinted = Vec::new();
+        let mut last_printed_cut = Rational::ZERO;
         let mut pending = BTreeMap::<(&str, Rational), Vec<Written<'a, 'i>>>::new();
         let mut hidden_hosts = BTreeSet::new();
         let mut hidden_signs = Vec::new();
@@ -529,30 +630,44 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     row,
                     bar,
                     cursor,
-                    interval_at(Included(cursor)),
+                    interval_at(&changes, inherited, Included(cursor)),
                     &mut cell,
                     out,
                 )?,
                 "backup" | "forward" => {
                     let movement =
-                        move_cursor(row, &mut rows, &mut cursor, self.divisions, &rounded)?;
+                        move_cursor(row, &mut rows, &mut cursor, self.divisions, rounded)?;
+                    let run = row.next_siblings().filter(|step| {
+                        step.range().start <= movement.range().start
+                            && matches!(step.tag_name().name(), "backup" | "forward")
+                    });
+                    for still in run.filter(|step| value(*step, "duration") == Some("0")) {
+                        out.notices.push(xml::notice(
+                            still,
+                            SOURCE_REPAIRED,
+                            "Moving back or forward by zero changes nothing. Left out the \
+                             instruction",
+                        ));
+                    }
                     if cursor < Rational::ZERO {
                         let (source, extent) = prove_cursor_start(
                             row,
                             movement,
                             self.divisions,
-                            &rounded,
+                            rounded,
                             nominal.unwrap_or(furthest).max(furthest),
                         )?;
                         cursor = Rational::ZERO;
                         clamped = Some((row, extent));
-                        out.notices.push(xml::notice(source, SOURCE_REPAIRED,
-                            "backup-overshoot-clamped-to-measure-start: the following complete voice uniquely aligns at the measure start"));
+                        out.notices.push(xml::notice(
+                            source,
+                            SOURCE_REPAIRED,
+                            "The file moves back past the start of the measure. Started the \
+                             next voice there because only then does it fill the measure",
+                        ));
                     }
-                    if movement.has_tag_name("forward")
-                        && unprinted_end.is_none_or(|(end, _)| end < cursor)
-                    {
-                        unprinted_end = Some((cursor, movement));
+                    if movement.has_tag_name("forward") {
+                        unprinted.push((cursor, movement));
                     }
                     last = None;
                 }
@@ -563,6 +678,16 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     }
                     let chord = child(row, "chord").is_some();
                     let grace = child(row, "grace");
+                    let staff = context::staff_number(row, value(row, "staff"))?;
+                    if self.tablatures.shows_another(staff) {
+                        if !chord && grace.is_none() {
+                            let duration = rounded.of(row, self.divisions)?;
+                            cursor = xml::add(row, cursor, duration)?;
+                            furthest = furthest.max(cursor);
+                            last = None;
+                        }
+                        continue;
+                    }
                     self.default_staff |= child(row, "staff").is_none();
                     self.default_voice |= grace.is_none() && child(row, "voice").is_none();
                     let voice = value(row, "voice")
@@ -582,7 +707,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             return Err(at(
                                 cue,
                                 UNSUPPORTED_MUSICXML_GRACE_CUE,
-                                "A silent grace cue needs its own role; it cannot inherit the played anchor's role",
+                                "In a score with several parts, only an ossia staff can have a \
+                                 printed grace note marked as a cue. Remove the cue mark here",
                             ));
                         }
                     }
@@ -596,13 +722,10 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             return Err(at(
                                 header,
                                 INVALID_MUSICXML_METER,
-                                "The first measure must establish a meter",
+                                "Write the time signature in the first measure",
                             ));
                         }
-                        rounded
-                            .get(&row.range().start)
-                            .copied()
-                            .map_or_else(|| read_duration(row, self.divisions), Ok)?
+                        rounded.of(row, self.divisions)?
                     };
                     let at_pos = if chord {
                         last.filter(|(_, _, is_grace)| *is_grace == grace.is_some())
@@ -611,7 +734,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                                 at(
                                     row,
                                     INVALID_MUSICXML_CHORD,
-                                    "Chord member has no matching predecessor",
+                                    "This note has a chord mark but no preceding note to join. \
+                                     Remove the mark or put the first note of the chord before it",
                                 )
                             })?
                     } else {
@@ -621,7 +745,13 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         at_pos
                     };
                     let end = xml::add(row, at_pos, duration)?;
-                    let mut transpose = interval_at(Included(at_pos));
+                    let concert = self.tablatures.is_concert(staff);
+                    let changes = if concert { &unchanged } else { &changes };
+                    let mut transpose = if concert {
+                        (0, 0)
+                    } else {
+                        interval_at(changes, inherited, Included(at_pos))
+                    };
                     // A group's attachment is decided after the complete measure.
                     // Keep a representable provisional spelling until that side is known.
                     if grace.is_some()
@@ -630,7 +760,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             || child(row, "pitch")
                                 .is_some_and(|pitch| context::pitch(pitch, transpose).is_err()))
                     {
-                        transpose = interval_at(Excluded(at_pos));
+                        transpose = interval_at(changes, inherited, Excluded(at_pos));
                     }
                     if grace.is_none() && rest.is_none() && child(row, "pitch").is_some() {
                         pitch_intervals.push((at_pos, end));
@@ -667,11 +797,14 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                                     let dots = children(row, "dot").count().try_into().ok()?;
                                     written_value_duration(kind, dots)
                                 });
-                            if written.is_some_and(|shown| shown != duration) {
+                            if written
+                                .is_some_and(|shown| shown.checked_mul(cell.scale) != Ok(duration))
+                            {
                                 let mut notice = xml::notice(
                                     row,
                                     INDEPENDENT_MUSICXML_DURATION,
-                                    "The hidden rest advances the MusicXML cursor by its duration rather than its written value",
+                                    "Used the duration of this hidden rest to place the next \
+                                     note because its written value gives a different length",
                                 );
                                 notice.severity = mujson_core::Severity::Warning;
                                 out.notices.push(notice);
@@ -725,16 +858,19 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             return Err(at(
                                 row,
                                 UNSUPPORTED_MUSICXML_LYRIC_ON_INVISIBLE_NOTE,
-                                "The invisible lyric anchor carries notation or sound information of its own",
+                                "This note carries lyrics and also has signs or playback \
+                                 instructions of its own. Move the lyrics to a printed note",
                             ));
                         }
-                        for lyric in children(row, "lyric") {
+                        for lyric in children(row, "lyric")
+                            .filter(|_| !super::hidden_notes::was_removed(row))
+                        {
                             if xml::printed_lyric(row, lyric) {
                                 if invisible_head && !xml::hidden(row) && rest.is_none() {
                                     out.notices.push(xml::notice(
                                         lyric,
                                         MUSICXML_INVISIBLE_HEAD_LYRIC_LOSS,
-                                        "Omitted a lyric on an invisible notehead",
+                                        "Left out a lyric on an invisible notehead",
                                     ));
                                 }
                                 self.lost_lyrics
@@ -743,7 +879,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                                 out.notices.push(xml::notice(
                                     lyric,
                                     UNPRINTED_LYRIC_DROPPED,
-                                    "Omitted an unprinted lyric",
+                                    "Left out an unprinted lyric",
                                 ));
                             }
                         }
@@ -794,30 +930,31 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         if grace.is_none() && !chord {
                             hidden_hosts.insert((voice, at_pos));
                         }
-                        if unprinted_end.is_none_or(|(previous, _)| previous < end) {
-                            unprinted_end = Some((end, row));
-                        }
-                        let code = if hidden_cue {
-                            HIDDEN_CUES_REMOVED
-                        } else if rest.is_some() || invisible_head {
-                            if invisible_head
-                                && (rest.is_none() || !xml::hidden(row))
-                                && !children(row, "lyric")
-                                    .any(|lyric| xml::printed_lyric(row, lyric))
-                            {
-                                out.notices.push(xml::notice(row, INVISIBLE_NOTEHEAD_DROPPED,
-                                    "This note has an invisible notehead; it is not score content and was dropped"));
-                            }
-                            HIDDEN_RESTS_REMOVED
-                        } else {
-                            return Err(at(
+                        unprinted.push((end, row));
+                        // A hidden sounding note without a cue has already been reported.
+                        if !super::hidden_notes::was_removed(row) {
+                            let code = if hidden_cue {
+                                HIDDEN_CUES_REMOVED
+                            } else {
+                                if invisible_head
+                                    && (rest.is_none() || !xml::hidden(row))
+                                    && !children(row, "lyric")
+                                        .any(|lyric| xml::printed_lyric(row, lyric))
+                                {
+                                    out.notices.push(xml::notice(
+                                        row,
+                                        INVISIBLE_NOTEHEAD_DROPPED,
+                                        "Left out this note because its notehead is invisible",
+                                    ));
+                                }
+                                HIDDEN_RESTS_REMOVED
+                            };
+                            out.notices.push(xml::notice(
                                 row,
-                                HIDDEN_NON_CUE_NOTE,
-                                "Hidden pitched note has no cue claim",
+                                code,
+                                "Left out this hidden cue, rest or notehead",
                             ));
-                        };
-                        out.notices
-                            .push(xml::notice(row, code, "Removed a hidden MusicXML item"));
+                        }
                         // Keep the source cut of a hidden member long enough to pair its
                         // rhythmic signs. The core receives an anonymous space at that cut.
                         let rhythmic = child(row, "time-modification").is_some()
@@ -831,6 +968,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             continue;
                         }
                     } else {
+                        last_printed_cut = last_printed_cut.max(at_pos);
                         cell.used = cell.used.max(end);
                         if rest.is_some_and(|node| node.attribute("measure") == Some("yes")) {
                             cell.measure_rest =
@@ -850,23 +988,32 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             }
                             .and_then(|items| items.last_mut())
                             .filter(|item| item.at == at_pos);
-                            if let Some((pitch, host)) = child(row, "pitch").zip(host) {
-                                let at_change = is_grace && changes.contains_key(&at_pos);
+                            if let Some(host) = host.filter(|_| rest.is_none()) {
+                                let pitch = child(row, "pitch");
+                                let at_change =
+                                    is_grace && changes.contains_key(&at_pos) && pitch.is_some();
                                 let interval = if at_change { (0, 0) } else { transpose };
-                                let concert = if at_change {
-                                    context::transposed_pitch(pitch, interval)?
-                                } else {
-                                    context::concert_pitch(pitch, interval)?.1
+                                let concert = match pitch {
+                                    Some(pitch) if at_change => {
+                                        Tone::pitched(context::transposed_pitch(pitch, interval)?)
+                                    }
+                                    Some(pitch) => {
+                                        Tone::pitched(context::concert_pitch(pitch, interval)?.1)
+                                    }
+                                    None => self.percussion.tone(row)?,
                                 };
+                                let string = self.tablatures.string(row)?;
                                 let prior = host.heads.iter_mut().find(|head| {
-                                    if head.staff != staff {
+                                    // One pitch on two strings is two heads.
+                                    let strings = head.head.string.zip(string);
+                                    if head.staff != staff || strings.is_some_and(|(a, b)| a != b) {
                                         return false;
                                     }
                                     let old = if at_change {
                                         child(head.xml, "pitch").and_then(|pitch| {
                                             context::concert_pitch(pitch, interval)
                                                 .ok()
-                                                .map(|(_, pitch)| pitch)
+                                                .map(|(_, pitch)| Tone::pitched(pitch))
                                         })
                                     } else {
                                         head.pitch
@@ -880,14 +1027,15 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                                         return Err(at(
                                             row,
                                             INVALID_MUSICXML_CHORD,
-                                            "Duplicate chord heads disagree",
+                                            "This chord gives the same pitch or instrument twice with \
+                                             different details. Write the notes in separate voices",
                                         ));
                                     }
                                     self.source_names.merge_heads(&self.id, prior, row, out)?;
                                     out.notices.push(xml::notice(
                                         row,
                                         SOURCE_REPAIRED,
-                                        "Merged an identical duplicate chord head",
+                                        "The chord has the same notehead twice. Kept one copy",
                                     ));
                                     continue;
                                 }
@@ -898,7 +1046,15 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             ordinal,
                             grace: is_grace,
                         };
-                        let mut head = notation::read_head(row, name, staff, transpose, out)?;
+                        let mut head = notation::read_head(
+                            row,
+                            name,
+                            staff,
+                            transpose,
+                            &self.percussion,
+                            &self.tablatures,
+                            out,
+                        )?;
                         if !is_grace {
                             self.note_dynamic(
                                 row,
@@ -934,7 +1090,12 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             &mut self.names,
                             out,
                         )?;
-                        self.note_appearance(&head, playable_cue, out)?;
+                        self.note_appearance(
+                            &head,
+                            Position { bar, at: at_pos },
+                            playable_cue,
+                            out,
+                        )?;
                         Some(head)
                     };
                     let modification = child(row, "time-modification");
@@ -956,15 +1117,17 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             return Err(at(
                                 row,
                                 INVALID_MUSICXML_CHORD,
-                                "Chord duration or visibility disagrees with its leader",
+                                "This note differs from the first note of the chord in length or \
+                                 visibility. Make them agree",
                             ));
                         }
                         let head = head.expect("visible chord member");
-                        if !pitch_head(&head.head) {
+                        if !note_head(&head.head) {
                             return Err(at(
                                 row,
                                 INVALID_MUSICXML_CHORD,
-                                "Chord heads must be pitched",
+                                "A chord needs notes with pitches. Write the rest outside the \
+                                 chord",
                             ));
                         }
                         let (starts, stops) = tuplet_claims(row, ratio, target.normal_unit)?;
@@ -1005,35 +1168,45 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         return Err(at(
                             row,
                             INVALID_MUSICXML_CHORD,
-                            "Chord member has no matching predecessor",
+                            "This note has a chord mark but no preceding note to join. Remove the \
+                             mark or put the first note of the chord before it",
                         ));
                     }
                     let dots = children(row, "dot").count();
                     if dots > 8 {
-                        return Err(at(row, DURATION, "At most eight dots are supported"));
+                        return Err(at(
+                            row,
+                            DURATION,
+                            "MuJSON can print at most eight dots after a note or rest",
+                        ));
                     }
                     let (kind, dots) = if rest
                         .is_some_and(|node| node.attribute("measure") == Some("yes"))
                         || rest.is_some()
                             && child(row, "type").is_none()
                             && at_pos == Rational::ZERO
-                            && self.meter.as_ref().and_then(Meter::nominal_length) == Some(duration)
+                            && nominal == Some(duration)
                     {
                         ("measure", 0)
                     } else if let Some(kind) = value(row, "type") {
                         (
-                            written_type(kind)
-                                .ok_or_else(|| at(row, DURATION, "Unknown written value"))?,
+                            written_type(kind).ok_or_else(|| {
+                                at(
+                                    row,
+                                    DURATION,
+                                    "Give this note or rest a recognized written value",
+                                )
+                            })?,
                             dots as u8,
                         )
                     } else if grace.is_some() {
                         return Err(at(
                             row,
                             UNSUPPORTED_GRACE_CONTENT,
-                            "A grace note needs a written value",
+                            "Give this grace note a written note value",
                         ));
                     } else {
-                        infer_written(row, duration, ratio)?
+                        infer_written(row, xml::div(row, duration, cell.scale)?, ratio)?
                     };
                     let written = if kind == "measure" {
                         duration
@@ -1049,7 +1222,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         return Err(at(
                             row,
                             UNSUPPORTED_MUSICXML_GRACE_TUPLET,
-                            "MuJSON has no record for grace tuplets",
+                            "MuJSON cannot write a tuplet of grace notes",
                         ));
                     }
                     let times = row
@@ -1094,8 +1267,22 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     list.push(record);
                 }
                 "direction" => self.direction(row, Position { bar, at: cursor }, out)?,
-                "harmony" | "figured-bass" => {
-                    self.harmony(row, Position { bar, at: cursor }, out)?
+                "harmony" => self.harmony(row, Position { bar, at: cursor }, out)?,
+                "figured-bass" => {
+                    // Several under one note follow each other by their durations.
+                    let mut at = cursor;
+                    let (conversion, _) = meters.conversion(self.part_index, bar);
+                    for earlier in row
+                        .prev_siblings()
+                        .skip(1)
+                        .filter(Xml::is_element)
+                        .take_while(|row| row.has_tag_name("figured-bass"))
+                        .filter(|row| child(*row, "duration").is_some())
+                    {
+                        let duration = read_duration(earlier, self.divisions)?;
+                        at = xml::add(row, at, xml::mul(row, duration, conversion)?)?;
+                    }
+                    self.harmony(row, Position { bar, at }, out)?
                 }
                 "barline" => self.barline(header, row, Position { bar, at: cursor }, out)?,
                 "sound" => self.reserve_sound_ordinal(row),
@@ -1105,7 +1292,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     return Err(at(
                         row,
                         UNSUPPORTED_MUSICXML_ELEMENT,
-                        format!("Unsupported measure element {tag}"),
+                        format!("MuJSON cannot read {tag} in this measure"),
                     ));
                 }
             }
@@ -1115,42 +1302,84 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             return Err(at(
                 source,
                 AMBIGUOUS_MUSICXML_CURSOR,
-                "A later voice extends the bar beyond the extent that could prove this backup start",
+                "Another voice makes this measure longer. It is unclear where the music following \
+                 the backward move begins",
             ));
         }
-        self.transpose = interval_at(Included(furthest));
+        self.transpose = interval_at(&changes, inherited, Included(furthest));
         self.remove_overlapping_unisons(&mut cell, out)?;
         self.place_hidden_signs(bar, &mut cell, hidden_signs, out)?;
         self.finish_dynamic_scope(bar, out);
-        if let Some((end, row)) = unprinted_end {
-            if self
-                .meter
-                .as_ref()
-                .and_then(Meter::nominal_length)
-                .is_some_and(|nominal| end > nominal.max(cell.used))
-            {
-                return Err(at(
-                    row,
-                    HIDDEN_MEASURE_OVERFLOW,
-                    "Unprinted content extends beyond the source bar and its visible notes",
-                ));
-            }
-            cell.used = cell.used.max(end);
-        }
-        if self
-            .meter
-            .as_ref()
-            .and_then(Meter::nominal_length)
-            .is_some_and(|nominal| cell.used > nominal)
-        {
+        cut_blanks(&mut cell, unprinted, nominal, last_printed_cut)?;
+        if nominal.is_some_and(|nominal| cell.used > nominal) {
             let mut notice = xml::notice(
                 header,
                 IRREGULAR_MUSICXML_MEASURE,
-                "Actual source event extent exceeds the nominal time signature",
+                "The music in this measure lasts longer than its time signature allows",
             );
             notice.severity = mujson_core::Severity::Warning;
             out.notices.push(notice);
         }
+        self.attach_measure_graces(
+            bar,
+            &mut cell,
+            pending,
+            &hidden_hosts,
+            &changes,
+            inherited,
+            out,
+        )?;
+        pitch_intervals.sort_unstable();
+        let mut last_end = Rational::ZERO;
+        if pitch_intervals.into_iter().any(|(start, end)| {
+            let overlaps = start < last_end;
+            last_end = last_end.max(end);
+            overlaps
+        }) {
+            out.source_overlaps
+                .entry(self.part_index)
+                .or_default()
+                .insert(bar);
+        }
+        cell.meter = self.meter.clone();
+        for detail in
+            children(content, "attributes").flat_map(|group| children(group, "staff-details"))
+        {
+            if detail.attribute("print-object") != Some("no") {
+                continue;
+            }
+            let staff = context::staff_number(detail, detail.attribute("number"))?;
+            let live = cell
+                .voices
+                .values()
+                .flatten()
+                .any(|item| item.heads.iter().any(|head| head.staff == staff));
+            if live || !self.ossia_staves.contains(&staff) && child(detail, "staff-size").is_none()
+            {
+                return Err(at(
+                    detail,
+                    UNSUPPORTED_MUSICXML_PRINT_OBJECT,
+                    "Only an empty measure on an ossia staff can hide its staff lines",
+                ));
+            }
+        }
+        Ok(cell)
+    }
+
+    /// Give each grace group to its main note after reading the measure.
+    /// The main note may belong to a voice that comes later in the file.
+    #[expect(clippy::too_many_arguments)]
+    fn attach_measure_graces(
+        &mut self,
+        bar: usize,
+        cell: &mut Cell<'a, 'i>,
+        pending: BTreeMap<(&'a str, Rational), Vec<Written<'a, 'i>>>,
+        hidden_hosts: &BTreeSet<(&str, Rational)>,
+        changes: &BTreeMap<Rational, (i16, i16)>,
+        inherited: (i16, i16),
+        out: &mut Output,
+    ) -> Result<()> {
+        use std::ops::Bound::{Excluded, Included};
         let mut repitches = Vec::new();
         for ((voice, cut), mut graces) in pending {
             let first = graces[0].xml;
@@ -1192,7 +1421,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     .values_mut()
                     .flatten()
                     .filter_map(|item| {
-                        if !item.heads.iter().any(|head| pitch_head(&head.head)) {
+                        if !item.heads.iter().any(|head| note_head(&head.head)) {
                             return None;
                         }
                         let before = !explicitly_after
@@ -1205,7 +1434,10 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     })
                     .collect();
             }
-            if hosts.is_empty() && (cut == Rational::ZERO || cut == cell.used) {
+            if hosts.is_empty()
+                && (cut == Rational::ZERO || cut == cell.used)
+                && !(cut == cell.used && changes.contains_key(&cut))
+            {
                 cell.boundary_graces.push(graces);
                 continue;
             }
@@ -1221,18 +1453,19 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 out.notices.push(xml::notice(
                     first,
                     SOURCE_REPAIRED,
-                    "Retained a printed grace group by attaching it to a visible host at the cut",
+                    "Attached the grace notes to the printed note beside them",
                 ));
             }
             if changes.contains_key(&cut) {
                 let interval = if tail {
-                    interval_at(Excluded(cut))
+                    interval_at(changes, inherited, Excluded(cut))
                 } else {
-                    interval_at(Included(cut))
+                    interval_at(changes, inherited, Included(cut))
                 };
                 for head in graces.iter_mut().flat_map(|grace| &mut grace.heads) {
                     if let Some((old, pitch)) = head.pitch.zip(child(head.xml, "pitch")) {
                         let (spelling, pitch) = context::concert_pitch(pitch, interval)?;
+                        let pitch = Tone::pitched(pitch);
                         if old != pitch {
                             repitches.push(notation::GraceRepitch {
                                 serial: head.serial(),
@@ -1272,7 +1505,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             return Err(at(
                                 shift,
                                 UNSUPPORTED_MUSICXML_GRACE_CONTEXT,
-                                "The octave-shift separates grace notes from their main note",
+                                "This octave line separates the grace notes from their main note",
                             ));
                         }
                     }
@@ -1281,41 +1514,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             }
         }
         self.relations.repitch_graces(bar, &repitches);
-        pitch_intervals.sort_unstable();
-        let mut last_end = Rational::ZERO;
-        if pitch_intervals.into_iter().any(|(start, end)| {
-            let overlaps = start < last_end;
-            last_end = last_end.max(end);
-            overlaps
-        }) {
-            out.source_overlaps
-                .entry(self.part_index)
-                .or_default()
-                .insert(bar);
-        }
-        cell.meter = self.meter.clone();
-        for detail in
-            children(content, "attributes").flat_map(|group| children(group, "staff-details"))
-        {
-            if detail.attribute("print-object") != Some("no") {
-                continue;
-            }
-            let staff = context::staff_number(detail, detail.attribute("number"))?;
-            let live = cell
-                .voices
-                .values()
-                .flatten()
-                .any(|item| item.heads.iter().any(|head| head.staff == staff));
-            if live || !self.ossia_staves.contains(&staff) && child(detail, "staff-size").is_none()
-            {
-                return Err(at(
-                    detail,
-                    UNSUPPORTED_MUSICXML_PRINT_OBJECT,
-                    "Only a staff with an empty alternative bar can omit its staff lines",
-                ));
-            }
-        }
-        Ok(cell)
+        Ok(())
     }
 
     fn remove_overlapping_unisons(
@@ -1412,8 +1611,12 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         && same("notations")
                     {
                         dropped.insert(head.serial());
-                        out.notices.push(xml::notice(source, SOURCE_REPAIRED,
-                            "An identical key at the same cut in a nonoverlapping voice proves this contributor redundant"));
+                        out.notices.push(xml::notice(
+                            source,
+                            SOURCE_REPAIRED,
+                            "Another voice has the same note at the same time and for the same \
+                             length. Kept one copy",
+                        ));
                     }
                 }
             }
@@ -1471,9 +1674,18 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             && child(head.xml, "tie").is_none()
                             && !notation::notations(head.xml).any(|sign| sign.has_tag_name("tied"))
                     });
-                let (peer, head) = peers.next().filter(|_| peers.next().is_none())
-                    .ok_or_else(|| at(row.note, UNSUPPORTED_MUSICXML_LYRIC_ON_INVISIBLE_NOTE,
-                        "The invisible lyric has no unique visible, independently sounding anchor in another voice"))?;
+                let (peer, head) =
+                    peers
+                        .next()
+                        .filter(|_| peers.next().is_none())
+                        .ok_or_else(|| {
+                            at(
+                                row.note,
+                                UNSUPPORTED_MUSICXML_LYRIC_ON_INVISIBLE_NOTE,
+                                "It is unclear which printed note in another voice should carry \
+                                 these lyrics",
+                            )
+                        })?;
                 if peer.duration != row.duration
                     || peer.times.is_some()
                     || value(row.note, "type") != value(head.xml, "type")
@@ -1482,13 +1694,21 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     return Err(at(
                         row.note,
                         UNSUPPORTED_MUSICXML_LYRIC_ON_INVISIBLE_NOTE,
-                        "The coincident visible note has a different duration, written rhythm or pass condition",
+                        "The printed note here differs in length or written rhythm, or names \
+                         specific passes through the repeat. Check the note values and pass \
+                         numbers",
                     ));
                 }
-                let at_pos = row.cut.to_string();
-                let suffix = if at_pos.contains('/') { "" } else { "/1" };
-                out.notices.push(xml::notice(row.note, MUSICXML_INVISIBLE_HEAD_DUPLICATE, format!(
-                    "xml-m{}@{at_pos}{suffix}: matched the invisible head to a duplicate sounding note", bar + 1)));
+                let at_pos = row.cut;
+                out.notices.push(xml::notice(
+                    row.note,
+                    MUSICXML_INVISIBLE_HEAD_DUPLICATE,
+                    format!(
+                        "In measure {}, {at_pos} quarter notes after the start of the measure, \
+                     matched the invisible notehead to a note of the same pitch in another voice",
+                        bar + 1
+                    ),
+                ));
             }
             let mut relation_host = None;
             for &sign in &row.signs {
@@ -1515,7 +1735,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         row.note,
                         HIDDEN_REST_MARK_DUPLICATE,
-                        "Fermata on removed event retained at its position",
+                        "The note or rest left out has the same fermata as a printed note at \
+                         this time. Kept one copy",
                     ));
                     continue;
                 }
@@ -1537,7 +1758,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     let item = &cell.voices[voice][index];
                     let (row, pause, passes) = (&row, &pause, &passes);
                     item.heads.iter().enumerate().filter(move |(_, head)| {
-                        head.staff == row.staff && pitch_head(&head.head)
+                        head.staff == row.staff && note_head(&head.head)
                             && if let Some(pause) = pause {
                                 !item.marks.iter().any(|mark| matches!(mark,
                                     Mark::Bare(MarkKind::Fermata)) && mark != pause
@@ -1547,6 +1768,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             } else if chord {
                                 voice == row.voice && item.xml == leader
                                     && row.pitch.as_ref() == Some(&head.head.note)
+                            } else if tag == "slur" && child(row.note, "rest").is_some() {
+                                true
                             } else {
                                 row.pitch.as_ref() == Some(&head.head.note)
                                     && (!sound || item.duration == row.duration)
@@ -1570,20 +1793,24 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         at(
                             sign,
                             INVALID_MUSICXML_SLUR,
-                            "A slur endpoint requires a pitched head",
+                            "A slur ends or begins at a rest that is not printed, and its staff has no other \
+                             single note at that time",
                         )
                     } else if pause.is_some() && child(row.note, "rest").is_some() {
                         at(
                             row.note,
                             UNSUPPORTED_HIDDEN_REST_MARK,
-                            "A fermata on a removed event needs a printed note on its staff at that time with no conflicting fermata",
+                            "A fermata on a note or rest left out needs a printed note on its staff at that \
+                             time with no conflicting fermata",
                         )
                     } else {
                         at(
                             row.note,
                             UNSUPPORTED_MUSICXML_HIDDEN_HOST,
                             format!(
-                                "Printed {description} on a removed event has no unique surviving host at its written staff and cut"
+                                "It is unclear which printed note on this staff can carry the \
+                                 {description} from the hidden note or rest. Put the sign on the \
+                                 note it belongs to"
                             ),
                         )
                     });
@@ -1612,7 +1839,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         row.note,
                         HIDDEN_REST_MARK_MOVED,
-                        "Breath mark on a removed rest retained at the same cut",
+                        "Kept the breath mark where the hidden rest began",
                     ));
                 } else if let Some(pause) = pause {
                     let item = &mut cell.voices.get_mut(voice).expect("located voice")[item];
@@ -1634,7 +1861,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         row.note,
                         HIDDEN_REST_MARK_MOVED,
-                        "Fermata on removed event retained at its position",
+                        "Moved the fermata from the note or rest left out to the printed note \
+                         at this time",
                     ));
                 } else {
                     let address = (voice, item, head);
@@ -1645,7 +1873,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         return Err(at(
                             row.note,
                             UNSUPPORTED_MUSICXML_HIDDEN_HOST,
-                            "Printed endpoints require different surviving hosts",
+                            "The signs of this hidden note or rest would move to \
+                             different notes. Put each sign on the printed note it belongs to",
                         ));
                     }
                 }
@@ -1684,14 +1913,15 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     node,
                     UNSUPPORTED_MID_MEASURE_ATTRIBUTES,
-                    "Divisions must be declared at a measure opening",
+                    "Change the divisions at the start of the measure",
                 ));
             }
             if divisions == 0 {
                 return Err(at(
                     node,
                     INVALID_MUSICXML_DIVISIONS,
-                    "Divisions must be positive",
+                    "Give the number of divisions per quarter note as a whole number greater than \
+                     zero",
                 ));
             }
             self.divisions = divisions;
@@ -1700,19 +1930,39 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             return Err(at(
                 symbol,
                 UNSUPPORTED_MUSICXML_ELEMENT,
-                "Unsupported element part-symbol in attributes",
+                "MuJSON cannot print this bracket or brace between staves in a part",
             ));
         }
         if let Some(raw) = value(node, "staves") {
-            let staves = context::bounded_staff_number(node, raw, "Invalid number of staves")?;
+            let staves = context::bounded_staff_number(
+                node,
+                raw,
+                "Give the number of staves as a whole number greater than zero",
+            )?;
             self.staves = self.staves.max(staves);
         }
         let context = out.measures[bar]
             .context
             .get_or_insert_with(MeasureContext::default);
         if let Some(transpose) = child(node, "transpose") {
-            let (row, _) = context::transpose(transpose, &self.id, offset)?;
-            if bar != 0 || offset != Rational::ZERO || interval != (0, 0) {
+            let (row, written) = context::transpose(transpose, &self.id, offset)?;
+            let repeated = context
+                .transpose
+                .iter()
+                .flatten()
+                .any(|old| old.part == row.part && old.at == row.at);
+            if repeated || written != interval {
+                out.notices.push(xml::notice(
+                    transpose,
+                    SOURCE_REPAIRED,
+                    if repeated {
+                        "The same transposition is written twice at this place; it was kept once"
+                    } else {
+                        "Another transposition follows at once and replaces this one, which was \
+                         left out"
+                    },
+                ));
+            } else if bar != 0 || offset != Rational::ZERO || interval != (0, 0) {
                 out.origins.push(
                     &mut context.transpose,
                     &format!("/music/measures/{bar}/context/transpose"),
@@ -1729,7 +1979,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     time,
                     UNSUPPORTED_MUSICXML_NON_ALIGNED_METER,
-                    "The measure requires one common meter at its starting cut",
+                    "Give all staves of this part the same time signature at the start of the \
+                     measure",
                 ));
             }
             self.meter = Some(meter);
@@ -1747,7 +1998,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         at(
                             rest,
                             INVALID_MUSICXML_MEASURE_STYLE,
-                            "Multiple-rest requires a nonnegative integer",
+                            "Give the number of measures in this rest as a whole number of zero \
+                             or more",
                         )
                     })?;
                 self.multi_rest |= count >= 2;
@@ -1762,14 +2014,16 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         rest,
                         MUSICXML_MULTI_REST_SYMBOLS_LOSS,
-                        "The multi-measure rest uses the standard glyph selection",
+                        "The file specifies how to draw this multi-measure rest. Used the usual \
+                         signs instead",
                     ));
                 }
                 if style.has_attribute("number") {
                     out.notices.push(xml::notice(
                         style,
                         MUSICXML_MULTI_REST_STAFF_LOSS,
-                        "Multi-measure rest condensation is determined for the Part",
+                        "The file specifies this group of rests for one staff. In MuJSON the \
+                         grouping applies to the whole part",
                     ));
                 }
             }
@@ -1779,19 +2033,30 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             .get_or_insert_with(MeasureContext::default);
         for clef in children(node, "clef") {
             let index = context::staff_number(clef, clef.attribute("number"))?;
+            if self.tablatures.has(index) {
+                self.staves = self.staves.max(index);
+                continue;
+            }
             if xml::hidden(clef) {
                 if !self.ossia_staves.contains(&index) && !self.cutaway_staves.contains(&index) {
                     return Err(at(
                         clef,
                         UNSUPPORTED_MUSICXML_PRINT_OBJECT,
-                        "Only the borrowed start clef of a declared ossia may be unprinted",
+                        "This clef is not printed. MuJSON has a clef without print only at the start of \
+                         an ossia",
                     ));
                 }
                 continue;
             }
             let mut row = context::clef(clef, &self.id, offset, self.source_names)?;
             self.staves = self.staves.max(index);
-            if self.clefs_seen.insert(index)
+            let clefs = self.clefs.entry(index).or_default();
+            clefs.push((
+                Position { bar, at: offset },
+                row.name,
+                row.octave.unwrap_or(0),
+            ));
+            if clefs.len() == 1
                 && row.at.as_deref() == Some("0")
                 && !children(node, "clef").any(|other| {
                     other != clef
@@ -1805,7 +2070,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 let notice = xml::notice(
                     clef,
                     MUSICXML_CLEF_POSITION_LOSS,
-                    "The first clef on this staff establishes its opening clef",
+                    "Used the first clef on this staff as its starting clef",
                 );
                 out.notices.push(notice);
             }
@@ -1819,7 +2084,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     return Err(at(
                         clef,
                         INVALID_CONTEXT,
-                        "Conflicting clefs at one position",
+                        "Two different clefs apply to this staff at the same time. Choose one",
                     ));
                 }
             } else {
@@ -1840,13 +2105,21 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         cancel,
                         MUSICXML_KEY_CANCELLATION_LOSS,
-                        "Cancellation prints in the standard position",
+                        "Printed the naturals in the usual place. Left out the separate placement",
                     ));
                 }
                 let staff = key
                     .attribute("number")
                     .map(|number| context::staff_number(key, Some(number)))
                     .transpose()?;
+                if staff.is_some_and(|staff| self.tablatures.has(staff)) {
+                    out.notices.push(xml::notice(
+                        key,
+                        MUSICXML_TABLATURE_LOSS,
+                        "A tablature has no key signature; this one was left out",
+                    ));
+                    continue;
+                }
                 let fifths = value(key, "fifths").and_then(|raw| raw.parse::<i8>().ok());
                 for staff in
                     (1..=self.staves).filter(|number| staff.is_none_or(|staff| staff == *number))
@@ -1863,7 +2136,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             out.notices.push(xml::notice(
                                 cancel,
                                 MUSICXML_KEY_CANCELLATION_LOSS,
-                                "The cancellation glyphs follow the actual change of key",
+                                "The cancellation in the file differs from the change of key. \
+                                 Used the change of key to decide which naturals to print",
                             ));
                         }
                     }
@@ -1892,7 +2166,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         out.notices.push(xml::notice(
                             key,
                             HIDDEN_KEY_CHANGE_DROPPED,
-                            "Omitted an unprinted key change",
+                            "Left out an unprinted key change",
                         ));
                     }
                 }
@@ -1923,7 +2197,7 @@ fn octave_directions_between<'a, 'i>(
 fn complete_voice_extent<'a, 'i>(
     tail: impl Iterator<Item = Xml<'a, 'i>>,
     divisions: u32,
-    rounded: &BTreeMap<usize, Rational>,
+    rounded: Durations<'_>,
 ) -> Result<Option<(Xml<'a, 'i>, Rational)>> {
     let mut extent = Rational::ZERO;
     let mut voice = None;
@@ -1944,13 +2218,59 @@ fn complete_voice_extent<'a, 'i>(
             "attributes" if child(row, "divisions").is_some() => return Ok(None),
             _ => continue,
         }
-        let duration = rounded
-            .get(&row.range().start)
-            .copied()
-            .map_or_else(|| read_duration(row, divisions), Ok)?;
+        let duration = rounded.of(row, divisions)?;
         extent = xml::add(row, extent, duration)?;
     }
     Ok(first.map(|row| (row, extent)))
+}
+
+/// Gives graces after the last note of their voice in a measure to that note, whose tail they are:
+/// they are printed before the barline. Returns the graces when a slur joins them to the next
+/// measure, or when no such note ends where they stand.
+fn attach_final_graces<'a, 'i>(
+    cell: &mut Cell<'a, 'i>,
+    graces: Vec<Written<'a, 'i>>,
+    length: Rational,
+    out: &mut Output,
+) -> Option<Vec<Written<'a, 'i>>> {
+    let first = graces[0].xml;
+    let voice = value(first, "voice").unwrap_or("1");
+    let open_slur = graces
+        .iter()
+        .flat_map(|grace| notation::notations(grace.xml))
+        .filter(|row| row.has_tag_name("slur"))
+        .fold(0, |open, row| match row.attribute("type") {
+            Some("start") => open + 1,
+            Some("stop") => open - 1,
+            _ => open,
+        });
+    let steals = graces.iter().any(|grace| {
+        child(grace.xml, "grace").is_some_and(|row| row.has_attribute("steal-time-following"))
+    });
+    let host = (graces[0].at == length && open_slur <= 0 && !steals)
+        .then(|| {
+            cell.voices
+                .get_mut(voice)?
+                .iter_mut()
+                .filter(|item| item.at.checked_add(item.duration) == Ok(length))
+                .find(|item| {
+                    item.tail_graces.is_empty()
+                        && item.xml.range().start < first.range().start
+                        && item.heads.iter().any(|head| note_head(&head.head))
+                })
+        })
+        .flatten();
+    let Some(host) = host else {
+        return Some(graces);
+    };
+    out.notices.push(xml::notice(
+        first,
+        SOURCE_REPAIRED,
+        "These grace notes follow the last note of their voice in this measure. Read them as \
+         graces after that note",
+    ));
+    host.tail_graces = graces;
+    None
 }
 
 pub(super) fn attach_boundary_graces(
@@ -1958,9 +2278,13 @@ pub(super) fn attach_boundary_graces(
     part: &PartReader<'_, '_, '_>,
     out: &mut Output,
 ) -> Result<()> {
-    for (bar, length) in out.lengths.iter().copied().enumerate() {
+    for bar in 0..cells.len() {
+        let length = out.lengths[bar];
         let pending = std::mem::take(&mut cells[bar].boundary_graces);
         for graces in pending {
+            let Some(graces) = attach_final_graces(&mut cells[bar], graces, length, out) else {
+                continue;
+            };
             let first = &graces[0];
             let tail = first.at == Rational::ZERO;
             if graces.iter().any(|grace| {
@@ -2020,7 +2344,7 @@ pub(super) fn attach_boundary_graces(
                 .flatten()
                 .filter(|item| {
                     item.times.is_none()
-                        && item.heads.iter().any(|head| pitch_head(&head.head))
+                        && item.heads.iter().any(|head| note_head(&head.head))
                         && (if tail {
                             item.at.checked_add(item.duration) == Ok(out.lengths[neighbour])
                         } else {
@@ -2043,7 +2367,7 @@ pub(super) fn attach_boundary_graces(
             out.notices.push(xml::notice(
                 first.xml,
                 SOURCE_REPAIRED,
-                "A complete slur identifies the unique grace host across the measure boundary",
+                "Used the slur across the barline to tell which note the grace notes belong to",
             ));
             *slot = graces;
         }
@@ -2051,8 +2375,8 @@ pub(super) fn attach_boundary_graces(
     Ok(())
 }
 
-fn pitch_head(head: &Head) -> bool {
-    mujson_core::NoteKind::of(&head.note) == mujson_core::NoteKind::Pitched
+fn note_head(head: &Head) -> bool {
+    mujson_core::NoteKind::of(&head.note) != mujson_core::NoteKind::Rest
 }
 
 pub(super) fn finish_shared_stems(
@@ -2110,7 +2434,7 @@ pub(super) fn finish_shared_stems(
                                 colors.extend(stem.attribute("color"));
                             }
                             head.staff == staff
-                                && pitch_head(&head.head)
+                                && note_head(&head.head)
                                 && value(head.xml, "voice").is_some()
                                 && child(head.xml, "beam").is_none()
                         })
@@ -2119,7 +2443,8 @@ pub(super) fn finish_shared_stems(
                 return Err(at(
                     members[1].xml,
                     INVALID_MUSICXML_CHORD,
-                    "A mixed chord requires two explicit, pitched, unbeamed voices with a compatible stem on one staff",
+                    "Write this chord in two numbered voices on one staff. Both voices need pitched \
+                     notes without beams and must be able to share a stem",
                 ));
             }
             let items = [members[0], members[1]].map(|item| {
@@ -2135,13 +2460,13 @@ pub(super) fn finish_shared_stems(
                     direction: directions
                         .first()
                         .map(|value| {
-                            value.parse().map_err(|()| {
-                                at(
-                                    first.xml,
-                                    INVALID_APPEARANCE_PROPERTIES,
-                                    "Value is outside the permitted vocabulary",
-                                )
-                            })
+                            xml::vocabulary(
+                                first.xml,
+                                "stem",
+                                value,
+                                INVALID_APPEARANCE_PROPERTIES,
+                                value.parse(),
+                            )
                         })
                         .transpose()?,
                     color: colors.first().map(|value| (*value).to_owned()),
@@ -2200,7 +2525,7 @@ pub(super) fn report_optional_material(cells: &[Cell<'_, '_>], part: usize, out:
         if cells[site.bar].voices.values().flatten().any(|item| {
             (site.at..=limit).contains(&item.at)
                 && item.heads.iter().any(|head| {
-                    pitch_head(&head.head)
+                    note_head(&head.head)
                         && staff.is_none_or(|number| head.staff == number)
                         && (crate::notices::small_note(head.xml)
                             || child(head.xml, "notehead")
@@ -2283,7 +2608,8 @@ pub(super) fn report_directions_in_grace_runs(
                         notices.push(xml::notice(
                             sign,
                             MUSICXML_DIRECTION_BEFORE_GRACES,
-                            "The direction stands before the grace notes at the same cut",
+                            "Placed the direction before the grace notes that start at the same \
+                             time",
                         ));
                     }
                 }
@@ -2299,7 +2625,7 @@ impl<'a, 'i> Cell<'a, 'i> {
         part: &PartReader<'_, '_, '_>,
         homes: &BTreeMap<&'a str, (String, u16)>,
         lanes: &mut BTreeMap<&'a str, beams::Lane>,
-        lyrics: &mut notation::Lyrics<'a, 'i>,
+        lyrics: &mut lyrics::Lyrics<'a, 'i>,
         out: &mut Output,
     ) -> Result<()> {
         let mut voices: Vec<_> = self.voices.into_iter().collect();
@@ -2327,6 +2653,7 @@ impl<'a, 'i> Cell<'a, 'i> {
                 }
             }
             pair_tuplets(&mut items)?;
+            drop_plain_groups(&mut items, &mut out.notices);
             if home.is_none() {
                 for claim in items.iter().flat_map(|item| &item.start_tuplets) {
                     validate_hidden_tuplet(claim)?;
@@ -2340,7 +2667,7 @@ impl<'a, 'i> Cell<'a, 'i> {
             for (index, mut item) in items.into_iter().enumerate() {
                 let source = item.xml;
                 let visible = !item.heads.is_empty();
-                let mut effective = tuplets.iter().try_fold(Rational::ONE, |scale, group| {
+                let mut effective = tuplets.iter().try_fold(self.scale, |scale, group| {
                     xml::mul(source, scale, group.claim.ratio.scale())
                 })?;
                 match item.at.cmp(&cursor) {
@@ -2348,7 +2675,12 @@ impl<'a, 'i> Cell<'a, 'i> {
                         return Err(at(
                             source,
                             UNSUPPORTED_VOICE_OVERLAP,
-                            "Successive items in one voice overlap",
+                            format!(
+                                "This note or rest starts {} quarter notes after the start of the measure. \
+                                 The previous one in this voice lasts until {cursor} \
+                                 quarter notes after the start of the measure",
+                                item.at
+                            ),
                         ));
                     }
                     Ordering::Greater => {
@@ -2391,15 +2723,16 @@ impl<'a, 'i> Cell<'a, 'i> {
                         return Err(at(
                             source,
                             UNSUPPORTED_MUSICXML_UNMARKED_TUPLET,
-                            "A time modification requires an enclosing written tuplet",
+                            "These note lengths indicate a tuplet. Mark where it begins and ends",
                         ));
                     }
-                    effective = item.ratio.scale();
+                    effective = xml::mul(source, self.scale, item.ratio.scale())?;
                     let target = xml::mul(
                         source,
                         item.normal_unit,
                         Rational::new(i64::from(item.ratio.normal), 1).expect("integer"),
                     )?;
+                    let target = xml::mul(source, self.scale, target)?;
                     tuplets.push(TupletOpen {
                         claim: TupletStart {
                             node: source,
@@ -2430,7 +2763,12 @@ impl<'a, 'i> Cell<'a, 'i> {
                     return Err(at(
                         source,
                         UNREPRESENTABLE_DURATION,
-                        "Source duration disagrees with the written value and tuplets",
+                        format!(
+                            "The duration of this note is {} quarter notes, but its written value and tuplets \
+                             give {}",
+                            item.duration,
+                            xml::mul(source, item.written, written_scale)?
+                        ),
                     ));
                 }
                 cursor = xml::add(source, item.at, item.duration)?;
@@ -2458,14 +2796,14 @@ impl<'a, 'i> Cell<'a, 'i> {
                     unit += 1;
                     out.accidental_claims.observe(
                         site,
-                        &part.id,
+                        part,
                         accidentals::Layer::Main,
                         &item.heads,
                     )?;
                     for (i, grace) in item.graces.iter().enumerate() {
                         out.accidental_claims.observe(
                             site,
-                            &part.id,
+                            part,
                             accidentals::Layer::Grace(i),
                             &grace.heads,
                         )?;
@@ -2473,7 +2811,7 @@ impl<'a, 'i> Cell<'a, 'i> {
                     for (i, grace) in item.tail_graces.iter().enumerate() {
                         out.accidental_claims.observe(
                             site,
-                            &part.id,
+                            part,
                             accidentals::Layer::Tail(i),
                             &grace.heads,
                         )?;
@@ -2536,14 +2874,19 @@ impl<'a, 'i> Cell<'a, 'i> {
                     .iter()
                     .any(|group| !group.implicit && group.claim.last <= index)
                 {
-                    return Err(at(source, TUPLET, "Crossing written tuplet groups"));
+                    return Err(at(
+                        source,
+                        TUPLET,
+                        "These tuplets overlap. End one before the next starts or put one \
+                         entirely inside the other",
+                    ));
                 }
             }
             if let Some(group) = tuplets.last() {
                 return Err(at(
                     group.claim.node,
                     TUPLET,
-                    "Tuplet does not close in the measure",
+                    "This tuplet has no end in this measure. Mark its last note",
                 ));
             }
             if let Some((voice_id, _)) = home.filter(|_| !list.is_empty()) {
@@ -2577,7 +2920,13 @@ fn close(list: &mut Vec<Item>, tuplets: &mut Vec<TupletOpen<'_, '_>>, end: Ratio
             return Err(at(
                 group.claim.node,
                 INVALID_TUPLET_CONTENT,
-                "A source tuplet spans its normal count of normal notes (scaled by its enclosing tuplets)",
+                format!(
+                    "The notes in this {}:{} tuplet last {} quarter notes altogether. The ratio \
+                     and note values call for {expected} quarter notes",
+                    ratio.actual,
+                    ratio.normal,
+                    xml::sub(node, end, start)?,
+                ),
             ));
         }
     }
@@ -2585,7 +2934,8 @@ fn close(list: &mut Vec<Item>, tuplets: &mut Vec<TupletOpen<'_, '_>>, end: Ratio
         return Err(at(
             group.claim.node,
             INVALID_TUPLET_COVERAGE,
-            "Printed tuplet marks require a change in written time",
+            "The file marks a tuplet but the notes keep their usual durations. Check the note \
+             values and the ratio",
         ));
     }
     let item = if group
@@ -2594,7 +2944,13 @@ fn close(list: &mut Vec<Item>, tuplets: &mut Vec<TupletOpen<'_, '_>>, end: Ratio
         .all(|item| matches!(item, Item::Space(_)))
     {
         let node = group.claim.node;
-        if !group.implicit {
+        if !group.implicit
+            && !group
+                .claim
+                .node
+                .ancestors()
+                .any(super::hidden_notes::was_removed)
+        {
             validate_hidden_tuplet(&group.claim)?;
         }
         let written = group.items.iter().try_fold(Rational::ZERO, |sum, item| {
@@ -2632,7 +2988,8 @@ fn validate_hidden_tuplet(claim: &TupletStart<'_, '_>) -> Result<()> {
         return Err(at(
             node,
             UNSUPPORTED_TUPLET_CONTENT,
-            "A printed tuplet with only hidden members has no supported notation anchor",
+            "This printed tuplet has no visible notes or rests. Print at least one of them or \
+             hide the tuplet",
         ));
     }
     Ok(())
@@ -2658,13 +3015,25 @@ impl<'a, 'i> Written<'a, 'i> {
             Some("yes") => Some(true),
             Some("no") => Some(false),
             None => None,
-            _ => return Err(at(node, TUPLET, "Tuplet bracket requires yes or no")),
+            _ => {
+                return Err(at(
+                    node,
+                    TUPLET,
+                    "Use yes or no to say whether to print the tuplet bracket",
+                ))
+            }
         };
         let (mut number, mut text) = match node.attribute("show-number") {
             None | Some("actual") => (None, None),
             Some("both") => (Some("ratio".into()), None),
             Some("none") => (None, Some(String::new())),
-            _ => return Err(at(node, TUPLET, "Invalid tuplet number display")),
+            _ => {
+                return Err(at(
+                    node,
+                    TUPLET,
+                    "Choose actual, both or none for the numbers printed over this tuplet",
+                ))
+            }
         };
         if tuplet_hidden(node) || claim.stop.is_some_and(tuplet_hidden) {
             number = None;
@@ -2683,20 +3052,20 @@ impl<'a, 'i> Written<'a, 'i> {
             .attribute("line-shape")
             .or_else(|| claim.stop.and_then(|stop| stop.attribute("line-shape")))
             .map(|shape| {
-                shape.parse().map_err(|()| {
-                    at(
-                        node,
-                        INVALID_APPEARANCE_PROPERTIES,
-                        "Value is outside the permitted vocabulary",
-                    )
-                })
+                xml::vocabulary(
+                    node,
+                    "line shape",
+                    shape,
+                    INVALID_APPEARANCE_PROPERTIES,
+                    shape.parse(),
+                )
             })
             .transpose()?;
         if matches!(node.attribute("show-type"), Some("actual" | "both")) {
             out.notices.push(xml::notice(
                 node,
                 MUSICXML_TUPLET_TYPE_GLYPH_LOSS,
-                "Omitted the note-type glyphs from the tuplet label",
+                "Left out the note symbols beside the tuplet number",
             ));
         }
         let color = node.attribute("color").map(str::to_owned);
@@ -2737,7 +3106,7 @@ impl<'a, 'i> Written<'a, 'i> {
         home: u16,
         bar: usize,
         voice: &'a str,
-        lyrics: &mut notation::Lyrics<'a, 'i>,
+        lyrics: &mut lyrics::Lyrics<'a, 'i>,
         out: &mut Output,
         path: &str,
     ) -> Result<Item> {
@@ -2811,6 +3180,7 @@ impl<'a, 'i> Written<'a, 'i> {
                 cue: head.cue,
                 marks: combine(marks, head.marks),
                 fingering: head.fingering,
+                string: head.string,
                 graces,
                 tail_graces,
             }))
@@ -2845,11 +3215,12 @@ impl<'a, 'i> Written<'a, 'i> {
             .into_iter()
             .enumerate()
             .map(|(i, mut row)| {
-                if row.head.cue.is_some() || !pitch_head(&row.head) {
+                if row.head.cue.is_some() || !note_head(&row.head) {
                     return Err(at(
                         row.xml,
                         UNSUPPORTED_GRACE_CONTENT,
-                        "Grace notes must be pitched and inherit their host's cue status",
+                        "Give the grace notes pitches and mark them as cues only if the main note is a \
+                         cue",
                     ));
                 }
                 row.assign(part, home);
@@ -2867,6 +3238,7 @@ impl<'a, 'i> Written<'a, 'i> {
                 dots: self.dots,
                 marks: combine(marks, head.marks),
                 fingering: head.fingering,
+                string: head.string,
                 slash: self.slash,
             }))
         } else {
@@ -2909,4 +3281,60 @@ fn combine(left: Option<Vec<Mark>>, right: Option<Vec<Mark>>) -> Option<Vec<Mark
         }
         (left, right) => left.or(right),
     }
+}
+
+/// A trailing blank can fill the measure only up to the barline.
+fn cut_blanks<'a, 'i>(
+    cell: &mut Cell<'a, 'i>,
+    unprinted: Vec<(Rational, Xml<'a, 'i>)>,
+    nominal: Option<Rational>,
+    last_printed_cut: Rational,
+) -> Result<()> {
+    let bar_end = nominal.map(|nominal| nominal.max(cell.used));
+    for (end, row) in unprinted {
+        let removed = super::hidden_notes::was_removed(row);
+        if removed && nominal.is_some_and(|limit| end > limit) && last_printed_cut >= end {
+            return Err(at(
+                row,
+                HIDDEN_MEASURE_OVERFLOW,
+                "A hidden note runs past the barline and printed music follows it",
+            ));
+        }
+        if bar_end.is_none_or(|bar_end| end <= bar_end) {
+            cell.used = cell.used.max(end);
+            continue;
+        }
+        // A blank that nothing follows only fills the bar; other hidden content has a claim.
+        let blank = removed
+            || row.has_tag_name("forward")
+            || child(row, "rest").is_some()
+                && ["notations", "lyric", "time-modification"]
+                    .into_iter()
+                    .all(|tag| child(row, tag).is_none());
+        if !blank {
+            return Err(at(
+                row,
+                HIDDEN_MEASURE_OVERFLOW,
+                "This hidden note or marked hidden rest runs past the barline. Check how long it \
+                 should last",
+            ));
+        }
+        cell.used = cell.used.max(bar_end.expect("the bar has an end"));
+        let first = cell.overrun.map_or(row, |(_, first)| first);
+        let last = cell.overrun.map_or(end, |(last, _)| last.max(end));
+        cell.overrun = Some((last, first));
+    }
+    Ok(())
+}
+
+/// The last transposition up to the bound, or the one in effect before the measure.
+fn interval_at(
+    changes: &BTreeMap<Rational, (i16, i16)>,
+    inherited: (i16, i16),
+    upper: std::ops::Bound<Rational>,
+) -> (i16, i16) {
+    changes
+        .range((std::ops::Bound::Unbounded, upper))
+        .next_back()
+        .map_or(inherited, |(_, &interval)| interval)
 }

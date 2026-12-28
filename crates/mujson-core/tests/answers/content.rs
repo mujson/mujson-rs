@@ -53,6 +53,11 @@ fn mul(a: Rational, b: Rational) -> Result<Rational> {
     a.checked_mul(b).map_err(str::to_owned)
 }
 
+fn nominal(meter: &Value) -> Result<Rational> {
+    let meter = mujson_core::Meter::parse(meter.as_str().unwrap_or_default())?;
+    meter.nominal_length().ok_or_else(|| "free time".to_owned())
+}
+
 fn rational(value: &Value) -> Result<Rational> {
     value
         .as_str()
@@ -132,6 +137,17 @@ struct Head {
     staff: Option<String>,
     note: String,
     cue: bool,
+}
+
+/// The MIDI number of a pitch, or the name of an instrument.
+type Key<'a> = std::result::Result<i32, &'a str>;
+
+impl Head {
+    /// Heads with one key are one sound (core, Section 1.3); none for a rest.
+    fn key(&self) -> Option<Key<'_>> {
+        let pitch = Pitch::parse(&self.note).map(Pitch::midi);
+        (self.note != "rest").then(|| pitch.ok_or(self.note.as_str()))
+    }
 }
 
 /// One note, rest, chord or grace.
@@ -452,17 +468,35 @@ impl Observed {
         let length = values(&self.score, DerivationRule::MeasureDuration);
         let count = values(&self.score, DerivationRule::MeasureCount);
         let number = values(&self.score, DerivationRule::MeasureNumber);
+        let mut meters = BTreeMap::<_, Vec<_>>::new();
+        for row in self.score.derive(DerivationRule::MeterInForce) {
+            let Some(mujson_core::DerivationSubpart::Signature { staff, .. }) = row.address.subpart
+            else {
+                return Err("a time signature without a staff".into());
+            };
+            let rows = meters.entry(row.address.pointer).or_default();
+            rows.push((staff, row.value));
+        }
         let mut meter = None;
         let mut list = Vec::new();
         for (i, row) in rows(&self.input, "/music/measures").iter().enumerate() {
             let at = format!("/music/measures/{i}");
             meter = text(row, "time").or(meter);
-            list.push(json!({
+            let mut bar = json!({
                 "length": rational(row.get("length").unwrap_or_else(|| &length[&at]))?.to_string(),
                 "meter": meter,
                 "counted": row.get("numbered").unwrap_or(&count[&at]),
                 "number": number[&at],
-            }));
+            });
+            let common = mujson_core::Meter::parse(meter.unwrap_or_default())
+                .map_err(str::to_owned)?
+                .to_string();
+            let own = meters.remove(&at).unwrap_or_default().into_iter();
+            let own: Map<_, _> = own.filter(|(_, meter)| *meter != common).collect();
+            if !own.is_empty() {
+                bar["staff_meters"] = own.into();
+            }
+            list.push(bar);
         }
         out.insert("measures".into(), json!(list));
         Ok(())
@@ -472,6 +506,11 @@ impl Observed {
         let durations = values(&self.score, DerivationRule::Duration);
         let onsets = values(&self.score, DerivationRule::Position);
         let canonical = serde_json::to_value(self.score.document()).map_err(|e| e.to_string())?;
+        let homes: HashMap<_, _> = rows(&self.input, "/music/parts")
+            .iter()
+            .flat_map(|part| rows(part, "/voices"))
+            .filter_map(|voice| Some((text(voice, "id")?, text(voice, "staff")?)))
+            .collect();
         let mut list = Vec::new();
         for (measure, row) in rows(&self.input, "/music/measures").iter().enumerate() {
             for (voice, written) in row
@@ -490,13 +529,24 @@ impl Observed {
                     items: std::mem::take(&mut self.items),
                     out: std::mem::take(&mut list),
                 };
+                // The factor of the home staff (core.md, Section 7.1).
+                let bar = &out["measures"][measure];
+                let factor = match homes
+                    .get(voice.as_str())
+                    .map(|staff| &bar["staff_meters"][staff])
+                {
+                    Some(Value::String(own)) => {
+                        nominal(&bar["meter"])?.checked_div(nominal(&json!(own))?)?
+                    }
+                    _ => Rational::ONE,
+                };
                 walk.list(
                     written.as_array().unwrap(),
                     &at,
                     rows(&canonical, &at),
                     &at,
                     Rational::ZERO,
-                    Rational::ONE,
+                    factor,
                 )?;
                 (self.items, list) = (walk.items, walk.out);
             }
@@ -516,6 +566,8 @@ impl Observed {
                     "staff": head.staff.as_ref().map_or(default.clone(), |s| json!(s))});
                 if let Some(pitch) = Pitch::parse(&head.note) {
                     row["midi"] = json!(pitch.midi());
+                } else if head.note != "rest" {
+                    row["instrument"] = json!(head.note);
                 }
                 list.push(row);
             }
@@ -873,6 +925,16 @@ impl<'a> Singing<'a> {
     }
 
     /// The time of an offset on a visit (from 0), cut at the end of the visit.
+    /// The pitch as which a head is compared (core, Section 7.2).
+    fn level(&self, note: &str) -> Option<Pitch> {
+        let mut instruments = rows(&self.seen.input, "/music/parts")
+            .iter()
+            .flat_map(|part| rows(part, "/instruments"));
+        let instrument = instruments.find(|row| row["id"] == note);
+        let position = instrument.and_then(|row| row["position"].as_i64());
+        Pitch::parse(note).or(position.map(|n| Pitch::at_position(n as i8)))
+    }
+
     fn at(&self, visit: usize, offset: Rational) -> Result<Rational> {
         let row = &self.view.route.visits()[visit];
         add(self.starts[visit], sub(offset.min(row.to), row.from)?)
@@ -956,7 +1018,7 @@ impl<'a> Singing<'a> {
                 // The lowest sounding head of the item.
                 let lowest = (0..item.heads.len())
                     .filter(|&j| self.seen.sounds(self.view, v + 1, row.head.0, j))
-                    .min_by_key(|&j| (Pitch::parse(&item.heads[j].note), j));
+                    .min_by_key(|&j| (self.level(&item.heads[j].note), j));
                 let Some(head) = lowest else { continue };
                 let from = self.at(v, item.onset)?;
                 attacks
@@ -1072,7 +1134,7 @@ impl<'a> Singing<'a> {
         let seen = self.seen;
         let tremolos = self.tremolos()?;
         let mut instances: Vec<Instance> = Vec::new();
-        let mut strokes: HashMap<(usize, i32), Vec<(Attack, usize)>> = HashMap::new();
+        let mut strokes: HashMap<(usize, Key<'_>), Vec<(Attack, usize)>> = HashMap::new();
         let mut rests: HashMap<&str, Vec<Attack>> = HashMap::new();
         let mut spans: HashMap<&str, Vec<(Rational, Rational)>> = HashMap::new();
         for (v, visit) in self.view.route.visits().iter().enumerate() {
@@ -1088,7 +1150,7 @@ impl<'a> Singing<'a> {
                     continue;
                 }
                 for (j, head) in item.heads.iter().enumerate() {
-                    let Some(pitch) = Pitch::parse(&head.note) else {
+                    let Some(key) = head.key() else {
                         continue;
                     };
                     if !seen.sounds(self.view, v + 1, k, j) {
@@ -1103,7 +1165,7 @@ impl<'a> Singing<'a> {
                         last: (start, item.order),
                         end: self.at(v, item.end)?,
                     };
-                    let key = (self.parts[&item.voice], pitch.midi());
+                    let key = (self.parts[&item.voice], key);
                     let attacks = strokes.entry(key).or_default();
                     if let Some(&(place, members, count, step)) = tremolos.get(&k) {
                         let base = if place == 0 {
@@ -1168,10 +1230,7 @@ impl<'a> Singing<'a> {
             let from = text(&ties[t], "from").unwrap();
             let key = |row: &Instance| {
                 let item = &seen.items[row.item];
-                (
-                    self.parts[&item.voice],
-                    Pitch::parse(&item.heads[row.head].note).unwrap().midi(),
-                )
+                (self.parts[&item.voice], item.heads[row.head].key().unwrap())
             };
             let mut firsts = names.get(from).cloned().unwrap_or_default();
             firsts.sort_by_key(|&a| instances[a].first);

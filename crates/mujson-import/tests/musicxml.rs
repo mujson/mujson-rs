@@ -1,3 +1,4 @@
+use mujson_core::schema::{Placement, Slur};
 use mujson_core::{read, write};
 use mujson_import::{
     import_musicxml_bytes, import_musicxml_bytes_with_options, AnalysisLabels, ImportOptions,
@@ -304,13 +305,11 @@ fn source_options_apply_to_the_records() {
         </measure>"#
     ));
     let default = import_musicxml_bytes(source.as_bytes()).unwrap();
-    let options = ImportOptions {
-        voice_home_staff: VoiceHomeStaff::First,
-        analysis_labels: AnalysisLabels::KeepAsText,
-        source_without_beams: SourceWithoutBeams::Derive,
-        page_texts_from_metadata: PageTextsFromMetadata::No,
-        ..ImportOptions::default()
-    };
+    let mut options = ImportOptions::default();
+    options.voice_home_staff = VoiceHomeStaff::First;
+    options.analysis_labels = AnalysisLabels::KeepAsText;
+    options.source_without_beams = SourceWithoutBeams::Derive;
+    options.page_texts_from_metadata = PageTextsFromMetadata::No;
     let chosen = import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap();
     let default = default.score.document();
     let chosen = chosen.score.document();
@@ -578,7 +577,35 @@ fn rejects_container_corruption_before_reading_the_score() {
 }
 
 #[test]
-fn derives_staff_and_keeps_interesting_source_beam_boundaries() {
+fn written_grace_beams_do_not_turn_on_automatic_beams_for_measured_notes() {
+    let source = r#"<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list><part id="P1">
+<measure number="1"><attributes><divisions>2</divisions><time><beats>1</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+<note><grace/><pitch><step>A</step><octave>4</octave></pitch><type>eighth</type><beam number="1">begin</beam></note>
+<note><grace/><pitch><step>B</step><octave>4</octave></pitch><type>eighth</type><beam number="1">end</beam></note>
+<note><pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>eighth</type></note>
+<note><pitch><step>D</step><octave>5</octave></pitch><duration>1</duration><type>eighth</type></note>
+</measure></part></score-partwise>"#;
+    let score = import_musicxml_bytes(source.as_bytes()).unwrap().score;
+    let style = score.document().appearance.as_ref().unwrap();
+    let policy = style.part.as_ref().unwrap()[0].beam_policy;
+    assert_eq!(policy, Some(mujson_core::schema::BeamPolicy::None));
+    let depths: Vec<_> = style.beam.iter().flatten().map(|b| b.depth).collect();
+    assert_eq!(depths, [Some(1)]);
+    let dropped = mujson_core::drop_derived(&score).unwrap().score;
+    let a = dropped.document().appearance.as_ref().unwrap();
+    assert_eq!(
+        a.beam
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|b| b.depth)
+            .collect::<Vec<_>>(),
+        [Some(1)]
+    );
+}
+
+#[test]
+fn keeps_source_joins_and_breaks_until_drop_derived() {
     let source = partwise(&format!(
         r#"<measure number="1">{HEADER}
           <note><pitch><step>C</step><octave>4</octave></pitch>
@@ -600,7 +627,60 @@ fn derives_staff_and_keeps_interesting_source_beam_boundaries() {
         .flatten()
         .map(|beam| beam.depth)
         .collect();
+    // The third and fourth eighths both start anew inside a group of four.
     assert_eq!(depths, [Some(0), Some(1), Some(0), Some(0)]);
+    let dropped = mujson_core::drop_derived(&result.score).unwrap();
+    let rows = dropped
+        .score
+        .document()
+        .appearance
+        .as_ref()
+        .unwrap()
+        .beam
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.depth).collect::<Vec<_>>(),
+        [Some(0), Some(0)]
+    );
+}
+
+#[test]
+fn a_written_join_on_the_lower_pair_also_needs_the_break_above_it() {
+    let source = partwise(
+        r#"<measure number="1">
+          <attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time>
+            <staves>3</staves>
+            <clef number="1"><sign>G</sign><line>2</line></clef>
+            <clef number="2"><sign>G</sign><line>2</line></clef>
+            <clef number="3"><sign>F</sign><line>4</line></clef>
+          </attributes>
+          <note><pitch><step>C</step><octave>5</octave></pitch>
+            <duration>2</duration><voice>1</voice><type>eighth</type><staff>1</staff></note>
+          <note><pitch><step>D</step><octave>5</octave></pitch>
+            <duration>2</duration><voice>1</voice><type>eighth</type><staff>2</staff>
+            <beam number="1">begin</beam></note>
+          <note><pitch><step>E</step><octave>4</octave></pitch>
+            <duration>1</duration><voice>1</voice><type>16th</type><staff>3</staff>
+            <beam number="1">end</beam></note>
+          <note><rest/><duration>1</duration><voice>1</voice><type>16th</type><staff>3</staff></note>
+          <note><rest/><duration>2</duration><voice>1</voice><type>eighth</type><staff>3</staff></note>
+          <note><rest/><duration>8</duration><voice>1</voice><type>half</type><staff>3</staff></note>
+        </measure>"#,
+    );
+    let result = import_musicxml_bytes(source.as_bytes()).unwrap();
+    let appearance = result.score.document().appearance.as_ref().unwrap();
+    let depths: Vec<_> = appearance
+        .beam
+        .iter()
+        .flatten()
+        .map(|row| row.depth)
+        .collect();
+    assert_eq!(depths, [Some(0), Some(0), Some(1)]);
+    let dropped = mujson_core::drop_derived(&result.score).unwrap();
+    let appearance = dropped.score.document().appearance.as_ref().unwrap();
+    let kept: Vec<_> = appearance.beam.iter().flatten().map(|b| b.depth).collect();
+    assert_eq!(kept, [Some(0), Some(1)]);
 }
 
 #[test]
@@ -610,10 +690,8 @@ fn command_writes_the_score_from_a_deflated_mxl() {
 
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/piano11-deflated.mxl");
     let bytes = std::fs::read(&source).unwrap();
-    let options = ImportOptions {
-        source_without_beams: SourceWithoutBeams::Derive,
-        ..ImportOptions::default()
-    };
+    let mut options = ImportOptions::default();
+    options.source_without_beams = SourceWithoutBeams::Derive;
     let expected = import_musicxml_bytes_with_options(&bytes, options).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_mujson-import"))
         .arg(&source)
@@ -768,6 +846,81 @@ fn uses_route_adjacent_short_bars_for_numbering() {
         .source_notices
         .iter()
         .any(|notice| notice.code == "IMPLIED_REPEAT_START"));
+}
+
+#[test]
+fn the_label_of_a_measure_is_written_where_it_is_not_its_number() {
+    let rest = r#"<note><rest measure="yes"/><duration>48</duration></note>"#;
+    let bars = [
+        r#"number="0" implicit="yes""#,
+        r#"number="1""#,
+        r#"number="X1""#,
+        r#"number="2" text="A""#,
+        r#"number="2a""#,
+        r#"number="X2" implicit="yes" text="B""#,
+        r#"number="4""#,
+    ];
+    let measures: String = (bars.iter().enumerate())
+        .map(|(index, head)| {
+            let header = if index == 0 { HEADER } else { "" };
+            format!("<measure {head}>{header}{rest}</measure>")
+        })
+        .collect();
+    let imported = import_musicxml_bytes(partwise(&measures).as_bytes()).unwrap();
+    let document = imported.score.document();
+    let numbered: Vec<_> = (document.music.measures.iter())
+        .map(|bar| bar.numbered)
+        .collect();
+    let no = Some(false);
+    assert_eq!(numbered, [no, None, no, None, None, no, None]);
+    let rows = document.appearance.as_ref().unwrap().measure.as_ref();
+    let labels: Vec<_> = (rows.unwrap().iter())
+        .map(|row| (&*row.of, row.text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(labels, [("xml-m4", "A"), ("xml-m5", "2a")]);
+}
+
+#[test]
+fn a_number_printed_at_an_uncounted_measure_stays_printed() {
+    let full = r#"<note><rest measure="yes"/><duration>48</duration></note>"#;
+    let short = r#"<note><rest/><duration>12</duration><type>quarter</type></note>"#;
+    let imported = import_musicxml_bytes(
+        partwise(&format!(
+            r#"<measure number="5">{HEADER}{short}</measure>
+            <measure number="6">{full}</measure>
+            <measure number="6">{full}</measure>
+            <measure number="7">{full}</measure>"#
+        ))
+        .as_bytes(),
+    )
+    .unwrap();
+    let document = imported.score.document();
+    let bars: Vec<_> = (document.music.measures.iter())
+        .map(|bar| (bar.number_from, bar.numbered))
+        .collect();
+    let plain = (None, None);
+    assert_eq!(
+        bars,
+        [(Some(5), Some(true)), plain, (None, Some(false)), plain]
+    );
+    let rows = document.appearance.as_ref().unwrap().measure.as_ref();
+    let labels: Vec<_> = (rows.unwrap().iter())
+        .map(|row| (&*row.of, row.text.as_deref().unwrap()))
+        .collect();
+    assert_eq!(labels, [("xml-m3", "${auto}")]);
+}
+
+#[test]
+fn the_opus_of_a_work_is_left_out_with_a_notice() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}<note><rest measure="yes"/><duration>48</duration></note></measure>"#
+    ))
+    .replace("</work>", r#"<opus xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="op.xml"/></work>"#);
+    let imported = import_musicxml_bytes(source.as_bytes()).unwrap();
+    let notice = (imported.source_notices.iter())
+        .find(|notice| notice.code == "IGNORED_MUSICXML_SEMANTICS")
+        .unwrap();
+    assert!(notice.message.contains("work/opus"), "{}", notice.message);
 }
 
 #[test]
@@ -1224,7 +1377,7 @@ fn merges_identical_chord_heads_and_refuses_conflicting_copies() {
         .source_notices
         .iter()
         .any(|row| row.code == "SOURCE_REPAIRED"
-            && row.message.contains("duplicate chord head")
+            && row.message.contains("same notehead twice")
             && row.location.is_some()));
     let bar = &imported.score.document().music.measures[0];
     let mujson_core::schema::Item::Chord(chord) = &bar.voices.as_ref().unwrap().0[0].1[0] else {
@@ -1433,6 +1586,34 @@ fn guitar_technique_spans_use_authored_ids_and_reserve_generated_names() {
 }
 
 #[test]
+fn a_label_of_a_hammer_on_or_pull_off_is_kept_where_it_is_not_the_usual_one() {
+    for (tag, text, label) in [
+        ("hammer-on", "H", None),
+        ("hammer-on", "", None),
+        ("hammer-on", "T", Some("T")),
+        ("pull-off", "P", None),
+        ("pull-off", "H", Some("H")),
+    ] {
+        let source = partwise(&format!(
+            r#"<measure number="1">{HEADER}
+            <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><type>half</type>
+              <notations><technical><{tag} type="start">{text}</{tag}></technical></notations></note>
+            <note><pitch><step>D</step><octave>4</octave></pitch><duration>24</duration><type>half</type>
+              <notations><technical><{tag} type="stop"/></technical></notations></note>
+            </measure>"#
+        ));
+        let result = import_musicxml_bytes(source.as_bytes()).unwrap();
+        let appearance = result.score.document().appearance.as_ref();
+        let row = appearance.and_then(|appearance| appearance.span.as_ref()?.first());
+        assert_eq!(
+            row.and_then(|row| row.text.as_deref()),
+            label,
+            "{tag} {text}"
+        );
+    }
+}
+
+#[test]
 fn structural_count_budgets_are_classified_as_resource_limits() {
     let parts: String = (0..257)
         .map(|id| format!(r#"<score-part id="P{id}"><part-name>Flute</part-name></score-part>"#))
@@ -1518,15 +1699,19 @@ fn each_place_of_a_refusal_has_a_pointer_into_the_score_and_a_location_in_the_so
 fn locates_a_core_span_refusal_in_the_source_direction() {
     let source = partwise(&format!(
         r#"<measure number="1">{HEADER}
+          <direction><direction-type><octave-shift type="down" number="1"/></direction-type></direction>
           <note><rest measure="yes"/><duration>48</duration></note>
-          <direction><direction-type><bracket type="start" line-end="none"/></direction-type></direction>
         </measure>
         <measure number="2">
-          <direction><direction-type><bracket type="stop" line-end="none"/></direction-type></direction>
+          <direction><direction-type><octave-shift type="down" number="2"/></direction-type></direction>
           <note><rest measure="yes"/><duration>48</duration></note>
+          <direction><direction-type><octave-shift type="stop" number="1"/></direction-type></direction>
+          <direction><direction-type><octave-shift type="stop" number="2"/></direction-type></direction>
         </measure>"#
     ));
-    let start = source.find("<bracket type=\"start\"").unwrap();
+    let start = source
+        .find("<octave-shift type=\"down\" number=\"2\"")
+        .unwrap();
     let location = (
         source[..start].lines().count(),
         source[..start].lines().last().unwrap().len() + 1,
@@ -1588,9 +1773,9 @@ fn locates_a_core_span_refusal_in_the_source_direction() {
         let row = error
             .diagnostics
             .iter()
-            .find(|row| row.code == "INVALID_NOTATION_SPAN")
+            .find(|row| row.code == "OVERLAPPING_OCTAVE_LINES")
             .unwrap_or_else(|| panic!("{error:?}"));
-        assert_eq!(row.pointer, "/music/spans/line/0");
+        assert_eq!(row.pointer, "/music/spans/octave_line/1");
         assert_eq!(row.location, Some(location));
         assert_eq!(row.origin, origin);
     }
@@ -1764,7 +1949,7 @@ fn a_short_lyric_line_that_adds_no_round_is_not_reported() {
 }
 
 /// Four quarters; each pair of attributes makes a slur from the first to the last note.
-fn slurs(copies: [(&str, &str); 2]) -> String {
+fn slurs<const N: usize>(copies: [(&str, &str); N]) -> String {
     let marks = |kind: &str| -> String {
         (1..)
             .zip(copies)
@@ -1841,8 +2026,6 @@ fn a_slur_written_twice_is_merged_and_keeps_a_source_name() {
 fn slurs_that_differ_are_both_kept() {
     for looks in [
         ["placement=\"above\"", "placement=\"below\""],
-        ["placement=\"above\"", ""],
-        ["", "orientation=\"under\""],
         ["", "line-type=\"dashed\""],
         ["color=\"#FF0000\"", "color=\"#00FF00\""],
     ] {
@@ -1864,6 +2047,91 @@ fn slurs_that_differ_are_both_kept() {
     let refusal = import_musicxml_bytes(source.as_bytes()).unwrap_err();
     assert_eq!(refusal.code(), "DUPLICATE_SPAN");
     assert!(refusal.diagnostics[0].location.is_some());
+}
+
+/// The sides of the slurs that are kept, and the notices about them.
+fn slur_sides<const N: usize>(looks: [&str; N]) -> (Vec<Option<Placement>>, Vec<String>) {
+    let source = slurs(looks.map(|look| ("", look)));
+    let imported = import_musicxml_bytes(source.as_bytes()).unwrap();
+    let document = imported.score.document();
+    let slurs = document
+        .music
+        .spans
+        .as_ref()
+        .unwrap()
+        .slur
+        .as_ref()
+        .unwrap();
+    let styles: Vec<_> = document
+        .appearance
+        .iter()
+        .flat_map(|a| &a.span)
+        .flatten()
+        .collect();
+    let side = |slur: &Slur| {
+        let style = styles.iter().find(|row| Some(&row.of) == slur.id.as_ref());
+        style.and_then(|row| row.placement)
+    };
+    let mut sides: Vec<_> = slurs.iter().map(side).collect();
+    sides.sort();
+    let notices = imported.source_notices.into_iter();
+    let notices = notices.filter(|row| row.code == "SOURCE_REPAIRED");
+    (sides, notices.map(|row| row.message).collect())
+}
+
+const ABOVE: &str = "placement=\"above\"";
+const BELOW: &str = "orientation=\"under\"";
+const DRAWN_ABOVE: &str = "bezier-x=\"10\" bezier-y=\"12.5\"";
+const DRAWN_BELOW: &str = "bezier-x=\"10\" bezier-y=\"-12.5\"";
+
+#[test]
+fn a_slur_without_a_side_lies_opposite_the_one_with_the_same_ends_that_states_its_side() {
+    let both = vec![Some(Placement::Above), Some(Placement::Below)];
+    for (looks, message) in [
+        ([ABOVE, ""], "Slur number 2 has the same ends as another one and states no side; the other one is above, so it is below"),
+        (["", ABOVE], "Slur number 1 has the same ends as another one and states no side; the other one is above, so it is below"),
+        ([BELOW, ""], "Slur number 2 has the same ends as another one and states no side; the other one is below, so it is above"),
+    ] {
+        assert_eq!(slur_sides(looks), (both.clone(), vec![message.to_owned()]));
+    }
+    // Two that state one side count as one.
+    assert_eq!(slur_sides([ABOVE, "", ABOVE]).0, both);
+    // Nothing tells the sides of these.
+    assert_eq!(
+        slur_sides(["", "color=\"#FF0000\""]),
+        (vec![None, None], vec![])
+    );
+    assert_eq!(slur_sides([""]), (vec![None], vec![]));
+}
+
+#[test]
+fn a_slur_without_a_side_takes_the_side_that_its_shape_shows() {
+    let both = vec![Some(Placement::Above), Some(Placement::Below)];
+    let shown = "states no side; its shape (bezier-y) shows it, so it is";
+    let (sides, notices) = slur_sides([ABOVE, DRAWN_BELOW]);
+    assert_eq!(sides, both);
+    assert!(notices[0].contains(&format!("{shown} below")));
+    let (sides, notices) = slur_sides([DRAWN_ABOVE, DRAWN_BELOW]);
+    assert_eq!((sides, notices.len()), (both, 2));
+    // The shape goes before the side of the other slur: here they are one slur written twice.
+    let (sides, notices) = slur_sides([ABOVE, DRAWN_ABOVE]);
+    assert_eq!(sides, [Some(Placement::Above)]);
+    assert!(notices[0].contains(&format!("{shown} above")));
+    assert_eq!(
+        notices[1],
+        "Kept one copy of the slur between these two notes"
+    );
+    // A slur alone on its ends keeps its side open.
+    assert_eq!(slur_sides([DRAWN_ABOVE]), (vec![None], vec![]));
+}
+
+#[test]
+fn a_third_slur_without_a_side_is_merged_with_the_one_on_its_side_by_the_rules() {
+    for looks in [[ABOVE, "", BELOW], ["", BELOW, ABOVE], [BELOW, ABOVE, ""]] {
+        let (sides, notices) = slur_sides(looks);
+        assert_eq!(sides, [Some(Placement::Above), Some(Placement::Below)]);
+        assert_eq!(notices, ["Kept one copy of the repeated slur"]);
+    }
 }
 
 #[test]
@@ -1898,7 +2166,7 @@ fn a_hairpin_written_twice_is_reported_at_its_second_start() {
     let notice = imported
         .source_notices
         .iter()
-        .find(|row| row.message == "Merged an identical duplicate hairpin")
+        .find(|row| row.message == "Kept one copy of the repeated hairpin")
         .unwrap();
     assert_eq!(notice.location.unwrap().0, line);
 }
@@ -1916,10 +2184,8 @@ fn derived_values_and_the_names_made_for_them_are_left_out_when_asked() {
         </measure>"#
     ));
     let import = |drop_derived| {
-        let options = ImportOptions {
-            drop_derived,
-            ..ImportOptions::default()
-        };
+        let mut options = ImportOptions::default();
+        options.drop_derived = drop_derived;
         import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap()
     };
     let names = |imported: &mujson_import::Imported| -> Vec<Option<String>> {
@@ -1972,10 +2238,8 @@ fn notices_point_into_the_score_that_is_given_out() {
         note(stop),
     ));
     for drop_derived in [false, true] {
-        let options = ImportOptions {
-            drop_derived,
-            ..ImportOptions::default()
-        };
+        let mut options = ImportOptions::default();
+        options.drop_derived = drop_derived;
         let imported = import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap();
         // The importer keeps the shape of a bracket that is not printed, which gives a notice.
         assert_eq!(imported.core_notices.is_empty(), drop_derived);

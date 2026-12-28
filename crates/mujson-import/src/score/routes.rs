@@ -192,7 +192,11 @@ impl<'a, 'i> Claims<'a, 'i> {
                 return Err(at(
                     source,
                     MISSING_MUSICXML_ROUTE_RULE,
-                    "Printed route sign requires a matching sound rule in the same direction",
+                    format!(
+                        "This printed sign has no matching playback instruction. Add the {:?} \
+                         attribute to the sound element in this direction",
+                        kind.spelling()
+                    ),
                 ));
             }
         }
@@ -220,7 +224,8 @@ impl<'a, 'i> Claims<'a, 'i> {
             return Err(at(
                 node,
                 MISSING_MUSICXML_ROUTE_RULE,
-                "Printed navigation needs a matching sound rule",
+                "These words suggest a jump but give no playback instructions. Add a sound \
+                 element to this direction to say where to go",
             ));
         }
         for (index, (kind, value)) in fields.into_iter().enumerate() {
@@ -228,7 +233,7 @@ impl<'a, 'i> Claims<'a, 'i> {
                 return Err(at(
                     node,
                     MISSING_MUSICXML_ROUTE_SIGN,
-                    "A jump in a sound rule needs a printed sign",
+                    "This playback jump has no printed sign. Add the jump to the score",
                 ));
             }
             self.controls.push(Control {
@@ -289,14 +294,17 @@ pub(super) fn passes(node: Xml<'_, '_>, raw: &str) -> Result<Vec<u32>> {
                 at(
                     node,
                     INVALID_ROUTE_PASSES,
-                    "Expected comma-separated positive passes",
+                    format!(
+                        "Use pass numbers from 1 up with commas between them. Check \
+                         {raw:?} for a missing number, a sign or a leading zero"
+                    ),
                 )
             })?;
         if !list.insert(value) {
             return Err(at(
                 node,
                 INVALID_ROUTE_PASSES,
-                "Pass numbers must be distinct",
+                "Give each pass a different number",
             ));
         }
     }
@@ -319,7 +327,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     node,
                     INVALID_MUSICXML_BARLINE,
-                    "Invalid barline location",
+                    "Place this barline at the left or right edge of the measure or inside it after \
+                     some music",
                 ));
             }
         };
@@ -329,7 +338,8 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     repeat,
                     REPEAT,
-                    "Repeat control requires a shared barline",
+                    "This repeat sign is inside a measure. Place it at the start or end of a \
+                     measure",
                 ));
             }
             self.routes.repeats.push((pos.bar, repeat));
@@ -345,7 +355,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     row,
                     UNSUPPORTED_MUSICXML_FERMATA,
-                    "A barline has different fermata shapes",
+                    "Two fermatas on this barline have different shapes. Choose one shape",
                 ));
             }
             pause = Some(mark);
@@ -355,13 +365,14 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         row,
                         DUPLICATE_MUSICXML_MARK,
-                        "Merged an identical barline fermata",
+                        "Kept one copy of the fermata on this barline",
                     ));
                 } else {
                     return Err(at(
                         row,
                         UNSUPPORTED_MUSICXML_FERMATA,
-                        "Two barline fermatas disagree on one side",
+                        "Two different fermatas appear on the same side of this barline. Choose \
+                         one",
                     ));
                 }
             }
@@ -416,13 +427,13 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 repeat.is_none() || *value != built_in_repeat || pause.is_some() || id.is_some()
             })
             .map(|raw| {
-                raw.replace('-', "_").parse().map_err(|()| {
-                    at(
-                        node,
-                        INVALID_BARLINE,
-                        "Value is outside the permitted vocabulary",
-                    )
-                })
+                xml::vocabulary(
+                    node,
+                    "bar style",
+                    raw,
+                    INVALID_BARLINE,
+                    raw.replace('-', "_").parse(),
+                )
             })
             .transpose()?;
         let interior_line = node.attribute("location") == Some("middle")
@@ -477,7 +488,7 @@ pub(super) fn build(
                     return Err(at(
                         row,
                         INCONSISTENT_PART_REPEATS,
-                        "Parts disagree on repeat count",
+                        "The parts give different numbers of passes for this repeat",
                     ));
                 }
             }
@@ -507,7 +518,7 @@ pub(super) fn build(
                 out.notices.push(xml::notice(
                     child(row.node, "sound").unwrap_or(row.node),
                     MUSICXML_ROUTE_REPRINT_DROPPED,
-                    "Retained one printing of the route control at the written cut",
+                    "Kept one copy of this navigation sign here",
                 ));
                 break;
             }
@@ -563,21 +574,37 @@ pub(super) fn build(
     repeats.sort_by_key(|((index, direction), _)| (*index, *direction != Some("forward")));
     for ((index, direction), row) in repeats {
         match direction {
-            Some("forward") => stack.push(index),
+            Some("forward") => stack.push((index, row)),
             Some("backward") => {
                 let from = stack.pop();
+                if from.is_some() && !stack.is_empty() {
+                    out.notices.push(xml::notice(
+                        row,
+                        NESTED_REPEATS,
+                        "This repeat stands inside another one and is played each time through; if the \
+                         outer start is a mistake, delete it",
+                    ));
+                }
                 let count = row
                     .attribute("times")
                     .map(str::parse::<u32>)
                     .transpose()
-                    .map_err(|_| at(row, REPEAT, "Invalid repeat times"))?
+                    .map_err(|_| at(row, REPEAT, "Give the repeat count as a whole number"))?
                     .unwrap_or(mujson_core::DEFAULT_REPEAT_ROUNDS);
                 if count == 0 {
-                    return Err(at(row, REPEAT, "Repeat needs a positive count"));
+                    return Err(at(
+                        row,
+                        REPEAT,
+                        "The repeat count is zero. Give the number of times to play the section",
+                    ));
                 }
-                let start = from.unwrap_or(section_start);
+                let start = from.map_or(section_start, |(start, _)| start);
                 if start > index {
-                    return Err(at(row, REPEAT, "Repeat ends before its start"));
+                    return Err(at(
+                        row,
+                        REPEAT,
+                        "The end repeat comes before the start repeat. Check the two barlines",
+                    ));
                 }
                 ranges.push(Section {
                     start,
@@ -590,18 +617,21 @@ pub(super) fn build(
                 });
                 section_start = index + 1;
             }
-            _ => return Err(at(row, REPEAT, "Invalid repeat direction")),
+            _ => {
+                return Err(at(
+                    row,
+                    REPEAT,
+                    "Give the repeat a direction of forward or backward",
+                ))
+            }
         }
     }
-    if !stack.is_empty() {
-        // A forward repeat without a backward repeat has no end.
-        if let Some(row) = controls.first() {
-            return Err(at(row.node, REPEAT, "Repeat start is missing its end"));
-        }
-        return Err(xml::failure(
+    if let Some((_, row)) = stack.pop() {
+        return Err(at(
+            row,
             REPEAT,
-            None,
-            "Repeat start is missing its end",
+            "No repeat sign ends the repeat that starts here, so it is not known what is \
+             repeated. Add the end, or delete this sign",
         ));
     }
     let mut starts = BTreeMap::new();
@@ -625,17 +655,25 @@ pub(super) fn build(
                     return Err(at(
                         row,
                         UNSUPPORTED_MUSICXML_UNPRINTED_ENDING,
-                        "No Part prints this ending",
+                        "No part prints this ending",
                     ));
                 }
                 if starts.insert(label, (boundary, row)).is_some() {
-                    return Err(at(row, INVALID_ROUTE_ENDING, "Duplicate ending start"));
+                    return Err(at(
+                        row,
+                        INVALID_ROUTE_ENDING,
+                        "This ending starts twice. Finish the first bracket before starting another",
+                    ));
                 }
             }
             Some("stop" | "discontinue") => {
-                let (start, source) = starts
-                    .remove(label)
-                    .ok_or_else(|| at(row, INVALID_ROUTE_ENDING, "Ending has no start"))?;
+                let (start, source) = starts.remove(label).ok_or_else(|| {
+                    at(
+                        row,
+                        INVALID_ROUTE_ENDING,
+                        "This ending bracket has no start. Mark its first measure",
+                    )
+                })?;
                 let end = boundary
                     .checked_sub(1)
                     .filter(|end| *end >= start)
@@ -643,7 +681,7 @@ pub(super) fn build(
                         at(
                             row,
                             INVALID_ROUTE_ENDING,
-                            "Ending closes before its opening",
+                            "This ending closes before it starts. Check the bracket at both ends",
                         )
                     })?;
                 let count = passes(source, label)?;
@@ -655,7 +693,13 @@ pub(super) fn build(
                     finish: Some(row),
                 });
             }
-            _ => return Err(at(row, ENDING, "Invalid ending type")),
+            _ => {
+                return Err(at(
+                    row,
+                    ENDING,
+                    "Mark this ending as start, stop or discontinue",
+                ))
+            }
         }
     }
     for (label, (start, source)) in starts {
@@ -664,7 +708,7 @@ pub(super) fn build(
             return Err(at(
                 source,
                 INVALID_ROUTE_ENDING,
-                "Ending starts past the score end",
+                "This ending would start after the last measure",
             ));
         }
         closed.push(EndingClaim {
@@ -682,10 +726,11 @@ pub(super) fn build(
             out.notices.push(crate::notices::measure_notice(
                 end,
                 IMPLIED_ENDING_END,
-                "Unclosed final ending extends to the score end",
+                "This ending has no closing sign. Extended it to the end of the score",
             ));
         }
     }
+    let closed = whole_endings(closed, &ranges, &mut out.notices);
     attach_endings(closed, &mut ranges)?;
     // A following backward repeat with no explicit start begins after the
     // preceding region, including that region's final ending.
@@ -716,7 +761,7 @@ pub(super) fn build(
                 out.notices.push(crate::notices::measure_notice(
                     range.start,
                     IMPLIED_REPEAT_START,
-                    "The Part's backward repeat has no printed start at this cut",
+                    "This part has a backward repeat with no printed beginning here",
                 ));
             }
             if range.endings.is_empty()
@@ -726,7 +771,7 @@ pub(super) fn build(
                 out.notices.push(xml::notice(
                     owners[part],
                     DEFAULTED_REPEAT_COUNT,
-                    "Missing repeat count uses two passes for a repeat without endings",
+                    "Used two passes for repeats without a count or endings",
                 ));
             }
         }
@@ -780,16 +825,27 @@ pub(super) fn build(
                             target.pos > row.pos
                         }
                     });
-                let target = matching
-                    .next()
-                    .filter(|_| matching.next().is_none())
-                    .ok_or_else(|| {
-                        at(
-                            row.node,
-                            ROUTE_TARGET_MISSING,
-                            "The jump needs a unique named target in its direction",
-                        )
-                    })?;
+                let refuse = |count| {
+                    let side = if kind == Navigation::Segno {
+                        "before"
+                    } else {
+                        "after"
+                    };
+                    at(
+                        row.node,
+                        ROUTE_TARGET_MISSING,
+                        format!(
+                            "This jump names {:?}. Found {count} matching {} sign in the playback \
+                             instructions {side} it",
+                            row.value,
+                            kind.spelling()
+                        ),
+                    )
+                };
+                let target = matching.next().ok_or_else(|| refuse("no"))?;
+                if matching.next().is_some() {
+                    return Err(refuse("more than one"));
+                }
                 referenced.insert(target.ordinal);
                 (
                     JumpDestination::Target(JumpTarget {
@@ -875,24 +931,21 @@ pub(super) fn build(
             row.node,
         );
     }
-    prove_exits(
-        &jumps,
-        &returns,
-        lengths,
-        &out.measures,
-        &mut routes,
-        &out.origins,
-    )?;
+    prove_exits(&jumps, &returns, lengths, out, &mut routes)?;
     Ok((routes != Routes::default()).then_some(routes))
 }
 
+/// Finds the arrivals at which the jumps without `time-only` are taken.
+///
+/// A D.C. or D.S. where a repeat goes back is taken after the last pass. A Fine or To Coda is
+/// taken at the first arrival after the return it belongs to: the one whose words name it, or
+/// else the only one that names no other exit.
 fn prove_exits(
     jumps: &[&Control<'_, '_>],
     returns: &[usize],
     lengths: &[Rational],
-    measures: &[Measure],
+    out: &mut Output,
     routes: &mut Routes,
-    origins: &super::source::Origins,
 ) -> Result<()> {
     let exits: Vec<_> = jumps
         .iter()
@@ -906,90 +959,144 @@ fn prove_exits(
         .enumerate()
         .filter_map(|(i, row)| Some((i, row.passes.as_ref()?.iter().copied().collect())))
         .collect();
-    if exits.is_empty() && selectors.is_empty() {
+    let mut waiting = BTreeSet::new();
+    for &index in returns.iter().filter(|&&i| jumps[i].passes.is_none()) {
+        let row = jumps[index];
+        if row.pos.at != lengths[row.pos.bar] {
+            continue;
+        }
+        match goes_back(routes, &out.measures, row.pos.bar) {
+            None => {}
+            Some(true) => {
+                waiting.insert(index);
+            }
+            Some(false) => out.notices.push(xml::notice(
+                row.node,
+                JUMP_AMID_REPEATS,
+                "A repeat goes back where this jump stands, and which of the two comes first is \
+                 not certain; the jump is taken on the first arrival",
+            )),
+        }
+    }
+    if exits.is_empty() && selectors.is_empty() && waiting.is_empty() {
         return Ok(());
     }
-    let mut trial = routes.clone();
-    for &(index, _) in &exits {
-        trial.jump.as_mut().expect("route rules")[index].times = Some(vec![u32::MAX]);
-    }
-    let reading = if selectors.is_empty() {
-        mujson_core::interop::authored_reading(measures, &trial)
-            .map_err(|diagnostic| origins.source_error(diagnostic, jumps[0].node))?
-    } else {
-        source_pass_reading(jumps, measures, &trial, &selectors, origins)?
+    let measures = &out.measures;
+    let origins = &out.origins;
+    let read = |routes: &Routes| {
+        if selectors.is_empty() {
+            mujson_core::interop::authored_reading(measures, routes)
+                .map_err(|diagnostic| origins.source_error(diagnostic, jumps[0].node))
+        } else {
+            source_pass_reading(jumps, measures, routes, &selectors, origins)
+        }
     };
-    let repeats = routes.repeat.iter().flatten();
-    let return_collision = returns.iter().map(|&index| jumps[index]).find(|row| {
-        row.passes.is_none()
-            && row.pos.at == lengths[row.pos.bar]
-            && measures[row.pos.bar].id.as_ref().is_some_and(|id| {
-                repeats.clone().any(|repeat| {
-                    if let Some(endings) = &repeat.endings {
-                        endings.iter().take(endings.len().saturating_sub(1)).any(|ending| {
-                            matches!(ending, Ending::Counted(ending) if &ending.measures[1] == id)
-                        })
-                    } else {
-                        &repeat.measures[1] == id
-                            && repeat
-                                .rounds
-                                .as_ref()
-                                .is_none_or(|rounds| *rounds != Rounds::Fixed(1))
-                    }
-                })
-            })
-    });
-    for (index, row) in exits {
-        let natural_end = row.pos.bar + 1 == lengths.len() && row.pos.at == lengths[row.pos.bar];
-        let ending_boundary = row.pos.at == lengths[row.pos.bar] && measures.get(row.pos.bar + 1)
-            .and_then(|measure| measure.id.as_ref()).is_some_and(|next| {
-                repeats.clone().flat_map(|repeat| repeat.endings.iter().flatten()).any(|ending| {
-                    matches!(ending, Ending::Counted(ending) if &ending.measures[0] == next)
-                })
-            });
+    let set = |routes: &mut Routes, index: usize, times: Option<Vec<u32>>| {
+        routes.jump.as_mut().expect("route rules")[index].times = times;
+    };
+    let taken = |arrival: u32| (arrival != 1).then(|| vec![arrival]);
+    let arrivals_at = |reading: &mujson_core::Reading, row: &Control<'_, '_>| {
         let cut = mujson_core::RouteCut {
             measure: row.pos.bar,
             offset: row.pos.at,
         };
-        let arrivals = reading.arrivals_at(cut);
-        let arrival = match (row.kind, returns) {
-            (Navigation::Fine, []) if natural_end => arrivals.last().map(|&(arrival, _)| arrival),
-            (Navigation::ToCoda, []) if arrivals.len() >= 2 => Some(2),
-            (Navigation::Fine | Navigation::ToCoda, [return_index])
-                if return_collision.is_none()
-                    && (row.kind == Navigation::ToCoda || !ending_boundary) =>
-            {
-                let visits = reading.visits_to(cut.measure).filter(|visit| {
-                    if cut.offset == Rational::ZERO {
-                        visit.from == cut.offset
-                    } else {
-                        visit.to == cut.offset
-                    }
-                });
-                visits.zip(arrivals).find_map(|(visit, &(arrival, _))| {
-                    (visit.navigation_jump == Some(*return_index)
-                        && (row.kind == Navigation::Fine || arrival == 2))
-                        .then_some(arrival)
-                })
+        let visits = reading.visits_to(cut.measure).filter(|visit| {
+            if cut.offset == Rational::ZERO {
+                visit.from == cut.offset
+            } else {
+                visit.to == cut.offset
             }
+        });
+        visits
+            .map(|visit| visit.navigation_jump)
+            .zip(reading.arrivals_at(cut).iter().map(|&(arrival, _)| arrival))
+            .collect::<Vec<_>>()
+    };
+    let owner = |exit: Navigation| {
+        let names = |index: usize, exit: Navigation| {
+            let text = jumps[index].inscription.as_deref().unwrap_or("");
+            let letters = text.to_lowercase().replace(['.', ' '], "");
+            letters.contains(if exit == Navigation::Fine {
+                "alfine"
+            } else {
+                "alcoda"
+            })
+        };
+        let other = if exit == Navigation::Fine {
+            Navigation::ToCoda
+        } else {
+            Navigation::Fine
+        };
+        let named = returns.iter().copied().filter(|&i| names(i, exit));
+        let named: Vec<_> = named.collect();
+        let open = returns.iter().copied().filter(|&i| !names(i, other));
+        let candidates = if named.is_empty() {
+            open.collect()
+        } else {
+            named
+        };
+        <[usize; 1]>::try_from(candidates).ok().map(|[index]| index)
+    };
+    // Settle the returns in their order, each with the exits that belong to it.
+    let never = Some(vec![u32::MAX]);
+    let mut settled = routes.clone();
+    for index in exits
+        .iter()
+        .map(|&(index, _)| index)
+        .chain(waiting.iter().copied())
+    {
+        set(&mut settled, index, never.clone());
+    }
+    for &index in returns {
+        if waiting.contains(&index) {
+            let reading = read(&settled)?;
+            let last = arrivals_at(&reading, jumps[index]).last().copied();
+            if let Some((_, arrival)) = last {
+                set(&mut settled, index, taken(arrival));
+                out.notices.push(xml::notice(
+                    jumps[index].node,
+                    JUMP_AFTER_LAST_PASS,
+                    "A repeat goes back where this jump stands, and the source does not say on which \
+                     pass the jump is taken (its sound element has no time-only). As is usual in \
+                     print, it is taken after the last pass",
+                ));
+            } else {
+                set(&mut settled, index, None);
+            }
+        }
+        for &(exit, row) in &exits {
+            if owner(row.kind) != Some(index) {
+                continue;
+            }
+            let arrivals = arrivals_at(&read(&settled)?, row);
+            let arrival = arrivals.iter().find(|(jump, _)| *jump == Some(index));
+            let &(_, arrival) = arrival.ok_or_else(|| unproved(row, returns))?;
+            set(&mut settled, exit, taken(arrival));
+        }
+    }
+    for &(exit, row) in &exits {
+        if owner(row.kind).is_some() {
+            continue;
+        }
+        let arrivals = arrivals_at(&read(&settled)?, row);
+        let natural_end = row.pos.bar + 1 == lengths.len() && row.pos.at == lengths[row.pos.bar];
+        let arrival = match row.kind {
+            Navigation::Fine if natural_end => arrivals.last(),
+            Navigation::ToCoda if returns.is_empty() => arrivals.get(1),
             _ => None,
         };
-        let arrival = arrival.ok_or_else(|| {
-            at(
-                row.node,
-                UNVERIFIED_MUSICXML_ROUTE_EXIT,
-                "The sound rule does not determine an unambiguous exit arrival; supply time-only",
-            )
-        })?;
-        routes.jump.as_mut().expect("route rules")[index].times =
-            (arrival != 1).then(|| vec![arrival]);
+        let &(_, arrival) = arrival.ok_or_else(|| unproved(row, returns))?;
+        set(&mut settled, exit, taken(arrival));
+    }
+    let reading = read(&settled)?;
+    let is_taken = |index: usize| {
+        let mut edges = reading.transitions().iter();
+        edges.any(|edge| edge.edge == mujson_core::Edge::Jump(index))
+    };
+    if let Some((_, row)) = exits.iter().find(|&&(index, _)| !is_taken(index)) {
+        return Err(unproved(row, returns));
     }
     if !selectors.is_empty() {
-        let reading = if trial == *routes {
-            reading
-        } else {
-            source_pass_reading(jumps, measures, routes, &selectors, origins)?
-        };
         let arrivals_by_jump: BTreeMap<_, _> = reading
             .jump_arrivals()
             .map(|row| (row.pointer, row.arrivals))
@@ -1006,16 +1113,72 @@ fn prove_exits(
                 return Err(at(
                     jumps[index].node,
                     UNVERIFIED_MUSICXML_ROUTE_EXIT,
-                    "The passes in time-only are not the arrivals at which the jump is taken",
+                    "The time-only attribute in the playback instructions lists the wrong passes \
+                     for this jump. Match them to the passes on which it is taken",
                 ));
             }
             let pointer = format!("/music/routes/jump/{index}");
             let arrivals: Vec<_> = arrivals_by_jump[pointer.as_str()].iter().copied().collect();
-            routes.jump.as_mut().expect("route rules")[index].times =
-                (arrivals != [1]).then_some(arrivals);
+            set(&mut settled, index, (arrivals != [1]).then_some(arrivals));
         }
     }
+    *routes = settled;
     Ok(())
+}
+
+/// Whether a repeat goes back at the end of the measure: `Some(true)` when its last pass goes on
+/// from there too, `Some(false)` when that is not so or another repeat surrounds it.
+fn goes_back(routes: &Routes, measures: &[Measure], bar: usize) -> Option<bool> {
+    let index = |name: &String| {
+        measures
+            .iter()
+            .position(|row| row.id.as_ref() == Some(name))
+    };
+    let around: Vec<_> = routes
+        .repeat
+        .iter()
+        .flatten()
+        .filter(|repeat| {
+            index(&repeat.measures[0]) <= Some(bar) && Some(bar) <= index(&repeat.measures[1])
+        })
+        .collect();
+    let mut last_pass = false;
+    let back = around.iter().any(|repeat| match &repeat.endings {
+        None => {
+            last_pass = index(&repeat.measures[1]) == Some(bar);
+            last_pass && repeat.rounds != Some(Rounds::Fixed(1))
+        }
+        Some(endings) => endings[..endings.len().saturating_sub(1)]
+            .iter()
+            .any(|ending| {
+                let Ending::Counted(ending) = ending else {
+                    return false;
+                };
+                index(&ending.measures[1]) == Some(bar)
+            }),
+    });
+    back.then_some(last_pass && around.len() == 1)
+}
+
+fn unproved(row: &Control<'_, '_>, returns: &[usize]) -> crate::ImportError {
+    let sign = if row.kind == Navigation::Fine {
+        "Fine"
+    } else {
+        "To Coda"
+    };
+    let reason = if returns.is_empty() {
+        "no D.C. or D.S. with playback instructions leads back to it"
+    } else {
+        "it is not certain to which D.C. or D.S. it belongs"
+    };
+    at(
+        row.node,
+        UNVERIFIED_MUSICXML_ROUTE_EXIT,
+        format!(
+            "It is unclear when to follow {sign} because {reason}. List the passes in the \
+             time-only attribute of the sound element"
+        ),
+    )
 }
 
 fn source_pass_reading(
@@ -1066,6 +1229,41 @@ struct Section<'a, 'i> {
     endings: Vec<EndingClaim<'a, 'i>>,
 }
 
+/// Joins the brackets of one ending that are written measure by measure.
+fn whole_endings<'a, 'i>(
+    mut closed: Vec<EndingClaim<'a, 'i>>,
+    ranges: &[Section<'a, 'i>],
+    notices: &mut Vec<Diagnostic>,
+) -> Vec<EndingClaim<'a, 'i>> {
+    closed.sort_by_key(|ending| ending.start);
+    let goes_back = |bar: usize| ranges.iter().any(|range| range.end == bar);
+    let mut whole = Vec::<EndingClaim<'a, 'i>>::new();
+    for ending in closed {
+        if let Some(last) = whole.last_mut() {
+            if last.times == ending.times && last.end + 1 == ending.start && !goes_back(last.end) {
+                notices.push(xml::notice(
+                    ending.source,
+                    SOURCE_REPAIRED,
+                    "Brackets side by side with the same number are one ending; they were joined",
+                ));
+                last.end = ending.end;
+                last.finish = ending.finish;
+                continue;
+            }
+        }
+        whole.push(ending);
+    }
+    whole
+}
+
+/// The number that the source gives to the measure at an index, in the part of a node.
+fn source_number(node: Xml<'_, '_>, index: usize) -> String {
+    node.ancestors()
+        .find(|row| row.has_tag_name("part"))
+        .and_then(|part| children(part, "measure").nth(index)?.attribute("number"))
+        .map_or_else(|| (index + 1).to_string(), str::to_owned)
+}
+
 fn attach_endings<'a, 'i>(
     mut closed: Vec<EndingClaim<'a, 'i>>,
     ranges: &mut [Section<'a, 'i>],
@@ -1100,11 +1298,28 @@ fn attach_endings<'a, 'i>(
                     && group.iter().any(|ending| region.end == ending.end)
             })
             .ok_or_else(|| {
-                at(
-                    first.source,
-                    UNSUPPORTED_ENDING_WITHOUT_REPEAT,
-                    "Ending does not belong to a repeat",
-                )
+                let later = ranges
+                    .iter()
+                    .filter(|region| region.start <= first.start && region.end > first.end)
+                    .min_by_key(|region| region.end);
+                let (start, end) = (
+                    source_number(first.source, first.start),
+                    source_number(first.source, first.end),
+                );
+                let message = match later {
+                    Some(region) => format!(
+                        "The bracket of this ending stops with measure {end}, but the repeat goes back \
+                         only after measure {} (line {}). It is not certain whether the measures between \
+                         them belong to the ending; end the bracket at the repeat sign, or move the sign",
+                        source_number(first.source, region.end),
+                        xml::location(region.source).0
+                    ),
+                    None => format!(
+                        "No repeat sign ends with this ending, in measure {start} to {end}, so it is not \
+                         known when it is played"
+                    ),
+                };
+                at(first.source, UNSUPPORTED_ENDING_WITHOUT_REPEAT, message)
             })?;
         for ending in &group {
             let mut backs = ranges
@@ -1115,11 +1330,16 @@ fn attach_endings<'a, 'i>(
             if ending.times.iter().any(|pass| *pass < count) != back.is_some()
                 || backs.next().is_some()
             {
-                return Err(at(
-                    first.source,
-                    INVALID_ROUTE_ENDING,
-                    "Ending has no derivable return matching its source back sign",
-                ));
+                let reason = if group.len() == 1 && ending.times.contains(&1) {
+                    "MuJSON needs an ending for every pass, and no ending for the last pass follows \
+                     this one"
+                } else if back.is_some() {
+                    "The repeat goes back after the last ending. Check which ending should play \
+                     on the next pass"
+                } else {
+                    "No repeat sign goes back after this ending, although another pass follows it"
+                };
+                return Err(at(ending.source, INVALID_ROUTE_ENDING, reason));
             }
             if let Some((index, back)) = back {
                 if back.source.has_attribute("times") && back.rounds != count
@@ -1128,7 +1348,8 @@ fn attach_endings<'a, 'i>(
                     return Err(at(
                         ending.source,
                         INVALID_ROUTE_ENDING,
-                        "Ending contradicts the source repeat count or starts an independent repeat",
+                        "The passes of this ending do not fit the repeat count, or another \
+                         repeat starts between these endings",
                     ));
                 }
                 if index != owner {

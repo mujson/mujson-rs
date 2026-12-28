@@ -1,9 +1,9 @@
-use super::content::POSITION_PITCH;
+use super::content::STAFF_POSITIONS;
 use super::*;
 use crate::codes::*;
 use crate::{
     names::{target, RecordKind as Kind, Target},
-    scalar::{Auto, Rule::*, MEASURE, NOTE, PART_SCOPE, STAFF, STAFF_SCOPE},
+    scalar::{Auto, Rule::*, MEASURE, NOTE, STAFF, STAFF_SCOPE, TIME_SCOPE},
     DerivationRule as By,
 };
 
@@ -12,11 +12,8 @@ const REF: &str = INVALID_APPEARANCE_REFERENCE;
 const ALIGN: &str = "left center right";
 const BRACKETS: &str = "round square";
 const ENCLOSURES: &str = "rectangle square oval circle bracket inverted_bracket triangle diamond pentagon hexagon heptagon octagon nonagon decagon none";
-const HEADS: Target = target(&[Kind::Note, Kind::GraceNote, Kind::Unpitched], REF);
-const EVENTS: Target = target(
-    &[Kind::Note, Kind::GraceNote, Kind::Rest, Kind::Unpitched],
-    REF,
-);
+const HEADS: Target = target(&[Kind::Note, Kind::GraceNote], REF);
+const EVENTS: Target = target(&[Kind::Note, Kind::GraceNote, Kind::Rest], REF);
 const DIRS: Target = target(
     &[
         Kind::Rehearsal,
@@ -57,11 +54,11 @@ record!(
     /// The font of a text; a field left out is inherited, and is at last normal, normal and medium.
     Font, "Font" {
     /// The style of the font.
-    style [default]: Option<String> => OneOf("normal italic", BAD);
+    style [default]: Option<String> => OneOf("normal italic", BAD), Stated;
     /// The weight of the font.
-    weight [default]: Option<String> => OneOf("normal bold", BAD);
+    weight [default]: Option<String> => OneOf("normal bold", BAD), Stated;
     /// The size of the font.
-    size [default]: Option<String> => OneOf("xx_small x_small small medium large x_large xx_large", BAD);
+    size [default]: Option<String> => OneOf("xx_small x_small small medium large x_large xx_large", BAD), Stated;
 });
 
 record!(
@@ -71,8 +68,8 @@ record!(
     of: String => Ref(EVENTS);
     /// The direction of the stem; omitted, by rule `stem_direction`.
     direction [default]: Option<StemDirection> => Derived(&[By::StemDirection]);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -82,8 +79,8 @@ record!(
     items: [String; 2] => RefList(NOTE);
     /// The direction of the stem; omitted, by rule `shared_stem.direction`.
     direction [default]: Option<StemDirection> => OneOf("up down", BAD), Derived(&[By::SharedStemDirection]);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -105,8 +102,8 @@ record!(
     /// The number of beam levels that join the item to the one before, 0 for none; omitted, by rule
     /// `beam_grouping`.
     depth [default]: Option<u32> => Int(0, 8, BAD), Derived(&[By::BeamGrouping]);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -118,8 +115,8 @@ record!(
     level: u32 => Int(2, 8, BAD);
     /// The side of the stem on which it lies; omitted, by rule `beam_hooks`.
     side [default]: Option<HookSide> => Derived(&[By::BeamHooks]);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -133,9 +130,9 @@ record!(
     /// Whether the accidental is printed before or above the head.
     position [default]: Option<String> => OneOf("before above", BAD), Default("before");
     with_natural [default]: Option<bool> => Default("false");
-    smufl [default]: Option<String>;
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    smufl [default]: Option<String> => Stated;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -143,24 +140,24 @@ record!(
     NoteheadStyle, "$record" {
     /// The head.
     of: String => Ref(HEADS);
-    smufl [default]: Option<String>;
-    /// The shape of the notehead.
-    shape [default]: Option<NoteheadShape> => Default(NoteheadShape::Normal.as_str());
+    smufl [default]: Option<String> => Stated;
+    /// The shape of the notehead; omitted, by rule `notehead_shape`.
+    shape [default]: Option<NoteheadShape> => Derived(&[By::NoteheadShape]);
     /// Whether the head is filled; omitted, by rule `notehead_filled`.
     filled [default]: Option<bool> => Derived(&[By::NoteheadFilled]);
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
-    /// The staff position of a rest or an unpitched note.
+    /// The staff position of a rest or an unpitched head.
     PositionStyle, "$record" {
-    /// The rest or unpitched note.
-    of: String => Ref(target(&[Kind::Rest, Kind::Unpitched], REF));
-    /// The written step and octave, such as `B4`; without a row, by rule `unpitched_staff_position`
-    /// or left to layout.
-    pitch: String => POSITION_PITCH, Derived(&[By::UnpitchedStaffPosition]);
+    /// The rest or unpitched head.
+    of: String => Ref(EVENTS);
+    /// Steps from the lowest line of the staff, which is 0; without a row, by rule
+    /// `unpitched_staff_position` or left to layout.
+    position: i8 => Int(STAFF_POSITIONS.0, STAFF_POSITIONS.1, BAD), Derived(&[By::UnpitchedStaffPosition]);
 });
 
 record!(
@@ -169,8 +166,8 @@ record!(
     /// The rest.
     of: String => Ref(target(&[Kind::Rest], REF));
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -178,10 +175,10 @@ record!(
     DotStyle, "$record" {
     /// The head or rest.
     of: String => Ref(EVENTS);
-    /// The side to which the dots move; omitted, by rule `dot_placement`.
+    /// The space for the dots of this head; omitted, by rule `dot_placement`.
     placement [default]: Option<Placement> => Derived(&[By::DotPlacement]);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -190,7 +187,7 @@ record!(
     /// The note or rest.
     of: String => Ref(EVENTS);
     color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    size [default]: Option<NotationSize> => Stated;
 });
 
 record!(
@@ -209,7 +206,7 @@ record!(
     print_bracket [default]: Option<bool> => Derived(&[By::TupletBracket]);
     /// The shape of the bracket; omitted, by rule `tuplet_bracket_shape`.
     bracket_shape [default]: Option<BracketShape> => Derived(&[By::TupletBracketShape]);
-    /// The side of the tuplet; omitted, by rule `tuplet_placement`.
+    /// The side of the tuplet number and bracket; omitted, by rule `tuplet_placement`.
     placement [default]: Option<Placement> => Derived(&[By::TupletPlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
@@ -222,7 +219,7 @@ record!(
     /// The direction.
     of: String => Ref(DIRS);
     order [default]: Option<u32> => Int(1, i64::from(u32::MAX), BAD);
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     language [default]: Option<String> => Language(BAD);
@@ -248,19 +245,17 @@ record!(
     /// A printed mark.
     MarkStyle, "$mark_style" {
     /// The head, rest or barline with the mark; for a chord, its representative head.
-    of: String => Ref(target(&[Kind::Note, Kind::GraceNote, Kind::Rest, Kind::Unpitched, Kind::Barline], REF));
+    of: String => Ref(target(&[Kind::Note, Kind::GraceNote, Kind::Rest, Kind::Barline], REF));
     /// The kind of the mark.
     mark: MarkKind;
     order [default]: Option<u32> => Int(1, i64::from(u32::MAX), BAD);
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
-    enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
-    smufl [default]: Option<String>;
+    smufl [default]: Option<String> => Stated;
     with_natural [default]: Option<bool> => Default("false");
     /// The side of the mark; omitted, `above` for a fermata, for others by rule `mark_placement`.
     placement [default]: Option<Placement> => Derived(&[By::MarkPlacement, By::TiePlacement]);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
-    font [default]: Option<Font> => Empty;
 });
 
 record!(
@@ -297,6 +292,22 @@ record!(
 });
 
 record!(
+    /// A string number, printed in a circle.
+    StringStyle, "$record" {
+    /// The head with the `string`.
+    of: String => Ref(NOTE);
+    /// Whether the number is printed; omitted, by rule `string_print`.
+    print [default]: Option<bool> => Derived(&[By::StringPrint]);
+    bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
+    enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
+    /// The side of the number.
+    placement [default]: Option<Placement> => Default(Placement::Above.as_str());
+    color [default]: Option<String> => Color;
+    size [default]: Option<NotationSize>;
+    font [default]: Option<Font> => Empty;
+});
+
+record!(
     /// The accidental printed with an ornament.
     OrnamentAccidentalStyle, "$record" {
     /// The head with the ornament.
@@ -306,7 +317,7 @@ record!(
     /// Whether the accidental is that of the upper or the lower auxiliary note.
     auxiliary: AuxiliarySide;
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
-    smufl [default]: Option<String>;
+    smufl [default]: Option<String> => Stated;
     /// The side of the accidental; omitted, that of its ornament.
     placement [default]: Option<Placement> => Derived(&[By::MarkPlacement]);
     color [default]: Option<String> => Color;
@@ -322,7 +333,7 @@ record!(
     line: u32 => Int(1, i64::from(u32::MAX), BAD);
     bracketed [default]: Option<String> => OneOf(BRACKETS, BAD);
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
     /// The side of the staff.
     placement [default]: Option<Placement> => Default(Placement::Below.as_str());
     color [default]: Option<String> => Color;
@@ -331,19 +342,37 @@ record!(
 });
 
 record!(
-    /// A printed time signature.
+    /// The printed label of a measure.
+    MeasureStyle, "$record" {
+    /// The measure.
+    of: String => Ref(MEASURE);
+    /// The label, empty for none; `${auto}` inserts the measure number. Omitted, the number of a
+    /// counted measure (rule `measure_label`).
+    text [default]: Option<String> => Print(true, Auto::Allow, INVALID_PRINTED_TEXT), Derived(&[By::MeasureLabel]);
+    enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
+    color [default]: Option<String> => Color;
+    size [default]: Option<NotationSize>;
+    font [default]: Option<Font> => Empty;
+});
+
+record!(
+    /// A printed time signature and its beat groups.
     TimeFormStyle, "$record" {
     /// The measure that writes the time signature.
     of: String => Ref(MEASURE);
-    /// The part concerned; omitted, all parts.
-    scope [default]: Option<String> => Ref(PART_SCOPE);
+    /// The part or staff concerned; omitted, the whole score. The row is about the time signature
+    /// that the measure writes for this scope or the next wider one.
+    scope [default]: Option<String> => Ref(TIME_SCOPE);
     /// The form of the time signature; omitted, `fraction`, or `none` in free time (rule
     /// `time_form`).
     form [default]: Option<TimeForm> => Derived(&[By::TimeForm]);
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
-    language [default]: Option<String> => Language(BAD);
-    color [default]: Option<String> => Color;
-    size [default]: Option<NotationSize>;
+    /// The beat groups under the time signature, such as `3+3+2/8`; omitted, those that follow
+    /// from its terms (rule `beat_grouping`).
+    grouping [default]: Option<String> => BeatGroups, Derived(&[By::BeatGrouping]);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
+    language [default]: Option<String> => Language(BAD), Stated;
+    color [default]: Option<String> => Color, Stated;
+    size [default]: Option<NotationSize> => Stated;
     font [default]: Option<Font> => Empty;
 });
 
@@ -355,7 +384,7 @@ record!(
     of: String => Position(true, REF);
     /// The staff of the clef.
     staff: String => Ref(STAFF);
-    smufl [default]: Option<String>;
+    smufl [default]: Option<String> => Stated;
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
 });
@@ -385,6 +414,9 @@ record!(
     SpanStyle, "$record" {
     /// The span.
     of: String => Ref(SPANS);
+    /// The label of an octave line, hammer-on or pull-off, empty for none; omitted, the octave
+    /// sign, `H` or `P`.
+    text [default]: Option<String> => Print(true, Auto::Allow, INVALID_PRINTED_TEXT), Stated;
     /// The pieces of the text of a position line, spread evenly along the line.
     spread [default]: Option<Vec<String>> => Count(2, usize::MAX, BAD);
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
@@ -530,7 +562,7 @@ record!(
     /// Whether the name or its abbreviation is concerned.
     label: PartLabelKind;
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
     language [default]: Option<String> => Language(BAD);
     color [default]: Option<String> => Color;
     size [default]: Option<NotationSize>;
@@ -612,7 +644,7 @@ record!(
     /// Whether the label is printed.
     print_label [default]: Option<bool> => Default("true");
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
     language [default]: Option<String> => Language(BAD);
     /// The side of the staff.
     placement [default]: Option<Placement> => Default(Placement::Above.as_str());
@@ -628,8 +660,8 @@ record!(
     RouteSignStyle, "$record" {
     /// The target or jump.
     of: String => Ref(target(&[Kind::Target, Kind::Jump], REF));
-    alignment [default]: Option<String> => OneOf(ALIGN, BAD);
-    smufl [default]: Option<String>;
+    alignment [default]: Option<String> => OneOf(ALIGN, BAD), Stated;
+    smufl [default]: Option<String> => Stated;
     enclosure [default]: Option<String> => OneOf(ENCLOSURES, BAD), Default("none");
     language [default]: Option<String> => Language(BAD);
     /// The side of the staff.
@@ -794,6 +826,8 @@ appearance_tables! {
     lyric: LyricStyle (row, Some(row.of.as_str())) [line];
     /// Marks.
     mark: MarkStyle (row, Some(row.of.as_str())) [mark];
+    /// Measure labels.
+    measure: MeasureStyle (row, Some(row.of.as_str())) [];
     /// Noteheads.
     notehead: NoteheadStyle (row, Some(row.of.as_str())) [];
     /// Accidentals of ornaments.
@@ -812,7 +846,7 @@ appearance_tables! {
     part_label: PartLabelStyle (row, Some(row.of.as_str())) [label];
     /// Pedals.
     pedal: PedalAppearance (row, Some(row.of.as_str())) [];
-    /// Staff positions of rests and unpitched notes.
+    /// Staff positions of rests and unpitched heads.
     position: PositionStyle (row, Some(row.of.as_str())) [];
     /// Repeat signs.
     repeat: RepeatStyle (row, Some(row.of.as_str())) [end];
@@ -830,9 +864,11 @@ appearance_tables! {
     staff: StaffStyle (row, Some(row.of.as_str())) [];
     /// Stems.
     stem: StemStyle (row, Some(row.of.as_str())) [];
+    /// String numbers.
+    string: StringStyle (row, Some(row.of.as_str())) [];
     /// Arcs of ties.
     tie: TieStyle (row, Some(row.of.as_str())) [to];
-    /// Time signatures.
+    /// Time signatures and their beat groups.
     time_form: TimeFormStyle (row, Some(row.of.as_str())) [scope];
     /// Tuplet numbers and brackets.
     tuplet: TupletStyle (row, Some(row.of.as_str())) [depth];

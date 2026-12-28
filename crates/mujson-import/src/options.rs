@@ -1,10 +1,14 @@
 /// Choices made when reading MusicXML. The resulting MuJSON score stores the
 /// content these choices produce, not the choices themselves.
 ///
-/// `ImportOptions::default()` gives the defaults listed for each field; the
-/// command line exposes each field as an option of the same name.
+/// Start with `let mut options = ImportOptions::default();` and set individual
+/// fields, for example `options.hidden_notes = HiddenNotes::Show;`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ImportOptions {
+    /// What to do with hidden notes that sound and are not playback copies
+    /// (`--hidden-notes`, default `refuse`).
+    pub hidden_notes: HiddenNotes,
     /// Which staff a voice that moves between staves belongs to
     /// (`--voice-home-staff`, default `majority`).
     pub voice_home_staff: VoiceHomeStaff,
@@ -23,8 +27,22 @@ pub struct ImportOptions {
     pub drop_derived: bool,
 }
 
+/// Treatment of hidden notes that cannot be identified as playback copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HiddenNotes {
+    /// Report the notes and refuse the source.
+    #[default]
+    Refuse,
+    /// Keep the time as space.
+    Drop,
+    /// Print the notes.
+    Show,
+}
+
 /// Whether page texts are made from metadata when the source has no `<credit>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageTextsFromMetadata {
     /// Derive ordinary page_texts from metadata when the MusicXML source has no `<credit>`.
     #[default]
@@ -35,6 +53,7 @@ pub enum PageTextsFromMetadata {
 
 /// How a source with no `<beam>` elements at all is read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SourceWithoutBeams {
     /// Import a source with no beam elements as unbeamed.
     #[default]
@@ -46,6 +65,7 @@ pub enum SourceWithoutBeams {
 /// What happens to harmonic analysis labels (`<harmony>` with `<function>` or
 /// `<numeral>`), which MuJSON chord symbols cannot express.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnalysisLabels {
     /// Leave them out and report how many with `MUSICXML_ANALYSIS_LABELS_DROPPED`.
     #[default]
@@ -56,6 +76,7 @@ pub enum AnalysisLabels {
 
 /// Which staff a MusicXML voice is assigned to when its notes are on several staves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VoiceHomeStaff {
     /// Use the first surviving note in MusicXML source order.
     First,

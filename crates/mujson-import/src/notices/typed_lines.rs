@@ -263,7 +263,8 @@ pub(crate) fn review(root: Node<'_, '_>) -> Vec<Diagnostic> {
                 run[0].node,
                 MUSICXML_LINE_CANDIDATE,
                 format!(
-                    "{bars}, Part {part}, staff {staff}: possibly one line written with letters: {}",
+                    "{bars}, Part {part}, staff {staff}: possibly one line written with letters: \
+                     {}",
                     texts.join(", ")
                 ),
             ));

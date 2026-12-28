@@ -58,7 +58,7 @@ fn measure_reading(
     ctx.first_error()?;
     let mut document: Document = serde_json::from_value(value)
         .map_err(|error| crate::decode::invalid(&Default::default(), error.to_string()))?;
-    crate::index::build_measures(&mut document.music.measures, &mut ctx);
+    crate::index::build_measures(&[], &mut document.music.measures, &mut ctx);
     ctx.first_error()?;
     crate::canonical::normalize_cuts(&mut document, &mut ctx);
     ctx.first_error()?;
@@ -79,7 +79,7 @@ fn measure_reading(
 pub enum BoundaryCause {
     /// The start or end of the score.
     ScoreEdge,
-    /// A change of time signature.
+    /// A change of the time signature of the measure.
     MeterChange,
     /// A written barline.
     Barline,

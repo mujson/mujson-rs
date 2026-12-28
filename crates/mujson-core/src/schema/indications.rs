@@ -122,12 +122,12 @@ span_records! {
     arpeggio: Arpeggio, row, &row.bottom, to: Some(&row.top);
     glissando: Glissando, row, &row.from, to: Some(&row.to), text: row.text.as_deref();
     hairpin: Hairpin, row, &row.from, to: Some(&row.to), scope: row.scope.as_deref(), times: row.times.as_deref();
-    hammer_on: HammerOn, row, &row.from, to: Some(&row.to), text: row.text.as_deref();
+    hammer_on: HammerOn, row, &row.from, to: Some(&row.to);
     line: Line, row, &row.from, to: Some(&row.to), text: row.text.as_deref(), scope: row.scope.as_deref();
     non_arpeggiate: NonArpeggiate, row, &row.bottom, to: Some(&row.top);
-    octave_line: OctaveLine, row, &row.from, to: Some(&row.to), text: row.text.as_deref(), scope: Some(&row.staff);
+    octave_line: OctaveLine, row, &row.from, to: Some(&row.to), scope: Some(&row.staff);
     pedal: Pedal, row, &row.from, to: Some(&row.to);
-    pull_off: PullOff, row, &row.from, to: Some(&row.to), text: row.text.as_deref();
+    pull_off: PullOff, row, &row.from, to: Some(&row.to);
     slide: Slide, row, &row.from, to: Some(&row.to), text: row.text.as_deref();
     slur: Slur, row, &row.from, to: Some(&row.to);
     tie: Tie, row, &row.from, to: Some(&row.to);

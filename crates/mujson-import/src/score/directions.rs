@@ -51,7 +51,13 @@ impl<'a, 'i> DynamicClaims<'a, 'i> {
                 return Err(at(
                     earlier.node,
                     CONFLICTING_MUSICXML_DYNAMIC_STATES,
-                    "Different written dynamic states coincide",
+                    format!(
+                        "This staff has two different dynamics at the same time, {} here and {} \
+                         on line {}. Choose one",
+                        earlier.ink,
+                        claim.ink,
+                        xml::location(claim.node).0
+                    ),
                 ));
             }
         }
@@ -135,18 +141,108 @@ fn pedal_gap_endpoints(
                     at(
                         node,
                         INVALID_MUSICXML_PEDAL,
-                        "A graphical resume needs a preceding discontinue on its number",
+                        "This pedal line resumes without a matching break. Mark the break with \
+                         the same pedal number",
                     )
                 })?;
             omit.extend([stop, index]);
             out.notices.push(xml::notice(
                 node,
                 MUSICXML_PEDAL_LAYOUT_GAP_DROPPED,
-                "A break of the pedal line that is only printed is left out; the pedal is one span",
+                "The printed pedal line has a gap but the pedal stays down. Left out the gap",
             ));
         }
     }
     Ok(omit)
+}
+
+/// The endpoints of lines without extent. Such a line is written with its stop before its start,
+/// at one place, so the stop has no line to end and the start is never ended.
+fn empty_lines(
+    endpoints: &[Endpoint<'_, '_>],
+    join: impl Fn(Position) -> Position,
+    out: &mut Output,
+) -> BTreeSet<usize> {
+    let mut lanes = BTreeMap::<_, Vec<usize>>::new();
+    for (index, row) in endpoints.iter().enumerate() {
+        let name = row.node.tag_name().name();
+        let end = matches!(
+            row.node.attribute("type"),
+            Some("stop" | "discontinue" | "start" | "up" | "down" | "crescendo" | "diminuendo")
+        );
+        if end && !matches!(name, "pedal" | "wavy-line") {
+            let number = row.node.attribute("number").unwrap_or("1");
+            lanes.entry((name, number)).or_default().push(index);
+        }
+    }
+    let mut omit = BTreeSet::new();
+    for lane in lanes.into_values() {
+        let groups: Vec<_> = lane
+            .chunk_by(|&a, &b| join(endpoints[a].pos) == join(endpoints[b].pos))
+            .collect();
+        // First every stop without a line to end is taken as one of these; if the lane does not
+        // come out even, only the stops at a start that nothing later ends.
+        let found = empty_in_lane(endpoints, &groups, true)
+            .or_else(|| empty_in_lane(endpoints, &groups, false))
+            .unwrap_or_default();
+        for (stop, start) in found {
+            omit.extend([stop, start]);
+            out.notices.push(xml::notice(
+                endpoints[start].node,
+                SOURCE_REPAIRED,
+                "Left out a line that starts and ends at the same time",
+            ));
+        }
+    }
+    omit
+}
+
+/// The stops and starts of the lines without extent among those of one kind and number, grouped
+/// by place. With `even`, only if every stop then has its line and every line its stop.
+fn empty_in_lane(
+    endpoints: &[Endpoint<'_, '_>],
+    groups: &[&[usize]],
+    even: bool,
+) -> Option<Vec<(usize, usize)>> {
+    let is_stop = |index: usize| {
+        matches!(
+            endpoints[index].node.attribute("type"),
+            Some("stop" | "discontinue")
+        )
+    };
+    let mut found = Vec::new();
+    let mut open = 0_usize;
+    for (place, group) in groups.iter().enumerate() {
+        let (stops, starts): (Vec<usize>, Vec<usize>) =
+            group.iter().copied().partition(|&index| is_stop(index));
+        let surplus = stops.len().saturating_sub(open);
+        let later = || {
+            let rest = groups[place + 1..].iter().copied().flatten();
+            rest.take_while(|&&index| is_stop(index)).count()
+        };
+        let mut empty = if even && open == 0 {
+            surplus
+        } else {
+            surplus.min(starts.len().saturating_sub(later()))
+        };
+        if even && empty > starts.len() {
+            return None;
+        }
+        let one_staff = group
+            .iter()
+            .all(|&index| endpoints[index].staff == endpoints[group[0]].staff);
+        let alike = empty == starts.len()
+            || starts.iter().all(|&index| {
+                endpoints[index].label.is_none()
+                    && xml::same_element(endpoints[starts[0]].node, endpoints[index].node)
+            });
+        if !one_staff || !alike {
+            empty = 0;
+        }
+        open = open.saturating_sub(stops.len()) + starts.len() - empty;
+        found.extend(stops.into_iter().rev().zip(starts).take(empty));
+    }
+    (!even || open == 0).then_some(found)
 }
 
 type LineLane<'a> = (&'a str, &'a str, u16, Option<&'a str>);
@@ -318,7 +414,8 @@ impl<'a, 'i> Lines<'a, 'i> {
                     node,
                     UNSUPPORTED_MUSICXML_PEDAL,
                     format!(
-                        "Pedal glyph {glyph} requires a unique explicit pedal endpoint or change at the same cut"
+                        "The pedal sign {glyph} needs exactly one matching pedal start, stop or \
+                     change at the same time. Add the matching mark or delete the sign"
                     ),
                 ));
             }
@@ -327,7 +424,10 @@ impl<'a, 'i> Lines<'a, 'i> {
             let release = matches!(row.node.attribute("type"), Some("stop" | "discontinue"));
             (row.pos, !release, row.name.index, row.name.component)
         });
-        let gaps = pedal_gap_endpoints(&self.endpoints, out)?;
+        let mut omitted = pedal_gap_endpoints(&self.endpoints, out)?;
+        let lengths = std::mem::take(&mut out.lengths);
+        omitted.extend(empty_lines(&self.endpoints, |pos| join(pos, &lengths), out));
+        out.lengths = lengths;
         let mut pedal_releases = BTreeMap::<_, BTreeMap<_, usize>>::new();
         for row in self.endpoints.iter().filter(|row| {
             row.node.has_tag_name("pedal")
@@ -350,7 +450,7 @@ impl<'a, 'i> Lines<'a, 'i> {
         let mut completed = Vec::new();
         let mut releases = BTreeMap::<_, Xml<'_, '_>>::new();
         for (index, row) in self.endpoints.into_iter().enumerate() {
-            if gaps.contains(&index) {
+            if omitted.contains(&index) {
                 continue;
             }
             let node = row.node;
@@ -364,7 +464,7 @@ impl<'a, 'i> Lines<'a, 'i> {
             let failure = line_error(node);
             match node.attribute("type") {
                 Some("stop" | "discontinue") => {
-                    let release = (key, row.pos);
+                    let release = (key, join(row.pos, &out.lengths));
                     if let Some(alternatives) = other_stops.get_mut(&release) {
                         if let Some(start) = alternatives.pop_front() {
                             let same_written_stop =
@@ -379,7 +479,7 @@ impl<'a, 'i> Lines<'a, 'i> {
                                 out.notices.push(xml::notice(
                                     first,
                                     SOURCE_REPAIRED,
-                                    "Identical line stops close the compatible open starts at this cut",
+                                    "Used the repeated stop signs here to end the matching lines",
                                 ));
                             } else if same_written_stop.is_none() {
                                 releases.remove(&release);
@@ -396,7 +496,7 @@ impl<'a, 'i> Lines<'a, 'i> {
                             out.notices.push(xml::notice(
                                 node,
                                 SOURCE_REPAIRED,
-                                "Coalesced duplicate line stops at the same cut",
+                                "Kept one copy of the line ending here",
                             ));
                             continue;
                         }
@@ -425,28 +525,40 @@ impl<'a, 'i> Lines<'a, 'i> {
                         out.notices.push(xml::notice(
                             node,
                             MUSICXML_DIRECTION_LOSS,
-                            "Omitted a wavy-line stop without a written start",
+                            "Left out the end of a wavy line without a matching start",
                         ));
                     } else {
                         return Err(at(
                             node,
                             failure,
-                            "Line stop has no unambiguous active start",
+                            "This line ends here without a matching start. Check its number \
+                             and mark where it starts",
                         ));
                     }
                 }
                 Some("change") => {
-                    let (_, changes) = open
-                        .get_mut(&key)
-                        .ok_or_else(|| at(node, failure, "Change requires an active line"))?;
+                    let (_, changes) = open.get_mut(&key).ok_or_else(|| {
+                        at(
+                            node,
+                            failure,
+                            "The pedal changes here but no matching pedal is down. Mark where it \
+                             starts",
+                        )
+                    })?;
                     changes.push(row.pos);
                 }
                 Some("continue") => {}
                 Some(
                     "start" | "sostenuto" | "resume" | "up" | "down" | "crescendo" | "diminuendo",
                 ) => {
-                    if name == "pedal" && open.contains_key(&key) {
-                        let cut = join(row.pos, &out.lengths);
+                    let cut = join(row.pos, &out.lengths);
+                    let repeated = open.get(&key).is_some_and(|(earlier, changes)| {
+                        changes.is_empty()
+                            && row.authored.is_none()
+                            && join(earlier.pos, &out.lengths) == cut
+                            && xml::same_element(earlier.node, node)
+                    });
+                    if name == "pedal" && open.contains_key(&key) && !repeated {
                         let two_releases = pedal_releases
                             .get(&(key.1, key.2, key.3))
                             .and_then(|cuts| {
@@ -465,11 +577,14 @@ impl<'a, 'i> Lines<'a, 'i> {
                         return Err(at(
                             node,
                             code,
-                            "A second pedal press overlaps an active span on this staff",
+                            format!(
+                                "This pedal begins while the one from line {} has not ended",
+                                xml::location(open[&key].0.node).0
+                            ),
                         ));
                     }
                     if open.get(&key).is_some_and(|(earlier, _)| {
-                        earlier.pos == row.pos
+                        join(earlier.pos, &out.lengths) == cut
                             && earlier.node.attribute("type") == node.attribute("type")
                     }) {
                         if matches!(name, "bracket" | "dashes")
@@ -488,23 +603,34 @@ impl<'a, 'i> Lines<'a, 'i> {
                         out.notices.push(xml::notice(
                             node,
                             SOURCE_REPAIRED,
-                            "Coalesced duplicate line starts at the same cut",
+                            "Kept one copy of the line beginning here",
                         ));
                     } else if name == "wavy-line" && open.contains_key(&key) {
                         out.notices.push(xml::notice(
                             node,
                             MUSICXML_DIRECTION_LOSS,
-                            "Omitted an overlapping wavy-line start in this voice",
+                            "Left out the start of a wavy line that overlaps another in this \
+                             voice",
                         ));
-                    } else if open.insert(key, (row, Vec::new())).is_some() {
+                    } else if let Some((earlier, _)) = open.insert(key, (row, Vec::new())) {
                         return Err(at(
                             node,
                             failure,
-                            "Two line starts claim the same active endpoint",
+                            format!(
+                                "The line with this number at line {} is still open. Mark its end \
+                                 or use a different number here",
+                                xml::location(earlier.node).0
+                            ),
                         ));
                     }
                 }
-                _ => return Err(at(node, failure, "Unknown line endpoint type")),
+                _ => {
+                    return Err(at(
+                        node,
+                        failure,
+                        "This line has no recognized start, change or end. Check its type",
+                    ))
+                }
             }
         }
         for (_, (row, _)) in open {
@@ -515,13 +641,20 @@ impl<'a, 'i> Lines<'a, 'i> {
                 return Err(at(
                     row.node,
                     line_error(row.node),
-                    "Line start remains unclosed at end of Part",
+                    format!(
+                        "This {} has no end. Add an end sign",
+                        match row.node.tag_name().name() {
+                            "wedge" => "crescendo or diminuendo",
+                            "pedal" => "pedal line",
+                            _ => "octave line",
+                        }
+                    ),
                 ));
             }
             out.notices.push(xml::notice(
                 row.node,
                 SOURCE_REPAIRED,
-                "Omitted an unmatched direction line",
+                "Left out this line because it has no end",
             ));
         }
         let mut octave_starts: Vec<_> = completed
@@ -542,13 +675,13 @@ impl<'a, 'i> Lines<'a, 'i> {
                     return Err(at(
                         stop.node,
                         INVALID_PEDAL_SPAN,
-                        "Pedal must end after it starts",
+                        "Place the pedal release after the pedal starts",
                     ));
                 }
                 out.notices.push(xml::notice(
                     stop.node,
                     SOURCE_REPAIRED,
-                    "Omitted a line with coincident endpoints",
+                    "Left out a line that starts and ends at the same time",
                 ));
                 continue;
             }
@@ -575,13 +708,13 @@ impl<'a, 'i> Lines<'a, 'i> {
                     *value != "solid" || matches!(name, "bracket" | "dashes" | "wavy-line")
                 })
                 .map(|line| {
-                    line.parse().map_err(|()| {
-                        at(
-                            node,
-                            INVALID_APPEARANCE_PROPERTIES,
-                            "Value is outside the permitted vocabulary",
-                        )
-                    })
+                    xml::vocabulary(
+                        node,
+                        "line type",
+                        line,
+                        INVALID_APPEARANCE_PROPERTIES,
+                        line.parse(),
+                    )
                 })
                 .transpose()?;
             let font = start
@@ -609,7 +742,7 @@ impl<'a, 'i> Lines<'a, 'i> {
                         return Err(at(
                             node,
                             UNSUPPORTED_MUSICXML_PEDAL,
-                            "Pedal has no visible sign or bracket",
+                            "Print a pedal sign or a bracket here",
                         ));
                     }
                 };
@@ -626,7 +759,8 @@ impl<'a, 'i> Lines<'a, 'i> {
                     out.notices.push(xml::notice(
                         stop.node,
                         MUSICXML_PEDAL_SIGN_LOSS,
-                        "A labelled pedal span cannot print just an end hook",
+                        "MuJSON cannot print just an end hook on a pedal line with text. Remove \
+                         the text or change the end of the line",
                     ));
                 }
                 let release_prints = stop.node.attribute("type") != Some("discontinue")
@@ -782,7 +916,8 @@ impl<'a, 'i> Lines<'a, 'i> {
                             return Err(at(
                                 node,
                                 UNSUPPORTED_MUSICXML_OCTAVE_LINE,
-                                "Unsupported octave shift",
+                                "MuJSON cannot print this octave shift. Check the direction and \
+                                 the number of octaves",
                             ));
                         }
                     };
@@ -796,7 +931,6 @@ impl<'a, 'i> Lines<'a, 'i> {
                             sign: sign.into(),
                             staff: staff(part, start.staff, names),
                             after_graces: start.after_graces.then_some(true),
-                            text: start.label,
                         },
                         |row| row.id.as_deref(),
                         node,
@@ -825,7 +959,7 @@ impl<'a, 'i> Lines<'a, 'i> {
                             out.notices.push(xml::notice(
                                 owner,
                                 SOURCE_REPAIRED,
-                                "Retained the printed line at the hidden note's written cut",
+                                "Kept the printed line where the hidden note begins",
                             ));
                         }
                     }
@@ -854,17 +988,17 @@ impl<'a, 'i> Lines<'a, 'i> {
                             end,
                             color: None,
                             size: None,
-                            line_end: Some(style.parse().map_err(|()| {
-                                at(
-                                    if end == SpanEndpoint::Start {
-                                        node
-                                    } else {
-                                        stop.node
-                                    },
-                                    INVALID_APPEARANCE_PROPERTIES,
-                                    "Value is outside the permitted vocabulary",
-                                )
-                            })?),
+                            line_end: Some(xml::vocabulary(
+                                if end == SpanEndpoint::Start {
+                                    node
+                                } else {
+                                    stop.node
+                                },
+                                "line end",
+                                style,
+                                INVALID_APPEARANCE_PROPERTIES,
+                                style.parse(),
+                            )?),
                         },
                     );
                 }
@@ -976,13 +1110,12 @@ fn direction_style(
     infer_side: bool,
 ) -> Result<Option<DirectionStyle>> {
     let placement = placement(node).or_else(|| infer_side.then(|| source_side(node)).flatten());
-    let color = node.attribute("color").map(str::to_owned);
-    let alignment = node
-        .attribute("halign")
-        .or_else(|| node.attribute("justify"))
+    let color = xml::formatted(node, "color").map(str::to_owned);
+    let alignment = xml::formatted(node, "halign")
+        .or_else(|| xml::formatted(node, "justify"))
         .map(str::to_owned);
-    let enclosure = node
-        .attribute("enclosure")
+    let enclosure = xml::formatted(node, "enclosure")
+        .or_else(|| node.has_tag_name("rehearsal").then_some("square"))
         .filter(|value| *value != "none")
         .map(str::to_owned);
     let language = node
@@ -1022,6 +1155,28 @@ fn direction_style(
 }
 
 const COORDINATES: [&str; 4] = ["default-x", "default-y", "relative-x", "relative-y"];
+
+/// The sign that a word in a figure of figured bass stands for. Strokes through the number are
+/// characters that combine with it.
+fn figure_sign(raw: &str, over_number: bool) -> String {
+    match raw {
+        "sharp" => "♯",
+        "flat" => "♭",
+        "natural" => "♮",
+        "double-sharp" => "𝄪",
+        "sharp-sharp" => "♯♯",
+        "flat-flat" | "double-flat" => "𝄫",
+        "plus" | "cross" => "+",
+        "slash" if over_number => "\u{338}",
+        "slash" => "/",
+        "back-slash" | "backslash" if over_number => "\u{20e5}",
+        "back-slash" | "backslash" => "\\",
+        "vertical" if over_number => "\u{20d2}",
+        "vertical" => "|",
+        other => other,
+    }
+    .into()
+}
 
 fn word_groups<'a, 'i>(words: &[Xml<'a, 'i>]) -> Vec<Vec<Xml<'a, 'i>>> {
     let absolute =
@@ -1097,7 +1252,9 @@ fn inscription_text(
                 at(
                     run,
                     UNKNOWN_PRINTED_GLYPH,
-                    format!("Unknown SMuFL glyph {name:?}"),
+                    format!(
+                        "MuJSON does not recognize the music symbol {name:?}. Check its SMuFL name"
+                    ),
                 )
             })?;
             text.push_text(open, Emphasis::Plain);
@@ -1185,40 +1342,46 @@ fn inscription_style(
             .then_some(value)
     };
     let color = common("color").map(str::to_owned);
-    let alignment = common("halign").map(str::to_owned);
+    let alignment = common("halign")
+        .or_else(|| common("justify"))
+        .map(str::to_owned);
+    let enclosure = common("enclosure")
+        .filter(|shape| *shape != "none")
+        .map(str::to_owned);
     for &run in runs {
         let partial_style = (run.has_attribute("font-size") && inscription_size(runs).is_none())
-            || ["color", "halign", "font-family"]
+            || ["color", "halign", "justify", "font-family", "enclosure"]
                 .iter()
                 .any(|&attr| run.has_attribute(attr) && common(attr).is_none());
         if partial_style
-            || ["enclosure", "letter-spacing", "line-height", "rotation"]
+            || ["letter-spacing", "line-height", "rotation"]
                 .iter()
                 .any(|&attr| run.has_attribute(attr))
         {
             notices.push(xml::notice(
                 run,
                 MUSICXML_PRINTED_RUN_STYLE_LOSS,
-                "The inscription cannot retain this run's separate style",
+                "MuJSON uses one style for this text. Left out the separate style of these words",
             ));
         }
     }
-    Ok(
-        (font.is_some() || placement.is_some() || color.is_some() || alignment.is_some()).then(
-            || DirectionStyle {
-                font,
-                placement,
-                of: of(),
-                order: None,
-                alignment,
-                bracketed: None,
-                enclosure: None,
-                language: None,
-                color,
-                size: None,
-            },
-        ),
-    )
+    Ok((font.is_some()
+        || placement.is_some()
+        || color.is_some()
+        || alignment.is_some()
+        || enclosure.is_some())
+    .then(|| DirectionStyle {
+        font,
+        placement,
+        of: of(),
+        order: None,
+        alignment,
+        bracketed: None,
+        enclosure,
+        language: None,
+        color,
+        size: None,
+    }))
 }
 
 fn beat_inscription(beat: &str) -> String {
@@ -1260,6 +1423,44 @@ fn valid_unmeasured_rate(raw: &str) -> bool {
     } else {
         positive(raw).is_some()
     }
+}
+
+/// Spell out a beat inferred from playback so a player need not know the file notation.
+fn beat_name(unit: &str) -> String {
+    let sign = unit.trim_end_matches('.');
+    let dots = match unit.len() - sign.len() {
+        0 => "",
+        1 => "dotted ",
+        _ => "double-dotted ",
+    };
+    let value = match sign {
+        "breve" => "breve",
+        "1" => "whole note",
+        "2" => "half note",
+        "4" => "quarter note",
+        "8" if dots.is_empty() => return "an eighth note".to_owned(),
+        "8" => "eighth note",
+        "16" => "sixteenth note",
+        "32" => "thirty-second note",
+        "64" => "sixty-fourth note",
+        _ => return unit.to_owned(),
+    };
+    format!("a {dots}{value}")
+}
+
+/// The beat, with its dots, for which a metronome mark says the tempo of its sound element.
+fn beat_of_tempo(metronome: Xml<'_, '_>, sound: Option<Xml<'_, '_>>) -> Option<String> {
+    let code = INVALID_MUSICXML_DIRECTION;
+    let sound = sound?;
+    let quarters = xml::decimal_value(sound, sound.attribute("tempo")?, code).ok()?;
+    let rate = xml::decimal(child(metronome, "per-minute")?, code).ok()?;
+    let beat = quarters.checked_div(rate).ok()?;
+    let mut units = ["breve", "1", "2", "4", "8", "16", "32", "64"]
+        .into_iter()
+        .flat_map(|unit| (0..=2).map(move |dots| (unit, dots)));
+    let (unit, dots) = units
+        .find(|&(unit, dots)| mujson_core::written_value_duration(unit, dots) == Some(beat))?;
+    Some(format!("{unit}{}", ".".repeat(usize::from(dots))))
 }
 
 impl<'a, 'i> PartReader<'a, 'i, '_> {
@@ -1338,8 +1539,12 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 let staff_scope = split && voice.is_none();
                 for claim in rows {
                     if staff_scope {
-                        out.notices.push(xml::notice(claim.node, STAFF_DYNAMIC_SCOPE_PROVEN,
-                            "Staff scope inferred from different simultaneous sign sets on different staves"));
+                        out.notices.push(xml::notice(
+                            claim.node,
+                            STAFF_DYNAMIC_SCOPE_PROVEN,
+                            "The staves have different dynamics at the same time. Applied each \
+                             one to its own staff",
+                        ));
                     }
                     match claim.target {
                         DynamicTarget::Wedge(index) => {
@@ -1422,6 +1627,14 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         for row in notation::notations(node)
             .filter(|row| row.has_tag_name("dynamics") && !xml::hidden(*row))
         {
+            if elements(row).next().is_none() {
+                out.notices.push(xml::notice(
+                    row,
+                    MUSICXML_HIDDEN_DYNAMIC_TEXT_OMITTED,
+                    "Left out an empty dynamic marking",
+                ));
+                continue;
+            }
             let (value, text) = dynamics::read(row, &mut out.notices)?;
             let Some(value) = value else { continue };
             self.direction_ordinal += 1;
@@ -1474,7 +1687,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         Ok(())
     }
 
-    fn offset(&self, node: Xml<'_, '_>, pos: Position) -> Result<Position> {
+    fn offset(&self, node: Xml<'_, '_>, pos: Position, out: &mut Output) -> Result<Position> {
         let Some(offset) = child(node, "offset") else {
             return Ok(pos);
         };
@@ -1483,12 +1696,22 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         let offset = ticks
             .checked_div(divisions)
             .map_err(|error| at(offset, INVALID_DIRECTION_POSITION, error))?;
+        let (conversion, certain) = self.meters.conversion(self.part_index, pos.bar);
+        if !certain && offset != Rational::ZERO {
+            out.notices.push(xml::notice(
+                node,
+                COMMON_TIME_SIGNATURE_CHOSEN,
+                "The parts have different time signatures and the offset could be read in either \
+                 of two ways. Used the time signature of this measure",
+            ));
+        }
+        let offset = xml::mul(node, offset, conversion)?;
         let at_pos = xml::add(node, pos.at, offset)?;
         if at_pos < Rational::ZERO {
             return Err(at(
                 node,
                 INVALID_DIRECTION_POSITION,
-                "Direction precedes its measure",
+                "This direction falls before the start of the measure. Check its offset",
             ));
         }
         Ok(Position { at: at_pos, ..pos })
@@ -1500,23 +1723,26 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         pos: Position,
         out: &mut Output,
     ) -> Result<()> {
-        let pos = self.offset(node, pos)?;
+        let pos = self.offset(node, pos, out)?;
         let staff_number = context::staff_number(node, value(node, "staff"))?;
         if staff_number > self.staves {
             return Err(at(
                 node,
                 INVALID_MUSICXML_STAFF,
-                "Direction staff exceeds the declared staff count",
+                "This direction names a staff that this part does not have. Check the staff \
+                 number",
             ));
         }
         let mut source = Vec::new();
+        let mut blank = false;
         for group in children(node, "direction-type") {
             let mut rows = elements(group).peekable();
             if rows.peek().is_none() {
-                return Err(at(
+                blank = true;
+                out.notices.push(xml::notice(
                     group,
-                    INVALID_MUSICXML_DIRECTION,
-                    "Direction-type requires content",
+                    MUSICXML_PRINTED_BLANK_RUN,
+                    "Left out an empty direction because it has no sign to print",
                 ));
             }
             source.extend(rows);
@@ -1529,6 +1755,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             let blank = match row.tag_name().name() {
                 "words" => xml::blank_run(row, true),
                 "rehearsal" | "other-direction" => xml::blank_run(row, false),
+                "dynamics" => elements(row).next().is_none(),
                 _ => false,
             };
             if xml::hidden(row) || blank {
@@ -1538,10 +1765,15 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     "dynamics" => MUSICXML_HIDDEN_DYNAMIC_TEXT_OMITTED,
                     _ => MUSICXML_PRINTED_BLANK_RUN,
                 };
+                out.notices
+                    .push(xml::notice(row, code, "Left out an unprinted direction"));
+                continue;
+            }
+            if row.has_tag_name("octave-shift") && self.tablatures.has(staff_number) {
                 out.notices.push(xml::notice(
                     row,
-                    code,
-                    "Omitted an unprinted direction element",
+                    MUSICXML_TABLATURE_LOSS,
+                    "A tablature has no octave lines; this one was left out",
                 ));
                 continue;
             }
@@ -1595,10 +1827,14 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             return Ok(());
         }
         if source.is_empty() {
+            if blank {
+                return Ok(());
+            }
             return Err(at(
                 node,
                 INVALID_MUSICXML_DIRECTION,
-                "Direction requires direction-type or an explicit route rule",
+                "This direction has no sign to print and gives no repeat or jump. Add the missing \
+                 sign or playback instruction",
             ));
         }
         let joined_metronome = others
@@ -1704,7 +1940,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 out.notices.push(xml::notice(
                     runs[0],
                     MUSICXML_PRINTED_WORDS_MERGED,
-                    "Merged adjacent printed word runs into one inscription",
+                    "Joined adjacent words into one line of text",
                 ));
             } else if runs[0].parent().is_some_and(|group| {
                 let mut words = words.iter().filter(|row| row.parent() == Some(group));
@@ -1716,7 +1952,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 out.notices.push(xml::notice(
                     runs[0],
                     MUSICXML_PRINTED_RUN_POSITION_LOSS,
-                    "Kept independently positioned words separate",
+                    "The file places these words separately. Kept them as separate directions",
                 ));
             }
             let text = inscription_text(runs, None)?;
@@ -1724,7 +1960,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 out.notices.push(xml::notice(
                     runs[0],
                     MUSICXML_PRINTED_BLANK_RUN,
-                    "Blank words have no printed text",
+                    "These words contain only spaces. Left them out",
                 ));
                 continue;
             }
@@ -1888,10 +2124,27 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 "metronome" => {
                     let beats: Vec<_> = children(row, "beat-unit")
                         .map(|beat| {
-                            beat.text()
-                                .and_then(rhythm::written_type)
-                                .map(str::to_owned)
-                                .ok_or_else(|| at(beat, DIRECTION, "Invalid metronome beat-unit"))
+                            match beat.text().map(str::trim).filter(|raw| !raw.is_empty()) {
+                                Some(raw) => rhythm::written_type(raw).map(str::to_owned),
+                                None => beat_of_tempo(row, sound).inspect(|unit| {
+                                    out.notices.push(xml::notice(
+                                        beat,
+                                        SOURCE_REPAIRED,
+                                        format!(
+                                            "The metronome beat is blank. Used {} to match \
+                                             the playback tempo",
+                                            beat_name(unit)
+                                        ),
+                                    ));
+                                }),
+                            }
+                            .ok_or_else(|| {
+                                at(
+                                    beat,
+                                    DIRECTION,
+                                    "Give the metronome mark a recognized note value for the beat",
+                                )
+                            })
                         })
                         .collect::<Result<_>>()?;
                     let mut beats = beats;
@@ -1920,7 +2173,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             out.notices.push(xml::notice(
                                 rate,
                                 NONCANONICAL_MUSICXML_METRONOME_RATE,
-                                "Metronome rate uses its canonical spelling",
+                                "Wrote the metronome number in standard form",
                             ));
                         }
                         spelling.parse().ok()
@@ -1929,7 +2182,12 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                         || beat_units.next().is_some()
                         || rate.is_some() == equals.is_some()
                     {
-                        return Err(at(row, DIRECTION, "Unsupported metronome relationship"));
+                        return Err(at(
+                            row,
+                            DIRECTION,
+                            "Use one beat value with a tempo or two beat values without a tempo \
+                             for this metronome mark",
+                        ));
                     }
                     if let Some(rate) = rate.filter(|_| bpm.is_none()) {
                         let raw = rate.text().unwrap_or("").trim();
@@ -1938,14 +2196,14 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                             out.notices.push(xml::notice(
                                 rate,
                                 MUSICXML_METRONOME_EMPTY_RATE,
-                                "An empty per-minute retains its written beat and supplies no rate",
+                                "The metronome number is blank. Kept the beat without a tempo",
                             ));
                         } else {
                             if !valid_unmeasured_rate(raw) {
                                 return Err(at(
                                     rate,
                                     INVALID_SCORE_TEMPO_POINT,
-                                    "Expected a positive tempo or a printed tempo range",
+                                    "Give a tempo greater than zero or print a range of tempos",
                                 ));
                             }
                             text.push_str(" = ");
@@ -2017,7 +2275,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     out.notices.push(xml::notice(
                         row,
                         MUSICXML_DIRECTION_LOSS,
-                        "Unsupported printed direction",
+                        "Left out this direction because MuJSON cannot print it",
                     ));
                     continue;
                 }
@@ -2025,7 +2283,11 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                     return Err(at(
                         row,
                         UNSUPPORTED_MUSICXML_DIRECTION,
-                        format!("Unsupported direction {}", row.tag_name().name()),
+                        format!(
+                            "MuJSON cannot print this {} direction. Write it as words or remove \
+                             it",
+                            row.tag_name().name()
+                        ),
                     ));
                 }
             }
@@ -2056,7 +2318,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
             out.notices.push(xml::notice(
                 node,
                 SOURCE_REPAIRED,
-                "Removed an empty figured bass",
+                "Left out an empty figured bass",
             ));
             return Ok(());
         }
@@ -2064,7 +2326,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         if xml::hidden(node) {
             return Ok(());
         }
-        let pos = self.offset(node, pos)?;
+        let pos = self.offset(node, pos, out)?;
         let staff = staff(
             &self.id,
             context::staff_number(node, value(node, "staff"))?,
@@ -2090,9 +2352,10 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
         if node.has_tag_name("figured-bass") {
             let figures = children(node, "figure")
                 .map(|figure| Figure {
-                    prefix: value(figure, "prefix").map(str::to_owned),
+                    prefix: value(figure, "prefix").map(|raw| figure_sign(raw, false)),
                     number: value(figure, "figure-number").map(str::to_owned),
-                    suffix: value(figure, "suffix").map(str::to_owned),
+                    suffix: value(figure, "suffix")
+                        .map(|raw| figure_sign(raw, child(figure, "figure-number").is_some())),
                     extend: child(figure, "extend")
                         .and_then(|node| node.attribute("type"))
                         .map(str::to_owned),
@@ -2205,7 +2468,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 return Err(at(
                     other,
                     UNSUPPORTED_MUSICXML_INTERCHANGEABLE,
-                    "Only a numeric signature with a numeric interchangeable signature in parentheses is supported",
+                    "Write both time signatures in numbers and put the alternative in parentheses",
                 ));
             }
             let meter = context::meter(other)?;
@@ -2229,7 +2492,16 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 Some("note") => TimeFormName::Note,
                 Some("dotted-note") => TimeFormName::DottedNote,
                 Some("none") => TimeFormName::None,
-                _ => return Err(at(node, INVALID_MUSICXML_METER, "Unknown time symbol")),
+                _ => {
+                    return Err(at(
+                        node,
+                        INVALID_MUSICXML_METER,
+                        format!(
+                            "MuJSON has no time signature symbol {:?}",
+                            symbol.unwrap_or_default()
+                        ),
+                    ))
+                }
             })
         };
         let of = out.measures[bar]
@@ -2243,6 +2515,7 @@ impl<'a, 'i> PartReader<'a, 'i, '_> {
                 of,
                 scope: Some(self.id.clone()),
                 form: Some(form),
+                grouping: None,
                 alignment: None,
                 language: None,
                 color: None,

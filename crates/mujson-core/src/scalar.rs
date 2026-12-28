@@ -4,7 +4,6 @@ use crate::decode::{Context, Result};
 use crate::names::{self, target, Owner, RecordKind::*, Target};
 use crate::path::{Path, Place};
 use crate::printed_text::{self, PrintedText};
-use crate::similar::Search;
 use crate::{message, text, Fault};
 use serde_json::{Number, Value};
 use std::fmt;
@@ -13,10 +12,11 @@ use std::str::FromStr;
 pub(crate) const MEASURE: Target = target(&[Measure], INVALID_ANCHOR_POSITION);
 pub(crate) const NOTE: Target = target(&[Note, GraceNote], INVALID_ANCHOR_EVENT);
 pub(crate) const STAFF: Target = target(&[Staff, OssiaStaff], INVALID_STAFF_REFERENCE);
+pub(crate) const INSTRUMENT: Target = target(&[Instrument], INVALID_INSTRUMENT);
 pub(crate) const PART: Target = target(&[Part], INVALID_CONTEXT);
 pub(crate) const SCOPE: Target = target(&[Part, Staff, OssiaStaff, Voice], INVALID_SCOPE);
 pub(crate) const STAFF_SCOPE: Target = target(&[Part, Staff, OssiaStaff], INVALID_SCOPE);
-pub(crate) const PART_SCOPE: Target = target(&[Part], INVALID_SCOPE);
+pub(crate) const TIME_SCOPE: Target = target(&[Part, Staff], INVALID_SCOPE);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Rule {
@@ -39,10 +39,17 @@ pub(crate) enum Rule {
     /// The entries of a list of names differ.
     Distinct(&'static str),
     Key,
-    Pitch(PitchKind),
+    /// A pitch, `rest` or the name of an instrument. A rest is refused where none may stand.
+    Note,
+    /// A spelled concert pitch.
+    PitchName,
+    /// The name of an instrument, which must not read as another value of `note`.
+    InstrumentId,
     MetronomeValue,
     Tuplet,
     Meter,
+    /// Beat groups in the syntax of a time signature (presentation, Section 7).
+    BeatGroups,
     Transpose,
     Bpm,
     Harmony,
@@ -69,13 +76,6 @@ pub(crate) enum Auto {
     Forbid,
     Allow,
     Omit,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum PitchKind {
-    Note,
-    Pitched,
-    Natural,
 }
 
 impl Rule {
@@ -258,17 +258,8 @@ impl Rule {
                 }
                 return Ok(false);
             }
-            Ref(target) | SamePart(target) => {
-                let owner = if matches!(self, SamePart(_)) {
-                    path.part()
-                        .or(ctx.part)
-                        .map(Owner::Part)
-                        .unwrap_or_default()
-                } else {
-                    Owner::Any
-                };
-                ctx.reference(string, path, target, owner);
-            }
+            Ref(target) => ctx.reference(string, path, target, Owner::Any),
+            SamePart(target) => ctx.reference_in_part(string, path, target),
             RefList(target) => {
                 for (i, name) in value.as_array().expect("reference list").iter().enumerate() {
                     ctx.reference(
@@ -312,11 +303,36 @@ impl Rule {
                     steps |= 1 << step;
                 }
             }
-            Pitch(kind) => {
-                canonical = Some(
-                    pitch(string, kind)
-                        .ok_or_else(|| error(INVALID_PITCH_SPELLING, wrong_pitch(string, kind)))?,
+            Note => match NoteKind::of(string) {
+                NoteKind::Rest => {}
+                NoteKind::Unpitched => ctx.reference_in_part(string, path, INSTRUMENT),
+                NoteKind::Pitched => return PitchName.apply(value, path, ctx),
+            },
+            PitchName => {
+                let pitch = Pitch::parse(string).filter(|pitch| pitch.valid_written());
+                canonical = Some(pitch.map(Pitch::spelling).ok_or_else(|| {
+                    let message = if NoteKind::of(string) == NoteKind::Pitched {
+                        format!(
+                            "The pitch {} is out of range. Pitches go from \"C-1\" to \"G9\".",
+                            written()
+                        )
+                    } else {
+                        format!("{} is not a pitch. Write one such as \"E4\".", written())
+                    };
+                    error(INVALID_PITCH_SPELLING, message)
+                })?);
+            }
+            InstrumentId => {
+                let what = match NoteKind::of(string) {
+                    NoteKind::Rest => "a rest",
+                    NoteKind::Pitched => "a pitch",
+                    NoteKind::Unpitched => return Ok(false),
+                };
+                let message = format!(
+                    "{} cannot be the name of an instrument: as a note it is {what}.",
+                    written()
                 );
+                return Err(error(INVALID_ID, message));
             }
             MetronomeValue => {
                 let name = string.trim_end_matches('.');
@@ -360,6 +376,19 @@ impl Rule {
                         .map_err(|code| error(code, wrong_meter(string, code)))?
                         .to_string(),
                 );
+            }
+            BeatGroups => {
+                let groups = self::Meter::parse(string).ok();
+                let groups = groups.filter(|groups| !groups.terms.is_empty());
+                let groups = groups.ok_or_else(|| {
+                    let message = format!(
+                        "{} is not a list of beat groups. Write up to 16 groups and their unit as \
+                         in a time signature, such as \"3+3+2/8\".",
+                        written()
+                    );
+                    error(INVALID_METER_GROUPING, message)
+                })?;
+                canonical = Some(groups.to_string());
             }
             Transpose => {
                 canonical = Some(transpose(string).ok_or_else(|| {
@@ -667,32 +696,6 @@ fn wrong_count(path: &Path, length: usize, low: usize, high: usize) -> String {
         format!("{low} to {high}")
     };
     format!("{field} has {found}. It must have {expected}.")
-}
-
-fn wrong_pitch(written: &str, kind: PitchKind) -> String {
-    let shown = message::quote(written);
-    match Pitch::parse(written) {
-        None => {
-            let form = "Write a step, its accidental and its octave, such as \"C4\" or \"F#3\"";
-            let words = matches!(kind, PitchKind::Note).then_some(NoteKind::WORDS);
-            let words = words.into_iter().flatten();
-            let hint = Search::default().nearest(written, words.clone());
-            let hint = hint.map_or_else(String::new, message::hint);
-            let words = message::join(words.map(message::quote), "or");
-            let words = if words.is_empty() {
-                words
-            } else {
-                format!("; or {words}")
-            };
-            format!("{shown} is not a pitch. {form}{words}.{hint}")
-        }
-        Some(pitch) if !pitch.valid_written() => {
-            format!("The pitch {shown} is out of range. Pitches go from \"C-1\" to \"G9\".")
-        }
-        Some(_) => {
-            format!("The pitch {shown} has an accidental. Only a pitch without one can stand here.")
-        }
-    }
 }
 
 fn wrong_meter(written: &str, code: &'static str) -> String {
@@ -1038,20 +1041,24 @@ pub enum NoteKind {
     Pitched,
     /// `"rest"`.
     Rest,
-    /// An unpitched instrument such as `"snare_drum"`.
+    /// The name of an unpitched instrument.
     Unpitched,
 }
 
 impl NoteKind {
-    /// The values of `note` that are no pitches.
-    pub(crate) const WORDS: [&'static str; 2] = ["rest", "snare_drum"];
-
-    /// Classify the value of a `note` field.
+    /// Classify the value of a `note` field. What has the form of a pitch is one, also out of range.
     pub fn of(note: &str) -> Self {
+        let is_pitch = || {
+            let split = note.find(|c: char| c.is_ascii_digit() || c == '-')?;
+            let (class, octave) = note.split_at(split);
+            pitch_class(class)?;
+            let digits = octave.strip_prefix('-').unwrap_or(octave);
+            Some(!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()))
+        };
         match note {
             "rest" => Self::Rest,
-            "snare_drum" => Self::Unpitched,
-            _ => Self::Pitched,
+            _ if is_pitch() == Some(true) => Self::Pitched,
+            _ => Self::Unpitched,
         }
     }
 
@@ -1059,9 +1066,8 @@ impl NoteKind {
         use crate::RecordKind;
         match self {
             Self::Rest => RecordKind::Rest,
-            Self::Unpitched => RecordKind::Unpitched,
-            Self::Pitched if grace => RecordKind::GraceNote,
-            Self::Pitched => RecordKind::Note,
+            _ if grace => RecordKind::GraceNote,
+            _ => RecordKind::Note,
         }
     }
 }
@@ -1109,6 +1115,14 @@ impl Pitch {
             .checked_mul(7)?
             .checked_add(step as i16)?;
         Some(Self { diatonic, alter })
+    }
+
+    /// The natural pitch at a position of a staff whose lowest line is E4 (core, Section 7.2).
+    pub fn at_position(position: i8) -> Self {
+        Self {
+            diatonic: 30 + i16::from(position),
+            alter: 0,
+        }
     }
 
     /// Diatonic steps from C0 (C0 is 0, D0 is 1, C1 is 7).
@@ -1177,15 +1191,6 @@ pub fn representative_head(pitches: impl IntoIterator<Item = Option<Pitch>>) -> 
         .map(|(i, _)| i)
 }
 
-fn pitch(name: &str, kind: PitchKind) -> Option<String> {
-    if matches!(kind, PitchKind::Note) && NoteKind::of(name) != NoteKind::Pitched {
-        return Some(name.into());
-    }
-    let pitch = Pitch::parse(name)?;
-    (pitch.valid_written() && (!matches!(kind, PitchKind::Natural) || pitch.alter == 0))
-        .then(|| pitch.spelling())
-}
-
 /// A parsed time signature (`time` of a measure), such as `"6/8"`, `"3+2/8"` or
 /// `"senza_misura"`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1201,6 +1206,12 @@ pub struct MeterTerm {
 }
 
 impl MeterTerm {
+    pub(crate) fn lengths(&self) -> impl Iterator<Item = Rational> + '_ {
+        self.numerators.iter().map(|&beats| {
+            Rational::new(4 * i64::from(beats), self.denominator.into()).expect("bounded meter")
+        })
+    }
+
     /// The beat counts, for example `[3, 2]` for `3+2/8`.
     pub fn numerators(&self) -> &[u16] {
         &self.numerators
@@ -1235,6 +1246,14 @@ impl Meter {
             })
             .sum();
         Some(Rational::new(4 * beats, finest.into()).expect("bounded meter"))
+    }
+
+    /// Each beat group's duration and whether it uses the quarter grid for shorter notes.
+    pub(crate) fn beat_groups(&self) -> impl Iterator<Item = (Rational, bool)> + '_ {
+        self.terms.iter().flat_map(|term| {
+            let quarter_grid = term.denominator <= 4;
+            term.lengths().map(move |length| (length, quarter_grid))
+        })
     }
 
     /// Parse a time signature as written in the file.

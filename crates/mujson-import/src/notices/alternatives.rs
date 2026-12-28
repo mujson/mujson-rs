@@ -199,7 +199,7 @@ pub(super) fn review(
                         out.push(notice(
                             words,
                             MUSICXML_PASS_TEXT_REVIEW,
-                            "Printed text names a pass whose scope needs review",
+                            "Check which measures the printed pass number applies to",
                         ));
                     }
                 }
@@ -237,7 +237,8 @@ pub(super) fn review(
             out.push(notice(
                 row.source,
                 code,
-                "Printed evidence suggests a score alternative or verse variant",
+                "These signs may indicate an alternative passage or a change on another pass. \
+                 Kept the music as written for review",
             ));
         }
         previous = Some((part, staff, bar, row.evidence, row.variant));
@@ -254,7 +255,7 @@ pub(super) fn review(
                 out.push(notice(
                     label,
                     MUSICXML_OSSIA_CANDIDATE,
-                    "The Part label names a written alternative",
+                    "This part name may indicate an alternative passage. Kept the name as written",
                 ));
             }
         }

@@ -29,14 +29,19 @@ impl<'a, 'i> BeamMarks<'a, 'i> {
                 .parse::<usize>()
                 .ok()
                 .filter(|&level| (1..=8).contains(&level))
-                .ok_or_else(|| at(row, INVALID, "Beam number must be 1–8"))?;
+                .ok_or_else(|| at(row, INVALID, "Give this beam a number from 1 to 8"))?;
             let mark = match row.text().map(str::trim) {
                 Some("begin") => Mark::Start,
                 Some("continue") => Mark::Join,
                 Some("end") => Mark::End,
                 Some("forward hook") => Mark::HookRight,
                 Some("backward hook") => Mark::HookLeft,
-                _ => return Err(at(row, INVALID, "Invalid source beam value")),
+                _ => return Err(at(
+                    row,
+                    INVALID,
+                    "Check the beam marking on this note. Say where the beam begins, continues or \
+                 ends, or mark a hook",
+                )),
             };
             read_fan(row, out)?;
             if let Some(earlier) = levels[beam - 1].replace(mark) {
@@ -44,7 +49,7 @@ impl<'a, 'i> BeamMarks<'a, 'i> {
                     return Err(at(
                         row,
                         INVALID,
-                        "Conflicting or indeterminate duplicate beam levels",
+                        "This note has two beams with the same number and their levels are unclear",
                     ));
                 }
             }
@@ -62,7 +67,7 @@ impl<'a, 'i> BeamMarks<'a, 'i> {
                     at(
                         source,
                         INVALID,
-                        "Duplicate levels do not determine exactly one missing beam level",
+                        "This beam number is repeated and it is unclear which level is missing",
                     )
                 })?;
             let neighbor = |other: Xml<'a, 'i>| {
@@ -95,12 +100,16 @@ impl<'a, 'i> BeamMarks<'a, 'i> {
                 return Err(at(
                     source,
                     INVALID,
-                    "Neighbors do not prove the missing beam level",
+                    "The notes on either side do not tell which beam is missing",
                 ));
             }
             *level = Some(mark);
-            out.notices.push(xml::notice(source, SOURCE_REPAIRED,
-                "beam-duplicate-level-fills-missing: identical duplicate and neighboring declarations prove the sole missing level"));
+            out.notices.push(xml::notice(
+                source,
+                SOURCE_REPAIRED,
+                "One beam number occurs twice. Used the second copy for the missing level \
+                 indicated by the adjacent notes",
+            ));
         }
         Ok(Self { levels, element })
     }
@@ -112,7 +121,8 @@ impl<'a, 'i> BeamMarks<'a, 'i> {
                     return Err(at(
                         other.element.expect("beam mark"),
                         INVALID,
-                        "Chord members disagree on a beam level",
+                        "The notes in this chord disagree about this beam level. Give all notes \
+                         the same beam here",
                     ));
                 }
             }
@@ -128,9 +138,16 @@ pub(super) fn read_fan(row: Xml<'_, '_>, out: &mut Output) -> Result<()> {
         Some("accel" | "rit") => out.notices.push(xml::notice(
             row,
             MUSICXML_FEATHERED_BEAM_LOSS,
-            "The standard beam retains the written durations",
+            "Read this feathered beam as an ordinary beam. The notes keep their written \
+             lengths",
         )),
-        _ => return Err(at(row, INVALID, "Unknown beam fan")),
+        _ => {
+            return Err(at(
+                row,
+                INVALID,
+                "Use none, accel or rit for the fan attribute on this beam",
+            ))
+        }
     }
     Ok(())
 }
@@ -204,7 +221,8 @@ impl Lane {
                     xml::notice(
                         node,
                         MUSICXML_BEAM_ENDPOINT_LOSS,
-                        "A beam with an omitted endpoint leaves the surviving notes unbeamed",
+                        "The beam starts or ends on a hidden notehead. Left out the beam on the \
+                         remaining notes",
                     )
                 });
         }
@@ -262,7 +280,8 @@ impl Lane {
                     return Err(at(
                         source,
                         INVALID,
-                        "Beam marks do not form a complete level chain",
+                        "The beams on this note do not fit its note value or the preceding \
+                         beams in this voice. Check where each beam begins, continues and ends",
                     ));
                 }
             }
@@ -276,7 +295,7 @@ impl Lane {
             return Err(at(
                 source,
                 INVALID,
-                "A secondary beam must remain inside its primary beam",
+                "This shorter beam goes beyond the main beam. Keep it within the main beam",
             ));
         }
         Ok(BeamEdges { joins, hooks })
@@ -331,7 +350,8 @@ impl Lane {
                 xml::notice(
                     leader,
                     MUSICXML_BEAM_ENDPOINT_LOSS,
-                    "A beam with an omitted endpoint leaves the surviving notes unbeamed",
+                    "The beam starts or ends on a hidden notehead. Left out the beam on the \
+                     remaining notes",
                 )
             });
         }
@@ -339,7 +359,8 @@ impl Lane {
             rows.lost_links.push(xml::notice(
                 source,
                 MUSICXML_BEAM_ENDPOINT_LOSS,
-                "A beam endpoint on an omitted source member cannot be drawn",
+                "Left out the part of the beam that joins these notes across a gap in the printed \
+                 beams",
             ));
         }
         let main_depth = grace_index.is_none() && levels > 0 && part.source_measured_beams;
@@ -384,7 +405,7 @@ impl Lane {
             return Err(xml::failure(
                 UNSUPPORTED_MUSICXML_BEAM_SCOPE,
                 None,
-                "A beam of the source has no end",
+                "A beam in this score has no end. Mark its end on the last note of the group",
             ));
         }
         Ok(())

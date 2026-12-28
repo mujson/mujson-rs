@@ -10,6 +10,7 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 pub enum RecordKind {
     PageText,
     Part,
+    Instrument,
     Staff,
     Ossia,
     OssiaStaff,
@@ -18,7 +19,6 @@ pub enum RecordKind {
     Note,
     GraceNote,
     Rest,
-    Unpitched,
     Barline,
     Rehearsal,
     Harmony,
@@ -44,15 +44,15 @@ impl RecordKind {
         match self {
             Self::PageText => "page text",
             Self::Part => "part",
+            Self::Instrument => "unpitched instrument",
             Self::Staff => "staff",
             Self::Ossia => "ossia",
             Self::OssiaStaff => "ossia staff",
             Self::Voice => "voice",
             Self::Measure => "measure",
-            Self::Note => "pitched note",
+            Self::Note => "note",
             Self::GraceNote => "grace note",
             Self::Rest => "rest",
-            Self::Unpitched => "unpitched note",
             Self::Barline => "barline",
             Self::Rehearsal => "rehearsal mark",
             Self::Harmony => "chord symbol",
@@ -102,6 +102,7 @@ pub struct Index {
     names: BTreeMap<String, Name>,
     pub(crate) measures: Vec<crate::index::MeasureIndex>,
     pub(crate) written: BTreeMap<String, crate::index::WrittenRecord>,
+    pub(crate) instruments: BTreeMap<String, crate::index::InstrumentIndex>,
     heads: Vec<[usize; 4]>,
 }
 
@@ -205,6 +206,10 @@ impl Index {
             });
         };
         for measure in &mut self.measures {
+            let meters = std::mem::take(&mut measure.staff_meters).into_iter();
+            measure.staff_meters = meters
+                .map(|(staff, meter)| (remap(staff, staves), meter))
+                .collect();
             for voice in &mut measure.voices {
                 voice.staff = remap(voice.staff, staves);
                 for head in voice.items.iter_mut().flat_map(|item| &mut item.heads) {
@@ -293,8 +298,7 @@ impl Kinds {
     pub(crate) const NOTES: Self = Self::NONE
         .with(RecordKind::Note)
         .with(RecordKind::GraceNote)
-        .with(RecordKind::Rest)
-        .with(RecordKind::Unpitched);
+        .with(RecordKind::Rest);
 
     const fn with(self, kind: RecordKind) -> Self {
         Self(self.0 | 1 << kind as u32)
@@ -303,9 +307,7 @@ impl Kinds {
     /// The kinds that a record of a table can have.
     pub(crate) const fn of(kind: RecordKind) -> Self {
         match kind {
-            RecordKind::Note | RecordKind::GraceNote | RecordKind::Rest | RecordKind::Unpitched => {
-                Self::NOTES
-            }
+            RecordKind::Note | RecordKind::GraceNote | RecordKind::Rest => Self::NOTES,
             kind => Self::NONE.with(kind),
         }
     }
@@ -443,9 +445,15 @@ impl Reference {
         let kinds = message::join(kinds, "or");
         let error = |message| Fault::new(self.target.code, &self.path, message);
         let Some(entry) = entry else {
-            let error = error(format!(
-                "No record has the name {name}. {field} must name {kinds}."
-            ));
+            let error = error(if self.target.kinds == [RecordKind::Instrument] {
+                format!(
+                    "{name} is not a pitch, and no instrument has this name. Write a step, its \
+                     accidental and its octave, such as \"C4\" or \"F#3\"; or the name of an \
+                     instrument of the part."
+                )
+            } else {
+                format!("No record has the name {name}. {field} must name {kinds}.")
+            });
             let reference = self.clone();
             return Err(error.with_advice(move |index, search| reference.hint(index, search)));
         };

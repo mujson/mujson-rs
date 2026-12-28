@@ -8,17 +8,18 @@ SPEC = Path(__file__).resolve().parents[2] / "spec/spec/canonical.md"
 ROWS = {
     "Document": "document", "Metadata": "`metadata`", "MeasureContext": "`context`", "Directions": "`directions`", "Spans": "`spans`",
     "Routes": "`routes`", "Creator": "creator", "Rights": "rights", "PageText": "page text", "Music": "`music`", "Part": "part",
-    "PartName": "part name", "Staff": "staff", "Ossia": "ossia", "OssiaStaff": "ossia member staff", "Voice": "voice", "Measure": "measure",
-    "MeasureContext.clef": "clef row", "MeasureContext.key": "key row", "MeasureContext.transpose": "transposition row",
+    "PartName": "part name", "Instrument": "unpitched instrument", "Staff": "staff", "Tablature": "tablature", "Ossia": "ossia", "OssiaStaff": "ossia member staff", "Voice": "voice", "Measure": "measure",
+    "MeasureContext.clef": "clef row", "MeasureContext.key": "key row", "MeasureContext.time": "time signature row", "MeasureContext.transpose": "transposition row",
     "MeasureContext.label": "label row", "Barline": "barline", "Note": "note or rest", "Chord": "chord", "Head": "chord head",
     "GraceNote": "grace note", "GraceChord": "grace chord", "Tuplet": "tuplet", "Space": "space",
-    "Fermata": "mark parameters: `fermata`", "StringNumber": "mark parameters: `string`",
+    "Fermata": "mark parameters: `fermata`",
     "OtherArticulation": "mark parameters: `other_articulation`", "OtherOrnament": "mark parameters: `other_ornament`",
     "Trill": "mark parameters: `trill`", "Mordent": "mark parameters: `mordent`", "Turn": "mark parameters: `turn`",
     "AccidentalMark": "mark parameters: `accidental_mark`", "Directions.rehearsal": "rehearsal", "Directions.harmony": "harmony",
     "Directions.figured_bass": "figured bass", "Figure": "figure", "Directions.dynamic": "dynamic", "Directions.text": "text direction",
-    "Directions.tempo": "tempo", "Spans.tie": "tie", "Spans.slur": "slur, voice-leading line", "Spans.voice_leading": "slur, voice-leading line",
-    **{f"Spans.{k}": "glissando, slide, hammer-on, pull-off" for k in ("glissando", "slide", "hammer_on", "pull_off")},
+    "Directions.tempo": "tempo", "Spans.tie": "tie",
+    **{f"Spans.{k}": "slur, voice-leading line, hammer-on, pull-off" for k in ("slur", "voice_leading", "hammer_on", "pull_off")},
+    "Spans.glissando": "glissando, slide", "Spans.slide": "glissando, slide",
     "Spans.arpeggio": "arpeggio", "Spans.non_arpeggiate": "non-arpeggiate bracket", "Spans.tremolo": "tremolo", "Spans.hairpin": "hairpin",
     "Spans.pedal": "pedal", "PedalChange": "pedal change", "Spans.octave_line": "octave line", "Spans.line": "position line",
     "Repeat": "repeat", "CountedEnding": "counted ending", "OpenEnding": "open ending", "RouteTarget": "target", "Jump": "jump",
@@ -40,7 +41,9 @@ def record_kind(path):
         case ["lyrics", _, "words"]: return "Syllable"
         case ["music", "parts"]: return "Part"
         case ["music", "parts", "name"]: return "PartName"
+        case ["music", "parts", "instruments"]: return "Instrument"
         case ["music", "parts", "staves"]: return "Staff"
+        case ["music", "parts", "staves", "tablature"]: return "Tablature"
         case ["music", "parts", "voices"]: return "Voice"
         case ["music", "parts", "ossia"]: return "Ossia"
         case ["music", "parts", "ossia", "staves"]: return "OssiaStaff"
@@ -63,7 +66,7 @@ def record_kind(path):
         case ["music", "omissions"]: return "Omission"
         case [*_, "marks", kind]: return {
             "fermata": "Fermata", "other_articulation": "OtherArticulation", "other_ornament": "OtherOrnament",
-            "string": "StringNumber", "trill": "Trill", "accidental_mark": "AccidentalMark"}.get(
+            "trill": "Trill", "accidental_mark": "AccidentalMark"}.get(
                 kind, "Mordent" if "mordent" in kind else "Turn" if "turn" in kind else None)
         case ["music", "measures", "voices", _, *rest]:
             grace = any(key in rest for key in ("graces", "tail_graces"))

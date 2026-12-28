@@ -111,11 +111,15 @@ pub(super) fn check(
     let mut accidentals = None;
     let mut check = |row: &Row<'_>| -> Result<()> {
         let document = input.document;
-        let mut glyph = None;
-        let mut same_glyph = false;
         let hidden = match row.style {
             AccidentalStyle(style) => {
                 let head = Head::named(index, row.of).unwrap();
+                row.require(
+                    head.head.pitch.is_some(),
+                    REF,
+                    "of",
+                    "An unpitched note has no accidental.",
+                )?;
                 let alter = input.pitches().heads[head.head.pointer.as_str()]
                     .displayed
                     .map(|pitch| pitch.alter);
@@ -126,11 +130,10 @@ pub(super) fn check(
                     "\"with_natural\" is only for a note with one sharp or one flat, and this one has none.",
                 )?;
                 if let Some(glyph) = &style.smufl {
+                    let base = default_glyph(row, input, &mut sides);
                     row.require(
                         style.with_natural != Some(true)
-                            && alter
-                                .and_then(accidental)
-                                .is_some_and(|base| equivalent(base, glyph)),
+                            && base.is_some_and(|base| equivalent(&base, glyph)),
                         INVALID_ACCIDENTAL_SMUFL,
                         "smufl",
                         format!(
@@ -167,6 +170,17 @@ pub(super) fn check(
                     Some(TimeForm::Name(schema::TimeFormName::None))
                 ) && (style.color.is_some() || style.size.is_some() || style.font.is_some())
             }
+            MeasureStyle(style) => {
+                let i = targets::ordinal(row);
+                let label = style.text.clone();
+                label
+                    .unwrap_or_else(|| basic::label(document, index, i))
+                    .is_empty()
+                    && (style.color.is_some()
+                        || style.size.is_some()
+                        || style.font.is_some()
+                        || style.enclosure.is_some())
+            }
             PartLabelStyle(style) => {
                 let name = document.music.parts[targets::ordinal(row)].name.as_ref();
                 if style.label == crate::schema::PartLabelKind::Abbreviation {
@@ -196,69 +210,20 @@ pub(super) fn check(
                 (style.print_label == Some(false) && style.font.is_some())
                     || (style.print_bracket == Some(false) && style.line_end.is_some())
             }
-            NoteheadStyle(style) => {
-                glyph = style.smufl.as_deref();
-                if let Some(glyph) = glyph {
-                    let head = Head::named(index, row.of).unwrap();
-                    let kind = input.rhythm(head.item).written_type().unwrap();
-                    same_glyph =
-                        default_notehead(kind, style).is_some_and(|base| equivalent(base, glyph));
-                }
-                false
-            }
-            ClefStyle(style) => {
-                glyph = style.smufl.as_deref();
-                if let Some(glyph) = glyph {
-                    same_glyph = targets::clef_at(style, &document.music, index)
-                        .and_then(clef)
-                        .is_some_and(|base| equivalent(&base, glyph));
-                }
-                false
-            }
-            MarkStyle(style) => {
-                glyph = style.smufl.as_deref();
-                if let Some(glyph) = glyph {
-                    let mark = targets::mark(row, document, index, style.mark).unwrap();
-                    let side = style.placement.unwrap_or_else(|| {
-                        let placements = sides.get_or_insert_with(|| notation::mark_sides(input));
-                        placements
-                            .get(&(row.of, style.mark))
-                            .copied()
-                            .unwrap_or(crate::schema::Placement::Above)
-                    });
-                    same_glyph = mark_glyph(style.mark, side, mark)
-                        .is_some_and(|base| equivalent(&base, glyph));
-                }
-                false
-            }
-            OrnamentAccidentalStyle(style) => {
-                glyph = style.smufl.as_deref();
-                if let Some(glyph) = glyph {
-                    same_glyph = targets::mark(row, document, index, style.mark)
-                        .and_then(|mark| {
-                            mark.auxiliary_accidental(
-                                style.auxiliary == crate::schema::AuxiliarySide::Lower,
-                            )
-                        })
-                        .and_then(accidental_name)
-                        .is_some_and(|base| equivalent(base, glyph));
-                }
-                false
-            }
-            RouteSignStyle(style) => {
-                glyph = style.smufl.as_deref();
-                if let Some(glyph) = glyph {
-                    same_glyph = targets::route_text(row, document)
-                        .and_then(route_glyph)
-                        .is_some_and(|base| equivalent(base, glyph));
-                }
-                false
-            }
             _ => false,
         };
-        if let Some(glyph) = glyph {
+        let smufl = match row.style {
+            NoteheadStyle(style) => style.smufl.as_deref(),
+            ClefStyle(style) => style.smufl.as_deref(),
+            MarkStyle(style) => style.smufl.as_deref(),
+            OrnamentAccidentalStyle(style) => style.smufl.as_deref(),
+            RouteSignStyle(style) => style.smufl.as_deref(),
+            _ => None,
+        };
+        if let Some(glyph) = smufl {
+            let base = default_glyph(row, input, &mut sides);
             row.require(
-                same_glyph,
+                base.is_some_and(|base| equivalent(&base, glyph)),
                 INVALID_APPEARANCE_SMUFL,
                 "smufl",
                 format!(
@@ -280,6 +245,50 @@ pub(super) fn check(
         .any(|row| matches!(row.style, NoteheadStyle(_) | EventStyle(_)))
     {
         errors.extend(check_shared_heads(styles, input).err());
+    }
+}
+
+/// The side of each mark by the name of its owner and its kind, when it is asked for.
+pub(crate) type MarkSides<'a> = Option<BTreeMap<(&'a str, schema::MarkKind), schema::Placement>>;
+
+/// The glyph that a row prints without `smufl` (presentation, Section 2.4), when it has one.
+pub(super) fn default_glyph<'a>(
+    row: &Row<'_>,
+    input: &'a Inputs<'_>,
+    sides: &mut MarkSides<'a>,
+) -> Option<String> {
+    let (document, index) = (input.document, input.index());
+    let head = || Head::named(index, row.of);
+    match row.style {
+        AccidentalStyle(_) => {
+            let pitch = input.pitches().heads[head()?.head.pointer.as_str()].displayed?;
+            accidental(pitch.alter).map(str::to_owned)
+        }
+        NoteheadStyle(style) => {
+            let head = head()?;
+            let kind = input.rhythm(head.item).written_type()?;
+            let shape = style
+                .shape
+                .unwrap_or_else(|| basic::notehead(input, input.head(head.item, head.head).note));
+            let filled = style.filled.unwrap_or_else(|| basic::filled(kind));
+            notehead_glyph(kind, shape, filled).map(str::to_owned)
+        }
+        ClefStyle(style) => clef(targets::clef_at(style, &document.music, index)?),
+        MarkStyle(style) => {
+            let mark = targets::mark(row, document, index, style.mark)?;
+            let side = style.placement.or_else(|| {
+                let sides = sides.get_or_insert_with(|| notation::mark_sides(input));
+                sides.get(&(row.of, style.mark)).copied()
+            });
+            mark_glyph(style.mark, side.unwrap_or(schema::Placement::Above), mark)
+        }
+        OrnamentAccidentalStyle(style) => {
+            let mark = targets::mark(row, document, index, style.mark)?;
+            let lower = style.auxiliary == schema::AuxiliarySide::Lower;
+            accidental_name(mark.auxiliary_accidental(lower)?).map(str::to_owned)
+        }
+        RouteSignStyle(_) => route_glyph(targets::route_text(row, document)?).map(str::to_owned),
+        _ => None,
     }
 }
 
@@ -314,17 +323,6 @@ fn check_shared_heads(styles: &[Row<'_>], input: &Inputs<'_>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn default_notehead(
-    kind: schema::WrittenValue,
-    style: &schema::NoteheadStyle,
-) -> Option<&'static str> {
-    notehead_glyph(
-        kind,
-        style.shape.unwrap_or(schema::NoteheadShape::Normal),
-        style.filled.unwrap_or_else(|| basic::filled(kind)),
-    )
 }
 
 /// The default SMuFL glyph of a head with this written value, shape and fill,

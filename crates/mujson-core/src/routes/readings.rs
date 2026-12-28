@@ -5,6 +5,8 @@ use crate::{GraceAttachment, HeadIndex, ItemIndex, VoiceIndex};
 pub(super) struct ItemPasses {
     pub(super) owner: Option<usize>,
     pub(super) times: Numbers,
+    /// Whether some reading reaches the item, or a tail grace of it, on another pass.
+    pub(super) limited: bool,
 }
 
 /// One checked reading: a combination of route choices (its route) together
@@ -142,10 +144,12 @@ impl RouteModel {
             })
     }
 
-    /// Whether the score has conditional content: a choice point, an ossia,
-    /// or an item that writes `times`.
+    /// Whether the score has conditional content (presentation, Section 8.3): a choice point, an
+    /// ossia, or an item that is left out on some pass.
     pub(crate) fn has_alternate_content(&self) -> bool {
-        !self.item_passes.is_empty() || !self.ossias.groups().is_empty() || !self.choices.is_empty()
+        self.item_passes.values().any(|passes| passes.limited)
+            || !self.ossias.groups().is_empty()
+            || !self.choices.is_empty()
     }
 
     pub(crate) fn has_item_passes(&self, item: &ItemIndex) -> bool {

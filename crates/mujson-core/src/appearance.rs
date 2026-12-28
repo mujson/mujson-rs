@@ -1,12 +1,13 @@
 //! Admission and semantic checks for the written appearance tables.
 use crate::budget::Findings;
 use crate::codes::*;
+use crate::printed_text::{span_label, SpanLabel};
 mod glyphs;
 mod pins;
 mod text;
 pub(crate) use text::normalize as normalize_text;
 mod targets;
-pub(crate) use glyphs::notehead_glyph;
+pub(crate) use glyphs::{notehead_glyph, MarkSides};
 pub(crate) use targets::clef_at;
 
 use crate::decode::{Context, Result};
@@ -21,6 +22,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const BAD: &str = INVALID_APPEARANCE_PROPERTIES;
+const AUTO: &str = "${auto}";
 const REF: &str = INVALID_APPEARANCE_REFERENCE;
 
 struct Row<'a> {
@@ -32,7 +34,19 @@ struct Row<'a> {
     noun: Option<&'static str>,
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
+    fn new(at: String, style: AppearanceRow<'a>, index: &Index) -> Self {
+        let of = style.of().unwrap_or_default();
+        let name = index.name(of);
+        Self {
+            at,
+            style,
+            of,
+            target_path: name.map(|name| name.pointer()).unwrap_or_default(),
+            noun: name.map(|name| name.kind.noun()),
+        }
+    }
+
     /// The object of the row in a sentence: `"r1", a rest`.
     fn object(&self) -> String {
         let name = message::quote(self.of);
@@ -82,6 +96,16 @@ impl Row<'_> {
     }
 }
 
+/// The glyph that a row prints without `smufl` (presentation, Section 2.4), when it has one.
+pub(crate) fn default_glyph<'a>(
+    style: AppearanceRow<'_>,
+    input: &'a Inputs<'_>,
+    sides: &mut MarkSides<'a>,
+) -> Option<String> {
+    let row = Row::new(String::new(), style, input.index());
+    glyphs::default_glyph(&row, input, sides)
+}
+
 /// Whether the address of a row in this table says all: a row may have nothing else
 /// (presentation, Section 1.2).
 pub(crate) fn address_is_content(table: &str) -> bool {
@@ -92,10 +116,11 @@ pub(crate) fn address_is_content(table: &str) -> bool {
 }
 
 /// Whether a row has nothing besides `of` and the other keys of its address.
-pub(crate) fn only_address(table: &str, fields: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn only_address<'a>(table: &str, fields: impl IntoIterator<Item = &'a str>) -> bool {
+    let keys = AppearanceRow::subkeys(table);
     fields
-        .keys()
-        .all(|field| field == "of" || AppearanceRow::subkeys(table).contains(&field.as_str()))
+        .into_iter()
+        .all(|field| field == "of" || keys.contains(&field))
 }
 
 pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &Path) -> Result<()> {
@@ -115,7 +140,7 @@ pub(crate) fn check_source_row(fields: &serde_json::Map<String, Value>, path: &P
              share the stem.",
         ));
     }
-    if !address_is_content(table) && only_address(table, fields) {
+    if !address_is_content(table) && only_address(table, fields.keys().map(String::as_str)) {
         return Err(Fault::new(
             BAD,
             path,
@@ -159,16 +184,7 @@ pub(crate) fn check(
         for table in &ctx.appearance_order {
             for (i, style) in appearance.table(table).into_iter().enumerate() {
                 let at = child(&child("/appearance", table), i);
-                let of = style.of().unwrap_or_default();
-                let name = index.name(of);
-                let target_path = name.map(|name| name.pointer()).unwrap_or_default();
-                let row = Row {
-                    at,
-                    style,
-                    of,
-                    target_path,
-                    noun: name.map(|name| name.kind.noun()),
-                };
+                let row = Row::new(at, style, index);
                 let alone = match style {
                     AppearanceRow::PartGroup(part) => part_group(&row, part, index, &mut groups),
                     AppearanceRow::SharedStemStyle(_) => Ok(()),
@@ -193,12 +209,12 @@ pub(crate) fn check(
                 }
                 if let AppearanceRow::MarkStyle(mark) = style {
                     if mark.mark == crate::schema::MarkKind::Fermata {
-                        let single = fermatas[of] == 1;
+                        let single = fermatas[row.of] == 1;
                         if !single && mark.placement.is_none() {
                             let message = format!(
                                 "The fermata of {} has two rows, one for each side. Each needs \
                                  \"placement\".",
-                                message::quote(of)
+                                message::quote(row.of)
                             );
                             errors.push(row.error(BAD, "", message));
                             continue;
@@ -209,6 +225,19 @@ pub(crate) fn check(
                     }
                 }
                 if let AppearanceRow::SpanStyle(span) = style {
+                    // The address tells us whether this span can have a label.
+                    let label = match targets::kind(&row)
+                        .and_then(|kind| span_label(kind.as_str(), None))
+                    {
+                        Some(SpanLabel::Letter(letter)) => Some(letter),
+                        _ => None,
+                    };
+                    if let Some(text) = span.text.as_deref() {
+                        if text == AUTO || Some(text) == label {
+                            let label = label.filter(|_| text != AUTO);
+                            defaults.push((row.at.clone(), DefaultField::SpanText(i, label)));
+                        }
+                    }
                     if let Some(pieces) = &span.spread {
                         let normalized = PrintedText::spread(pieces).expect("checked spread");
                         if pieces != &normalized {
@@ -242,15 +271,21 @@ pub(crate) fn check(
     let appearance = document.appearance.as_mut().unwrap();
     for (row, field) in defaults {
         let (at, value) = match field {
-            DefaultField::FermataPlacement(_) => ("placement", "\"above\""),
-            DefaultField::BeamDepth(_) => ("depth", "0 at the first grace note"),
+            DefaultField::FermataPlacement(_) => ("placement", Some("\"above\"")),
+            DefaultField::BeamDepth(_) => ("depth", Some("0 at the first grace note")),
+            DefaultField::SpanText(_, label) => ("text", label),
         };
-        crate::scalar::fixed_default(child(&row, at), value, ctx);
+        let at = child(&row, at);
+        match value {
+            Some(value) => crate::scalar::fixed_default(at, value, ctx),
+            None => crate::scalar::default_text(at, ctx),
+        }
         match field {
             DefaultField::FermataPlacement(i) => {
                 appearance.mark.as_mut().unwrap()[i].placement = None
             }
             DefaultField::BeamDepth(i) => appearance.beam.as_mut().unwrap()[i].depth = None,
+            DefaultField::SpanText(i, _) => appearance.span.as_mut().unwrap()[i].text = None,
         }
     }
     for (i, pointer, pieces) in spreads {
@@ -273,14 +308,7 @@ pub(crate) fn check(
             .iter()
             .enumerate()
             .filter_map(|(i, row)| {
-                let keys = AppearanceRow::subkeys(&table);
-                (matches!(
-                    table.as_str(),
-                    "shared_stem" | "part_group" | "position" | "display_staff"
-                ) || row
-                    .fields()
-                    .any(|field| field != "of" && !keys.contains(&field)))
-                .then_some(i)
+                (address_is_content(&table) || !only_address(&table, row.fields())).then_some(i)
             })
             .collect();
         if keep.len() != rows.len() {
@@ -318,6 +346,8 @@ pub(crate) fn check(
 enum DefaultField {
     FermataPlacement(usize),
     BeamDepth(usize),
+    /// The label of a hammer-on or pull-off, or nothing for the text `${auto}`.
+    SpanText(usize, Option<&'static str>),
 }
 
 fn part_group(

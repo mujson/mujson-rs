@@ -34,7 +34,7 @@ pub(super) fn soft_pedal_candidate(root: Node<'_, '_>, out: &mut Vec<Diagnostic>
         out.push(xml::notice(
             words,
             MUSICXML_SOFT_PEDAL_TEXT_CANDIDATE,
-            "Printed text may indicate a soft pedal change",
+            "These words may call for the soft pedal. Kept them as text",
         ));
     }
 }
@@ -62,7 +62,7 @@ pub(super) fn printed_reviews(
                 let mut notice = xml::notice(
                     node,
                     MUSICXML_TEXT_DECORATION_LOSS,
-                    format!("Unsupported {attribute} on printed text"),
+                    format!("Left out the {attribute} setting, which MuJSON cannot print"),
                 );
                 notice.location = Some(xml::location_at(node, attr.range_qname().start));
                 out.push(notice);
@@ -225,7 +225,8 @@ impl WordsCandidate {
             Severity::Info,
             "",
             format!(
-                "Optional material candidate {:?} near a small or parenthesized note",
+                "The words {:?} beside a small note or a note in parentheses may mean it is \
+                 optional. Kept the words as text",
                 self.words
             ),
         )
@@ -234,10 +235,10 @@ impl WordsCandidate {
     }
 
     fn location(&self) -> String {
-        let at = self.position.at.to_string();
-        let denominator = if at.contains('/') { "" } else { "/1" };
+        let at = self.position.at;
         format!(
-            "xml-p{} xml-m{}@{at}{denominator} (xml:{}:{})",
+            "part {}, measure {}, {at} quarter notes after the start of the measure (line {}, \
+             column {})",
             self.part + 1,
             self.position.bar + 1,
             self.source.0,
@@ -309,13 +310,20 @@ pub(super) fn printed_candidates(
             continue;
         };
         let (code, name) = match class {
-            TimingWords::Free => (MUSICXML_FREE_TIME_CANDIDATE, "Free timing"),
-            TimingWords::Follow => (MUSICXML_FOLLOW_PART_CANDIDATE, "Follow a part"),
-            TimingWords::Return => (MUSICXML_TEMPO_RETURN_CANDIDATE, "Return to tempo"),
-            TimingWords::Swing => (MUSICXML_SWING_CANDIDATE, "Swing"),
-            TimingWords::Straight => (MUSICXML_STRAIGHT_CANDIDATE, "Straight rhythm"),
+            TimingWords::Free => (MUSICXML_FREE_TIME_CANDIDATE, "free timing"),
+            TimingWords::Follow => (
+                MUSICXML_FOLLOW_PART_CANDIDATE,
+                "an instruction to follow another part",
+            ),
+            TimingWords::Return => (MUSICXML_TEMPO_RETURN_CANDIDATE, "a return to tempo"),
+            TimingWords::Swing => (MUSICXML_SWING_CANDIDATE, "swing"),
+            TimingWords::Straight => (MUSICXML_STRAIGHT_CANDIDATE, "straight rhythm"),
         };
-        let mut message = format!("{name} candidate {:?} at {}", row.words, row.location());
+        let mut message = format!(
+            "The words {:?} at {} may indicate {name}",
+            row.words,
+            row.location()
+        );
         let return_class = match class {
             TimingWords::Free | TimingWords::Follow => Some(TimingWords::Return),
             TimingWords::Swing => Some(TimingWords::Straight),
@@ -327,12 +335,12 @@ pub(super) fn printed_candidates(
                 .filter(|(end, _)| next(class, at).is_none_or(|(later, _)| *end <= later))
             {
                 message.push_str(&format!(
-                    ". Return evidence {:?} at {}",
+                    ". The words {:?} at {} may mark the return",
                     end.words,
                     end.location()
                 ));
             } else {
-                message.push_str(". End pending");
+                message.push_str(". It is unclear where this ends");
             }
         }
         out.push(
@@ -352,17 +360,17 @@ pub(super) fn part_defaults(
         (
             reader.default_scope,
             DEFAULTED_DIRECTION_SCOPE,
-            "A direction without a staff applies to the whole part. MusicXML does not say how far it reaches.",
+            "Applied directions that name no staff to the whole part",
         ),
         (
             reader.default_voice,
             DEFAULTED_VOICE,
-            "Missing voice labels use voice 1.",
+            "Used voice 1 as the default where the file gives no voice",
         ),
         (
             reader.default_staff,
             DEFAULTED_STAFF,
-            "Missing staff labels or staff count use staff 1.",
+            "Used 1 as the default staff number and staff count",
         ),
     ] {
         if used {
@@ -375,6 +383,7 @@ pub(super) fn score_defaults(root: Node<'_, '_>, out: &mut Vec<Diagnostic>) {
     out.extend(omitted_semantics(root));
     out.extend(tempo_locations(root));
     out.extend(omitted_layout(root));
+    omitted_details(root, out);
 }
 
 pub(super) fn routed_ties(
@@ -403,7 +412,9 @@ pub(super) fn routed_ties(
                 Severity::Info,
                 "",
                 format!(
-                    "Tie {} -> {}: {reason} (end {}, continuation {})",
+                    "In the tie from {} to {}, {reason}. In playback the first note ends {} \
+                     quarter notes from the start of the score and the next starts {} quarter \
+                     notes from the start",
                     gap.from, gap.to, gap.release, gap.continuation,
                 ),
             )
@@ -413,9 +424,10 @@ pub(super) fn routed_ties(
     }
 }
 
-/// Lyric lines that make the score repeat although they have words in fewer
+/// The repeat that the verses of a score make without repeat signs, and lyric
+/// lines that make the score repeat although they have words in fewer
 /// than half as many measures as the longest line of their language group.
-pub(super) fn sparse_lyric_lines(
+pub(super) fn strophic_repeat(
     score: &Score,
     origins: &crate::score::source::Origins,
     root: Node<'_, '_>,
@@ -424,6 +436,25 @@ pub(super) fn sparse_lyric_lines(
     let Some(repeat) = mujson_core::interop::strophic_repeat(score) else {
         return;
     };
+    let [first, last] = repeat.measures;
+    if let Some(line) = repeat.lines.iter().filter(|line| line.verse).nth(1) {
+        out.push(
+            Diagnostic::new(
+                STROPHIC_REPEAT_DERIVED,
+                Severity::Info,
+                line.pointer.clone(),
+                format!(
+                    "The source has no repeat signs, but its verses make measures {} to {} play {} \
+                     times",
+                    first + 1,
+                    last + 1,
+                    repeat.rounds,
+                ),
+            )
+            .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
+            .with_location(origins.location(&format!("{}/words/0/0", line.pointer), root)),
+        );
+    }
     let mut longest = BTreeMap::<_, usize>::new();
     for line in &repeat.lines {
         let measures = longest.entry(line.group).or_default();
@@ -439,7 +470,6 @@ pub(super) fn sparse_lyric_lines(
     if full.iter().any(|line| !groups.contains(&line.group)) {
         return;
     }
-    let [first, last] = repeat.measures;
     for line in sparse {
         let count = line.measures.len();
         let syllable = &line.record.words[0].0[0];
@@ -521,7 +551,8 @@ pub(super) fn short_measures(score: &Score, out: &mut Vec<Diagnostic>) {
             let mut notice = measure_notice(
                 index,
                 SECTION_SPLIT_UNBALANCED,
-                "Short measure has no route-adjacent partner completing a nominal bar; alignment is retained",
+                "This measure is short and no adjoining measure completes it in playing order. \
+                 Kept its length",
             );
             notice.severity = Severity::Warning;
             out.push(notice);
@@ -533,7 +564,8 @@ pub(super) fn short_measures(score: &Score, out: &mut Vec<Diagnostic>) {
             out.push(measure_notice(
                 index,
                 SECTION_SPLIT_WITHOUT_BOUNDARY,
-                "Route-adjacent short bars complete a bar away from a structural hint",
+                "Two short measures make a full measure in playing order. Neither end of this \
+                 short measure has a section boundary",
             ));
         }
     }
@@ -551,7 +583,8 @@ pub(super) fn short_measures(score: &Score, out: &mut Vec<Diagnostic>) {
             let mut notice = measure_notice(
                 bars.len() - 1,
                 SECTION_SPLIT_UNBALANCED,
-                "The final short bar and initial pickup do not complete a nominal bar",
+                "The last short measure and the pickup together do not fill one bar in the \
+                 written meter",
             );
             notice.severity = Severity::Warning;
             out.push(notice);
@@ -562,6 +595,31 @@ pub(super) fn short_measures(score: &Score, out: &mut Vec<Diagnostic>) {
 fn location_label(node: Node<'_, '_>, offset: usize) -> String {
     let (line, column) = xml::location_at(node, offset);
     format!("xml:{line}:{column}")
+}
+
+/// Printed details that the score has no field for, each at the first place of its kind.
+fn omitted_details(root: Node<'_, '_>, out: &mut Vec<Diagnostic>) {
+    let mut seen = BTreeSet::new();
+    for node in root.descendants().filter(Node::is_element) {
+        let name = node.tag_name().name();
+        match name {
+            "time" | "key" | "clef"
+                if node.attribute("color").is_some_and(|ink| ink != "#000000")
+                    && seen.insert(name) =>
+            {
+                out.push(xml::notice(
+                    node,
+                    MUSICXML_COLOR_LOSS,
+                    match name {
+                        "time" => "Left out the colour of this time signature",
+                        "key" => "Left out the colour of this key signature",
+                        _ => "Left out the colour of this clef",
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn omitted_layout(root: Node<'_, '_>) -> Option<Diagnostic> {
@@ -606,11 +664,16 @@ fn omitted_layout(root: Node<'_, '_>) -> Option<Diagnostic> {
             }
         }
     }
-    (!omitted.is_empty()).then(|| xml::notice(
-        root, IGNORED_MUSICXML_LAYOUT,
-        format!("Non-musical categories with partial typed coverage; unmapped properties were discarded: {}",
-            omitted.into_iter().collect::<Vec<_>>().join(", ")),
-    ))
+    (!omitted.is_empty()).then(|| {
+        xml::notice(
+            root,
+            IGNORED_MUSICXML_LAYOUT,
+            format!(
+                "MuJSON leaves out some or all of these layout details and headings: {}",
+                omitted.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        )
+    })
 }
 
 /// Playback routing and grouping declarations that are admitted as a whole.
@@ -641,6 +704,13 @@ impl Omissions {
 
 fn omitted_semantics(root: Node<'_, '_>) -> Option<Diagnostic> {
     let mut omitted = Omissions::default();
+    let unpitched = |note: &Node<'_, '_>| note.children().any(|row| row.has_tag_name("unpitched"));
+    let instruments: BTreeSet<_> = root
+        .descendants()
+        .filter(|row| row.has_tag_name("note") && unpitched(row))
+        .filter_map(|note| note.children().find(|row| row.has_tag_name("instrument")))
+        .filter_map(|row| row.attribute("id"))
+        .collect();
     for node in root.descendants().filter(Node::is_element) {
         let parent = node.parent_element().map(|p| p.tag_name().name());
         match (node.tag_name().name(), parent) {
@@ -676,16 +746,16 @@ fn omitted_semantics(root: Node<'_, '_>) -> Option<Diagnostic> {
             {
                 omitted.element(node, "pitched note/instrument");
             }
+            ("opus", Some("work")) => omitted.element(node, "work/opus"),
             ("mode", Some("key")) => omitted.element(node, "key/mode"),
             ("grace", Some("note")) => {
                 omitted.attribute(node, "steal-time-previous", "grace@steal-time-previous");
                 omitted.attribute(node, "steal-time-following", "grace@steal-time-following");
             }
             ("score-instrument", Some("score-part"))
-                if !node.children().any(|n| {
-                    n.has_tag_name("instrument-name")
-                        && n.text().is_some_and(|name| name.trim() == "Snare Drum")
-                }) =>
+                if !node
+                    .attribute("id")
+                    .is_some_and(|id| instruments.contains(id)) =>
             {
                 omitted.element(node, "score-part/score-instrument");
             }
@@ -723,10 +793,7 @@ fn omitted_semantics(root: Node<'_, '_>) -> Option<Diagnostic> {
         .collect::<Vec<_>>();
     Some(omission(
         IGNORED_MUSICXML_SEMANTICS,
-        format!(
-            "MusicXML properties omitted from the import: {}",
-            entries.join("; ")
-        ),
+        format!("Left out these MusicXML settings: {}", entries.join("; ")),
     ))
 }
 
@@ -807,7 +874,7 @@ fn tempo_locations(root: Node<'_, '_>) -> Option<Diagnostic> {
     (!locations.is_empty()).then(|| {
         omission(
             IGNORED_MUSICXML_SOUND_TEMPO,
-            format!("MusicXML sound@tempo omitted at {}", locations.join(", ")),
+            format!("Left out the playback tempo at {}", locations.join(", ")),
         )
     })
 }

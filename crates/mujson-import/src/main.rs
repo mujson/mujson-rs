@@ -4,8 +4,8 @@
 //! for usage, options and exit statuses.
 #![warn(missing_docs)]
 use mujson_import::{
-    import_musicxml_bytes_with_options, AnalysisLabels, ImportOptions, PageTextsFromMetadata,
-    SourceWithoutBeams, VoiceHomeStaff, MAX_XML_BYTES,
+    import_musicxml_bytes_with_options, AnalysisLabels, HiddenNotes, ImportOptions,
+    PageTextsFromMetadata, SourceWithoutBeams, VoiceHomeStaff, MAX_XML_BYTES,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -16,6 +16,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: mujson-import FILE [-o OUT]
   --voice-home-staff first|majority
+  --hidden-notes refuse|drop|show
   --analysis-labels drop|text
   --source-without-beams literal|derive
   --page-texts-from-metadata yes|no
@@ -39,6 +40,8 @@ places follow in the same form, indented.
 options (each at most once; the last two stand alone):
   --voice-home-staff first|majority      staff of a voice whose notes are on
                                          several staves (default majority)
+  --hidden-notes refuse|drop|show        hidden sounding notes beyond playback copies
+                                         (default refuse, drop keeps time, show prints)
   --analysis-labels drop|text            harmonic analysis labels such as Roman
                                          numerals (default drop)
   --source-without-beams literal|derive  a source that writes no beams at all
@@ -48,8 +51,7 @@ options (each at most once; the last two stand alone):
   --drop-derived                         leave out what the source writes and the
                                          rules of MuJSON give anyway, such as most
                                          stem directions, beams and sides of marks;
-                                         their number goes to stderr; every list of
-                                         passes (`times`) and the `of` beside it stay
+                                         their number goes to stderr
 
   -h, --help                             print this text
   -V, --version                          print the version of the program and of the
@@ -102,6 +104,11 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             ("--voice-home-staff", Some("majority")) => {
                 command.options.voice_home_staff = VoiceHomeStaff::Majority
             }
+            ("--hidden-notes", Some("refuse")) => {
+                command.options.hidden_notes = HiddenNotes::Refuse
+            }
+            ("--hidden-notes", Some("drop")) => command.options.hidden_notes = HiddenNotes::Drop,
+            ("--hidden-notes", Some("show")) => command.options.hidden_notes = HiddenNotes::Show,
             ("--analysis-labels", Some("drop")) => {
                 command.options.analysis_labels = AnalysisLabels::Drop
             }

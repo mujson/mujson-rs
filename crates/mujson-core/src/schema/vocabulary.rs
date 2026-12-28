@@ -158,7 +158,6 @@ wire_enum!(MarkKind, INVALID_APPEARANCE_PROPERTIES, {
     ThumbPosition => "thumb_position",
     Stopped => "stopped",
     Harmonic => "harmonic",
-    String => "string",
     Trill => "trill",
     Turn => "turn",
     DelayedTurn => "delayed_turn",
@@ -212,7 +211,6 @@ impl MarkKind {
     /// What the mark must say besides its name, if anything, and an example.
     pub(crate) fn required_detail(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
-            Self::String => ("a number", r#"{"string":{"number":1}}"#),
             Self::AccidentalMark => (
                 "an accidental",
                 r#"{"accidental_mark":{"accidental":"sharp"}}"#,

@@ -312,7 +312,7 @@ fn voice_staff<'a>(document: &'a Document, index: &Index, name: &str) -> &'a str
 }
 
 fn sounding(kind: RecordKind, cue: bool) -> bool {
-    matches!(kind, RecordKind::Note | RecordKind::Unpitched) && !cue
+    kind == RecordKind::Note && !cue
 }
 
 fn check_signs(

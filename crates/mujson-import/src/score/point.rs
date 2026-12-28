@@ -45,7 +45,7 @@ pub(super) fn read<'a, 'i>(
         out.push(xml::notice(
             node,
             MUSICXML_GRACE_TUPLET_NUMBER_LOSS,
-            "Omitted a tuplet-number glyph on a grace beam",
+            "Left out the tuplet number drawn on the beam of the grace notes",
         ));
         return Ok(None);
     }
@@ -53,7 +53,7 @@ pub(super) fn read<'a, 'i>(
         at(
             node,
             UNSUPPORTED_MUSICXML_SMUFL_GLYPH,
-            format!("SMuFL glyph {glyph:?} has no exact MuJSON mark at this placement"),
+            format!("MuJSON cannot print the symbol {glyph:?} in this position"),
         )
     };
     let (base, side) = if let Some(base) = glyph.strip_suffix("Above") {

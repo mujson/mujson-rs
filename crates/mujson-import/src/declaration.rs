@@ -36,12 +36,13 @@ pub(crate) fn qualify(text: &str, music: bool) -> Result<Option<Declaration<'_>>
                 return Err(failure(
                     UNSUPPORTED_XML_ENCODING,
                     None,
-                    "Only UTF-8 XML encoding is supported",
+                    "This file declares an encoding other than UTF-8. Save it in UTF-8",
                 ));
             }
             Token::DtdStart { .. } | Token::EntityDeclaration { .. } | Token::DtdEnd { .. } => {
                 return Err(unsupported(
-                    "Internal subsets and entity declarations are unsupported",
+                    "This file defines XML entities or includes an internal DTD. Save it without \
+                     these declarations",
                 ));
             }
             Token::EmptyDtd {
@@ -93,11 +94,18 @@ pub(crate) fn qualify(text: &str, music: bool) -> Result<Option<Declaration<'_>>
                                         )
                                 })
                                 .ok_or_else(|| {
-                                    unsupported("Unrecognized MusicXML public identifier")
+                                    unsupported("The file gives an unknown MusicXML version in the document \
+                                     type. Check the version on the DOCTYPE line")
                                 })?,
                         )
                     }
-                    _ => return Err(unsupported("Unrecognized MusicXML external identifier")),
+                    _ => {
+                        return Err(unsupported(
+                            "The document type at the start of the file is missing its \
+                             MusicXML reference or has an unknown one. Correct or delete the \
+                             DOCTYPE line",
+                        ))
+                    }
                 };
                 declaration = Some(Declaration {
                     version,
@@ -107,7 +115,8 @@ pub(crate) fn qualify(text: &str, music: bool) -> Result<Option<Declaration<'_>>
             Token::ElementStart { prefix, local, .. } => {
                 if declaration.is_some_and(|d| !prefix.is_empty() || local.as_str() != d.root) {
                     return Err(unsupported(
-                        "The external declaration and actual root disagree",
+                        "The document type names a different kind of score from the first element \
+                         in the file. Check the DOCTYPE line",
                     ));
                 }
                 if declaration.is_some()
@@ -116,7 +125,7 @@ pub(crate) fn qualify(text: &str, music: bool) -> Result<Option<Declaration<'_>>
                     return Err(failure(
                         XML_RESOURCE_LIMIT,
                         None,
-                        "MusicXML declared prolog exceeds its bounded profile",
+                        "There is too much text before the first element of this file",
                     ));
                 }
                 return Ok(declaration);
@@ -129,7 +138,7 @@ pub(crate) fn qualify(text: &str, music: bool) -> Result<Option<Declaration<'_>>
             return Err(failure(
                 XML_RESOURCE_LIMIT,
                 None,
-                "MusicXML declared prolog exceeds its bounded profile",
+                "There is too much text before the first element of this file",
             ));
         }
     }

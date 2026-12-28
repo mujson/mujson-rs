@@ -50,7 +50,8 @@ pub(crate) fn report(score: &Score, claims: &[Claim], out: &mut Vec<Diagnostic>)
                     Severity::Info,
                     "",
                     format!(
-                        "Source multiple-rest({}) at measure {} differs from written rest grouping",
+                        "The file asks for {} measures of rest starting at measure {}. MuJSON \
+                         groups the rests differently",
                         row.count,
                         row.bar + 1
                     ),

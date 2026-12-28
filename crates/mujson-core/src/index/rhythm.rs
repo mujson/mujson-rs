@@ -28,12 +28,26 @@ pub enum GraceAttachment {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct HeadId(pub(crate) u32);
 
+/// What two heads of a part have in common when they are one sound (core, Section 1.3).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum HeadKey {
+    Midi(i32),
+    /// The rank of the instrument.
+    Instrument(usize),
+}
+
 #[derive(Debug)]
 pub struct HeadIndex {
     pub(crate) id: HeadId,
     pub(crate) grace_order: i64,
     pub(crate) pitch: Option<Pitch>,
+    /// The pitch as which the head is compared with others; that of an unpitched head follows
+    /// from the position of its instrument (core, Section 7.2). A rest has none.
+    pub(crate) level: Option<Pitch>,
+    pub(crate) key: Option<HeadKey>,
     pub(crate) cue: bool,
+    /// The number of its string.
+    pub(crate) string: Option<u32>,
     pub kind: RecordKind,
     pub pointer: String,
     pub position: WrittenPosition,
@@ -52,6 +66,8 @@ pub struct ItemIndex {
     /// Indices into the voice's item list, from the outermost tuplet inward.
     pub tuplets: Vec<usize>,
     pub grace: Option<GraceAttachment>,
+    /// What the written value is multiplied by: the ratios of the tuplets, and that of the time
+    /// signature of the staff.
     pub enclosing_scale: Rational,
 }
 
@@ -105,7 +121,8 @@ pub(crate) fn build(
                     overflow: None,
                     reach: Rational::ZERO,
                 };
-                let result = walk.list(written, &path, &path, Rational::ZERO, Rational::ONE);
+                let scale = walk.ctx.index.measures[measure].scale_on(owner.staff);
+                let result = walk.list(written, &path, &path, Rational::ZERO, scale);
                 if let Some((code, path)) = walk.overflow {
                     let measure = message::measure(Some(measure), row.id.as_deref());
                     let voice = message::quote(name);
@@ -502,26 +519,51 @@ impl Walk<'_, '_> {
         grace_order: i64,
     ) -> Result<usize> {
         let entry = &mut self.items[item];
-        let mut pitches = BTreeMap::new();
+        let mut notes = BTreeMap::new();
+        let mut strings = BTreeMap::new();
 
         for (index, head) in row.heads().enumerate() {
             let staff = head
                 .staff
                 .map(|name| self.ctx.index.rank(name))
                 .unwrap_or(staff);
-            let pitch = head.note;
-            let key = Pitch::parse(pitch);
-            if let Some(first) = pitches.insert((staff, pitch), index) {
-                let place = |head| {
-                    let pointer = head_path(&entry.pointer, entry.kind, head);
-                    self.ctx.source_pointer(&pointer)
-                };
+            let bar = &self.ctx.index.measures[self.measure];
+            let home = bar.meter_on(self.owner.staff);
+            if bar.meter_on(staff) != home {
+                let place = self
+                    .ctx
+                    .source_pointer(&head_path(&entry.pointer, entry.kind, index));
                 let message = format!(
-                    "This chord has the pitch {} twice on one staff.",
-                    message::quote(pitch)
+                    "This staff has the time signature {}, and the staff of the voice has {home}. The \
+                     notes and rests of a voice are on staves with one time signature.",
+                    bar.meter_on(staff)
                 );
-                return Err(Fault::new(INVALID_CHORD, place(index), message)
-                    .with_related(place(first), "first written here"));
+                return Err(Fault::new(UNSUPPORTED_CROSS_STAFF_METER, place, message));
+            }
+            let note = head.note;
+            let pitch = Pitch::parse(note);
+            let instrument = self.ctx.index.instruments.get(note).copied();
+            let place = |head| {
+                let pointer = head_path(&entry.pointer, entry.kind, head);
+                self.ctx.source_pointer(&pointer)
+            };
+            let twin = notes.insert((staff, note), (index, head.string));
+            if let Some((first, string)) = twin {
+                if string.is_none() || head.string.is_none() {
+                    let message = format!(
+                        "This chord has {} twice on one staff.",
+                        message::quote(note)
+                    );
+                    return Err(Fault::new(INVALID_CHORD, place(index), message)
+                        .with_related(place(first), "first written here"));
+                }
+            }
+            if let Some(string) = head.string {
+                if let Some(first) = strings.insert(string, index) {
+                    let message = format!("This chord has two notes on string {string}.");
+                    return Err(Fault::new(INVALID_STRING_NUMBER, place(index), message)
+                        .with_related(place(first), "the other note"));
+                }
             }
             let start = WrittenPosition {
                 staff: Some(staff),
@@ -548,20 +590,26 @@ impl Walk<'_, '_> {
                     row: (0, 0),
                 },
             );
-            let kind = NoteKind::of(pitch).record_kind(entry.grace.is_some());
+            let kind = NoteKind::of(note).record_kind(entry.grace.is_some());
             let pointer = head_path(&entry.pointer, entry.kind, index);
             self.ctx.index.rebase_name(head.id, &pointer);
             entry.heads.push(HeadIndex {
                 id: HeadId::default(),
                 grace_order,
-                pitch: key,
+                pitch,
+                level: pitch.or(instrument.map(|row| Pitch::at_position(row.position))),
+                key: match pitch {
+                    Some(pitch) => Some(HeadKey::Midi(pitch.midi())),
+                    None => instrument.map(|_| HeadKey::Instrument(self.ctx.index.rank(note))),
+                },
                 cue: head.cue,
+                string: head.string,
                 kind,
                 pointer,
                 position: start,
             });
         }
-        let representative = crate::representative_head(entry.heads.iter().map(|head| head.pitch))
+        let representative = crate::representative_head(entry.heads.iter().map(|head| head.level))
             .expect("note or chord has heads");
         entry.representative = Some(representative);
         Ok(entry.heads[representative].position.staff.unwrap())

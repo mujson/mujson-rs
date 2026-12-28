@@ -6,31 +6,45 @@ pub(super) enum Content {
     Text(String),
 }
 
-pub(super) enum SymbolStyle {
-    MajorSeventh,
-    Diminished,
-    HalfDiminished,
-    Augmented,
+/// The parts of a chord symbol that `use-symbols` prints as signs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SymbolStyle {
+    major_seventh: bool,
+    minor: bool,
+    diminished: bool,
+    half_diminished: bool,
+    augmented: bool,
 }
 
 impl SymbolStyle {
-    pub(super) fn write(self, of: String) -> HarmonyStyle {
-        let mut style = HarmonyStyle {
-            of,
-            major_seventh: None,
-            minor: None,
-            diminished: None,
-            half_diminished: None,
-            augmented: None,
-            note_names: None,
+    fn of(quality: &str) -> Option<Self> {
+        let half_diminished = quality == "m7b5";
+        let style = Self {
+            major_seventh: quality.contains("maj") || quality.contains("Maj"),
+            minor: quality.starts_with('m') && !quality.starts_with("maj") && !half_diminished,
+            diminished: quality.starts_with("dim"),
+            half_diminished,
+            augmented: quality.starts_with("aug"),
         };
-        match self {
-            Self::MajorSeventh => style.major_seventh = Some("triangle".into()),
-            Self::Diminished => style.diminished = Some("circle".into()),
-            Self::HalfDiminished => style.half_diminished = Some("slashed_circle".into()),
-            Self::Augmented => style.augmented = Some("plus".into()),
+        (style.major_seventh
+            || style.minor
+            || style.diminished
+            || style.half_diminished
+            || style.augmented)
+            .then_some(style)
+    }
+
+    pub(super) fn write(self, of: String) -> HarmonyStyle {
+        let sign = |used: bool, sign: &str| used.then(|| sign.to_owned());
+        HarmonyStyle {
+            of,
+            major_seventh: sign(self.major_seventh, "triangle"),
+            minor: sign(self.minor, "minus"),
+            diminished: sign(self.diminished, "circle"),
+            half_diminished: sign(self.half_diminished, "slashed_circle"),
+            augmented: sign(self.augmented, "plus"),
+            note_names: None,
         }
-        style
     }
 }
 
@@ -123,16 +137,30 @@ fn raw_label(node: Xml<'_, '_>, modifiers: &str) -> String {
     label
 }
 
+/// The label as printed text, with the characters of music fonts as glyphs.
+fn printed(label: &str) -> String {
+    let mut text = mujson_core::PrintedText::default();
+    presentation::append(&mut text, label.trim(), mujson_core::Emphasis::Plain);
+    text.to_string()
+}
+
 pub(super) fn read(node: Xml<'_, '_>, notices: &mut Vec<Diagnostic>) -> Result<Content> {
+    if let Some(frame) = child(node, "frame") {
+        notices.push(xml::notice(
+            frame,
+            MUSICXML_FRET_DIAGRAM_LOSS,
+            "Left out the fret diagram of a chord symbol; MuJSON has none",
+        ));
+    }
     if let Some(chord) = chord(node)? {
         return Ok(chord);
     }
     notices.push(xml::notice(
         node,
         MUSICXML_HARMONY_AS_TEXT,
-        "Source harmony is outside the chord-symbol vocabulary and retains its inscription as text",
+        "MuJSON cannot write this chord symbol. Kept its printed name as text",
     ));
-    Ok(Content::Text(xml::text(&raw_label(node, ""))))
+    Ok(Content::Text(printed(&raw_label(node, ""))))
 }
 
 fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
@@ -140,7 +168,7 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
     let Some(kind) = kinds.next().filter(|_| kinds.next().is_none()) else {
         return Ok(None);
     };
-    if children(node, "root").count() > 1 || child(node, "frame").is_some() {
+    if children(node, "root").count() > 1 {
         return Ok(None);
     }
     let raw = kind.text().unwrap_or("").trim();
@@ -177,7 +205,7 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
                 at(
                     degree_value,
                     INVALID_MUSICXML_HARMONY,
-                    "Chord degree requires an integer",
+                    "Give the degree of this chord as a whole number",
                 )
             })?;
         let prefix = match degree_type.text().map(str::trim) {
@@ -200,7 +228,8 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
                 return Err(at(
                     degree,
                     UNSUPPORTED_MUSICXML_HARMONY_DEGREE_TEXT,
-                    "Degree text must be completely omitted or explicitly empty on an unaltered degree",
+                    "MuJSON cannot print separate text for a chord degree. Remove the text \
+                     attributes on degree-value and degree-type",
                 ));
             }
         }
@@ -214,7 +243,7 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
         return Err(at(
             kind,
             UNSUPPORTED_MUSICXML_HARMONY_DEGREE_TEXT,
-            "Hidden degrees require one complete explicit suffix for the chord",
+            "To hide chord degrees, hide them all and give the whole suffix as text",
         ));
     }
     let modifiers = if modifiers.is_empty() {
@@ -236,7 +265,7 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
             at(
                 inversion,
                 INVALID_MUSICXML_HARMONY,
-                "Chord inversion must be a nonnegative integer",
+                "Number the inversion of this chord with a whole number starting at zero",
             )
         })?;
         mujson_core::interop::harmony_with_inversion(&symbol, index)
@@ -248,17 +277,17 @@ fn chord(node: Xml<'_, '_>) -> Result<Option<Content>> {
     };
     let text = match kind.attribute("use-symbols") {
         Some("yes") => {
-            let style = match quality {
-                "aug" | "aug7" => Some(SymbolStyle::Augmented),
-                "dim" | "dim7" => Some(SymbolStyle::Diminished),
-                "m7b5" => Some(SymbolStyle::HalfDiminished),
-                "maj7" | "maj9" | "maj11" | "maj13" | "mMaj7" => Some(SymbolStyle::MajorSeventh),
-                _ => None,
+            // An altered fifth can make another chord of it, which has its own signs.
+            let printed = if value.contains("m7b5") {
+                "m7b5"
+            } else {
+                quality
             };
+            let style = SymbolStyle::of(printed);
             let text = style.is_none().then(|| xml::text(&value));
             return Ok(Some(Content::Chord(value, text, style)));
         }
-        _ if kind.has_attribute("text") => Some(xml::text(&raw_label(
+        _ if kind.has_attribute("text") => Some(printed(&raw_label(
             node,
             if hidden > 0 { "" } else { &modifiers },
         ))),

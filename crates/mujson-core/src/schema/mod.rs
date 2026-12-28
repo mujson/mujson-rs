@@ -15,100 +15,52 @@ use crate::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-macro_rules! record_class {
-    (Appearance) => {
-        crate::order::RecordClass::Appearance
+// Only records with special checks need a class of their own.
+macro_rules! record_classes {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        pub(crate) enum RecordClass { $($name,)+ Ordinary }
+
+        macro_rules! record_class {
+            $(($name) => { crate::schema::RecordClass::$name };)+
+            ($other:ident) => { crate::schema::RecordClass::Ordinary };
+        }
     };
-    (Barline) => {
-        crate::order::RecordClass::Barline
-    };
-    (Chord) => {
-        crate::order::RecordClass::Chord
-    };
-    (Clef) => {
-        crate::order::RecordClass::Clef
-    };
-    (CountedEnding) => {
-        crate::order::RecordClass::CountedEnding
-    };
-    (Document) => {
-        crate::order::RecordClass::Document
-    };
-    (Dynamic) => {
-        crate::order::RecordClass::Dynamic
-    };
-    (Figure) => {
-        crate::order::RecordClass::Figure
-    };
-    (FiguredBass) => {
-        crate::order::RecordClass::FiguredBass
-    };
-    (GlobalStyle) => {
-        crate::order::RecordClass::GlobalStyle
-    };
-    (GraceChord) => {
-        crate::order::RecordClass::GraceChord
-    };
-    (GraceNote) => {
-        crate::order::RecordClass::GraceNote
-    };
-    (Hairpin) => {
-        crate::order::RecordClass::Hairpin
-    };
-    (Harmony) => {
-        crate::order::RecordClass::Harmony
-    };
-    (Head) => {
-        crate::order::RecordClass::Head
-    };
-    (Jump) => {
-        crate::order::RecordClass::Jump
-    };
-    (LyricLine) => {
-        crate::order::RecordClass::LyricLine
-    };
-    (MarkStyle) => {
-        crate::order::RecordClass::MarkStyle
-    };
-    (Measure) => {
-        crate::order::RecordClass::Measure
-    };
-    (Music) => {
-        crate::order::RecordClass::Music
-    };
-    (Note) => {
-        crate::order::RecordClass::Note
-    };
-    (OmissionHeads) => {
-        crate::order::RecordClass::OmissionHeads
-    };
-    (OmissionRange) => {
-        crate::order::RecordClass::OmissionRange
-    };
-    (OssiaStyle) => {
-        crate::order::RecordClass::OssiaStyle
-    };
-    (PartStyle) => {
-        crate::order::RecordClass::PartStyle
-    };
-    (Rehearsal) => {
-        crate::order::RecordClass::Rehearsal
-    };
-    (Repeat) => {
-        crate::order::RecordClass::Repeat
-    };
-    (Syllable) => {
-        crate::order::RecordClass::Syllable
-    };
-    (Tempo) => {
-        crate::order::RecordClass::Tempo
-    };
-    (TextDirection) => {
-        crate::order::RecordClass::TextDirection
-    };
-    ($other:ident) => {
-        crate::order::RecordClass::Ordinary
-    };
+}
+
+record_classes! {
+    Appearance,
+    Barline,
+    Chord,
+    Clef,
+    CountedEnding,
+    Document,
+    Dynamic,
+    Figure,
+    FiguredBass,
+    GlobalStyle,
+    GraceChord,
+    GraceNote,
+    Hairpin,
+    Harmony,
+    Head,
+    Instrument,
+    Jump,
+    LyricLine,
+    MarkStyle,
+    Measure,
+    Music,
+    Note,
+    OmissionHeads,
+    OmissionRange,
+    OssiaStyle,
+    PartStyle,
+    Rehearsal,
+    Repeat,
+    Staff,
+    Syllable,
+    Tempo,
+    TextDirection,
 }
 
 // The descriptions of the fields that mean the same in every record that has them. A record that
@@ -121,6 +73,7 @@ macro_rules! common_field {
     (of default) => { "The first and last measure of the repeat whose passes `times` counts; omitted, by rule `pass_set_of`." };
     (at default) => { "The cut in the measure: an offset in quarter notes such as `3/2`, or `end`." };
     (fingering default) => { "The fingering: digits, joined by hyphens for a change of finger, separated by spaces." };
+    (string default) => { "The number of the string on which the head is played, counted from 1." };
     (graces default) => { "The grace notes played before the item." };
     (tail_graces default) => { "The grace notes played after the item." };
     (after_graces default) => { "Whether the sign applies after the grace notes at its cut." };

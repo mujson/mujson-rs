@@ -453,6 +453,13 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// A reference to a record of the same part.
+    pub(crate) fn reference_in_part(&mut self, name: &str, path: &Path, target: Target) {
+        let part = path.part().or(self.part);
+        let owner = part.map(Owner::Part).unwrap_or_default();
+        self.reference(name, path, target, owner);
+    }
+
     pub(crate) fn reference(&mut self, name: &str, path: &Path, target: Target, owner: Owner) {
         self.references.push(Reference {
             name: name.into(),
@@ -833,11 +840,11 @@ pub(crate) fn written_order(fields: &Map<String, Value>, keys: &[&str]) -> Optio
 pub(crate) fn field_order<T: Wire + 'static>(
     fields: &mut Map<String, Value>,
     original: Option<Vec<String>>,
-    kind: crate::order::RecordClass,
+    kind: crate::schema::RecordClass,
     path: &Path,
     ctx: &mut Context<'_>,
 ) {
-    use crate::order::RecordClass;
+    use crate::schema::RecordClass;
     let keys = T::FIELDS;
     let mut specialized = Vec::new();
     let keys = if kind == RecordClass::MarkStyle
@@ -986,7 +993,12 @@ pub(crate) fn field<T: Wire>(
             ),
         };
         let message = format!("{} is missing. {what}.", message::quote(key));
-        ctx.doubtful.lose(T::KINDS, ctx.part_of(parent));
+        // Of all records only an instrument needs a name.
+        let lost = match key {
+            "id" => Kinds::of(RecordKind::Instrument),
+            _ => T::KINDS,
+        };
+        ctx.doubtful.lose(lost, ctx.part_of(parent));
         return Err(Fault::new(
             code.unwrap_or(INVALID_JSON),
             parent.field(key),

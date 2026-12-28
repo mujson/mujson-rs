@@ -670,6 +670,41 @@ pub(crate) fn ending_label(times: impl IntoIterator<Item = impl fmt::Display>) -
     numbers.collect::<Vec<_>>().join(", ")
 }
 
+/// A label supplied by the kind of span or its octave sign.
+pub enum SpanLabel {
+    /// An unstyled letter.
+    Letter(&'static str),
+    /// A named musical sign.
+    Glyph(&'static str),
+}
+
+/// The label printed when a span supplies no text (presentation, Section 6.3).
+pub fn span_label(kind: &str, sign: Option<&str>) -> Option<SpanLabel> {
+    match kind {
+        "hammer_on" => Some(SpanLabel::Letter("H")),
+        "pull_off" => Some(SpanLabel::Letter("P")),
+        "octave_line" => Some(SpanLabel::Glyph(match sign? {
+            "8va" => "ottavaAlta",
+            "8vb" => "ottavaBassaVb",
+            "15ma" => "quindicesimaAlta",
+            "15mb" => "quindicesimaBassaMb",
+            "22ma" => "ventiduesimaAlta",
+            "22mb" => "ventiduesimaBassaMb",
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
+/// The default words for a jump to a boundary of the score.
+pub fn jump_label(to: &str) -> Option<&'static str> {
+    match to {
+        "start" => Some("D.C."),
+        "end" => Some("Fine"),
+        _ => None,
+    }
+}
+
 /// Whether a jump's complete text is exactly `D.C.`, `D.S.` or `Fine` (in any
 /// emphasis) and names another kind of destination than the jump's `to`.
 pub(crate) fn route_text_mismatch(text: &str, to: &crate::schema::JumpDestination) -> bool {
@@ -689,13 +724,10 @@ pub(crate) fn route_text_mismatch(text: &str, to: &crate::schema::JumpDestinatio
         JumpDestination::Boundary(ScoreBoundary::End) => "end",
         JumpDestination::Target(_) => "target",
     };
-    let named = match characters.as_str() {
-        "D.C." => "start",
-        "Fine" => "end",
-        "D.S." => "target",
-        _ => return false,
-    };
-    named != destination
+    ["start", "end"]
+        .into_iter()
+        .any(|place| place != destination && jump_label(place) == Some(characters.as_str()))
+        || characters == "D.S." && destination != "target"
 }
 
 /// The printed glyphs of a concrete dynamic value.

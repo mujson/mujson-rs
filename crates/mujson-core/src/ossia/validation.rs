@@ -245,9 +245,16 @@ impl OssiaModel {
                     .flatten()
                     .map(|row| (row.scope.as_deref(), row.at.as_deref()))
                     .enumerate();
+                let time = context
+                    .time
+                    .iter()
+                    .flatten()
+                    .map(|row| (Some(row.scope.as_str()), None))
+                    .enumerate();
                 for (kind, i, (staff, at)) in clef
                     .map(|(i, row)| (crate::schema::ContextKind::Clef, i, row))
                     .chain(key.map(|(i, row)| (crate::schema::ContextKind::Key, i, row)))
+                    .chain(time.map(|(i, row)| (crate::schema::ContextKind::Time, i, row)))
                 {
                     let Some(group) = staff.and_then(|staff| self.group_for_staff(staff)) else {
                         continue;
@@ -256,7 +263,8 @@ impl OssiaModel {
                     if kind == crate::schema::ContextKind::Clef {
                         clefs.entry(group).or_default().push(at);
                     }
-                    if kind == crate::schema::ContextKind::Key || !self.contains(group, at, index) {
+                    if kind != crate::schema::ContextKind::Clef || !self.contains(group, at, index)
+                    {
                         out.push(Fault::new(
                             UNSUPPORTED_OSSIA_CONTENT,
                             format!("{path}/context/{}/{i}", kind.table()),

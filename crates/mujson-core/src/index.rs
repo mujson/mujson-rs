@@ -5,8 +5,9 @@ mod rhythm;
 
 pub(crate) use measure::build as build_measures;
 pub(crate) use measure::{default_count, default_groups};
-pub use measure::{BeatGrid, MeasureIndex, MeasureNumbering};
+pub use measure::{MeasureIndex, MeasureNumbering};
 pub(crate) use rhythm::HeadId;
+pub(crate) use rhythm::HeadKey;
 pub(crate) use rhythm::{build as build_voices, VoiceOwner};
 pub use rhythm::{GraceAttachment, HeadIndex, ItemIndex, ItemKind, VoiceIndex};
 
@@ -14,6 +15,13 @@ use crate::decode::{Context, Result};
 use crate::names::Index;
 use crate::scalar::{position, Cut, Rational};
 use crate::Fault;
+
+/// What the heads of an unpitched instrument have from it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InstrumentIndex {
+    pub(crate) position: i8,
+    pub(crate) notehead: crate::schema::NoteheadShape,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CutSide {
@@ -206,7 +214,7 @@ impl Index {
 
 /// Reports the errors of the measures and of the voices in them.
 pub(crate) fn build(music: &mut crate::schema::Music, ctx: &mut Context<'_>) {
-    measure::build(&mut music.measures, ctx);
+    measure::build(&music.parts, &mut music.measures, ctx);
     let owners = music.parts.iter().enumerate().flat_map(|(part, row)| {
         row.voices
             .iter()

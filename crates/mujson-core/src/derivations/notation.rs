@@ -1,4 +1,5 @@
 mod beams;
+mod beat_groups;
 mod curves;
 mod marks;
 
@@ -6,7 +7,7 @@ use super::*;
 use crate::{GraceAttachment, ItemKind, RecordKind, WrittenPosition};
 use std::collections::BTreeSet;
 
-pub(super) use beams::{beam_grouping, beam_hooks, cross_staff_membership};
+pub(super) use beams::{beam_grouping, beam_hooks};
 pub(super) use curves::{
     dot_placement, overlap_voice_rank, slur_placement, tie_placement, tie_start_visible,
     voice_rank, voice_side,
@@ -36,14 +37,65 @@ impl Stem {
 }
 
 type Heights = Option<(i16, i16)>;
-type LaneKey = (usize, usize, usize);
+type StaffKey = (usize, usize);
+type Activity = BTreeMap<usize, Vec<(Rational, Rational)>>;
 
-fn extreme_direction(heights: Heights) -> Stem {
-    let (low, high) = heights.unwrap_or((4, 4));
+fn active(times: &[(Rational, Rational)], start: Rational, end: Rational) -> bool {
+    let i = times.partition_point(|&(_, finish)| finish <= start);
+    times.get(i).is_some_and(|&(at, _)| at < end)
+}
+
+/// The active hosts keep their declaration order. Ossia heights are compared
+/// over the ossia, but only the hosts present in this interval take a place.
+fn ordered_voices(
+    activity: &Activity,
+    guests: Option<&BTreeMap<usize, usize>>,
+    tops: &BTreeMap<(usize, usize), curves::Tops>,
+    staff: usize,
+    start: Rational,
+    end: Rational,
+) -> Vec<usize> {
+    let mut voices = Vec::new();
+    let mut active_guests = Vec::new();
+    for (&voice, times) in activity {
+        if !active(times, start, end) {
+            continue;
+        }
+        if let Some(&group) = guests.and_then(|rows| rows.get(&voice)) {
+            active_guests.push((voice, group));
+        } else {
+            voices.push(voice);
+        }
+    }
+    if active_guests.is_empty() {
+        return voices;
+    }
+    let hosts = voices.clone();
+    for (guest, ossia) in active_guests {
+        let tops = &tops[&(ossia, staff)];
+        let above = |host: usize| curves::outranks(tops, guest, host);
+        let above_all = tops.contains_key(&guest)
+            && hosts
+                .iter()
+                .all(|&host| !tops.contains_key(&host) || above(host));
+        let below = hosts.iter().find(|&&host| above_all || above(host));
+        let place = below.and_then(|below| voices.iter().position(|voice| voice == below));
+        voices.insert(place.unwrap_or(voices.len()), guest);
+    }
+    voices
+}
+
+/// The extreme rule for heads on a staff (presentation, Section 8.5).
+fn extreme_direction(input: &Inputs<'_>, staff: usize, heights: Heights) -> Stem {
+    if input.tablatures().own(staff).is_some() {
+        return Stem::Up;
+    }
+    let middle = input.middle(staff);
+    let (low, high) = heights.map_or((middle, middle), |(low, high)| (low.into(), high.into()));
     let up = if low == high {
-        low < 4
+        low < middle
     } else {
-        (low - 4).abs() > (high - 4).abs()
+        (low - middle).abs() > (high - middle).abs()
     };
     if up {
         Stem::Up
@@ -63,8 +115,9 @@ fn heights(pitches: impl Iterator<Item = i16>) -> Heights {
 #[derive(Debug)]
 pub(crate) struct Notation {
     beams: beams::Beams,
-    /// The active voices of each staff in the order of `voice_rank`.
-    lanes: BTreeMap<LaneKey, Vec<usize>>,
+    /// Carrier, printed staff and voices active over the item or primary beam.
+    ranks: Vec<(String, usize, Vec<usize>)>,
+    dots_below: BTreeSet<String>,
     stems: BTreeMap<String, Stem>,
     defaults: BTreeMap<String, Stem>,
     shared: BTreeMap<String, Stem>,
@@ -124,7 +177,7 @@ fn forced_stem(input: &Inputs<'_>, position: WrittenPosition) -> Option<Stem> {
 /// spelling among its heads on that staff, the first written among equals.
 /// It carries the stem, beam and hooks of the portion.
 pub(crate) fn portion_carrier<'a>(heads: &[&'a HeadIndex]) -> &'a HeadIndex {
-    heads[crate::scalar::representative_head(heads.iter().map(|head| head.pitch))
+    heads[crate::scalar::representative_head(heads.iter().map(|head| head.level))
         .expect("a staff portion has heads")]
 }
 
@@ -152,24 +205,24 @@ impl Notation {
                 .get(head.pointer.as_str())
                 .and_then(|row| row.height)
         };
-        let mut lanes = BTreeMap::<LaneKey, Vec<_>>::new();
+        let mut activity = BTreeMap::<StaffKey, Activity>::new();
         let mut overlap = curves::Overlap::new();
         let mut graces = curves::GraceHeads::new();
         // The ossia voices printed on the staff of their host, with their ossia.
-        let mut guests = BTreeMap::<LaneKey, BTreeMap<_, _>>::new();
+        let mut guests = BTreeMap::<StaffKey, BTreeMap<_, _>>::new();
         for (_, item, head) in input.heads() {
             let at = head.position;
             let staff = printed_staff(input, head);
-            let pitch = pitches.heads[head.pointer.as_str()].written;
+            let level = pitches.heads[head.pointer.as_str()].level;
             if item.grace.is_some() {
                 graces
                     .entry((at.measure, staff))
                     .or_default()
-                    .push((at, pitch));
+                    .push((at, level));
                 continue;
             }
             let rank = at.voice.unwrap();
-            let lane = (at.measure, at.part.unwrap(), staff);
+            let lane = (at.part.unwrap(), staff);
             if staff != written_staff(head) {
                 let own = input.staff(written_staff(head));
                 let ossia = own.and_then(|name| input.routes.ossias().group_for_staff(name));
@@ -178,10 +231,11 @@ impl Notation {
                     .or_default()
                     .insert(rank, ossia.expect("a staff printed on its host"));
             }
-            let voices = lanes.entry(lane).or_default();
-            if !voices.contains(&rank) {
-                voices.push(rank);
-            }
+            let bar = input.index().measures()[at.measure].start;
+            let times = activity.entry(lane).or_default().entry(rank).or_default();
+            let start = bar.checked_add(item.onset).expect("checked onset");
+            let end = bar.checked_add(item.end).expect("checked end");
+            times.push((start, end));
             if head.kind != RecordKind::Rest {
                 overlap
                     .entry((at.measure, staff))
@@ -190,12 +244,13 @@ impl Notation {
                         start: item.onset,
                         end: item.end,
                         voice: rank,
-                        pitch,
+                        level,
                     });
             }
         }
-        for voices in lanes.values_mut() {
-            voices.sort_unstable();
+        for times in activity.values_mut().flat_map(|staff| staff.values_mut()) {
+            times.sort_unstable();
+            times.dedup();
         }
         for heads in overlap.values_mut() {
             heads.sort_by_key(|head| (head.start, head.end));
@@ -205,11 +260,8 @@ impl Notation {
         // first that it outranks, or else after them all.
         let mut tops = BTreeMap::new();
         for (lane, guests) in &guests {
-            let voices = lanes.get_mut(lane).unwrap();
-            voices.retain(|voice| !guests.contains_key(voice));
-            let hosts = voices.clone();
-            for (&guest, &ossia) in guests {
-                let tops = tops.entry((ossia, lane.2)).or_insert_with(|| {
+            for &ossia in guests.values() {
+                tops.entry((ossia, lane.1)).or_insert_with(|| {
                     let ossia = &input.routes.ossias().groups()[ossia];
                     let range = curves::Interval {
                         from: ossia.from,
@@ -217,16 +269,8 @@ impl Notation {
                         through_end: false,
                         graces: None,
                     };
-                    curves::tops(input.index(), &overlap, &graces, lane.2, range)
+                    curves::tops(input.index(), &overlap, &graces, lane.1, range)
                 });
-                let above = |host: usize| curves::outranks(tops, guest, host);
-                let above_all = tops.contains_key(&guest)
-                    && hosts
-                        .iter()
-                        .all(|&host| !tops.contains_key(&host) || above(host));
-                let below = hosts.iter().find(|&&host| above_all || above(host));
-                let place = below.and_then(|below| voices.iter().position(|voice| voice == below));
-                voices.insert(place.unwrap_or(voices.len()), guest);
             }
         }
 
@@ -250,7 +294,11 @@ impl Notation {
                 continue;
             };
             let default = forced_stem(input, first.position).unwrap_or_else(|| {
-                extreme_direction(heights(members.iter().filter_map(|head| height(head))))
+                extreme_direction(
+                    input,
+                    written_staff(first),
+                    heights(members.iter().filter_map(|head| height(head))),
+                )
             });
             let stem = row.direction.unwrap_or(default);
             shared.extend(members.iter().map(|head| (head.pointer.clone(), stem)));
@@ -258,6 +306,8 @@ impl Notation {
             shared_rules.push((names[0].clone(), default));
         }
         let beams = beams::Beams::new(input, &shared);
+        let mut voice_ranks = Vec::new();
+        let mut dots_below = BTreeSet::new();
         let mut stems = BTreeMap::new();
         let mut defaults = BTreeMap::new();
         for (voice, item) in input.items() {
@@ -267,9 +317,45 @@ impl Notation {
                 let key = first.pointer.as_str();
                 let at = first.position;
                 let explicit = written_stem(input, &heads);
-                let ranks = lanes
-                    .get(&(at.measure, at.part.unwrap(), printed_staff(input, first)))
-                    .filter(|ranks| ranks.contains(&at.voice.unwrap()));
+                let lane = (
+                    at.part.expect("an indexed part"),
+                    printed_staff(input, first),
+                );
+                let main = match item.grace {
+                    Some(GraceAttachment::Before(host) | GraceAttachment::After(host)) => {
+                        &voice.items[host]
+                    }
+                    None => item,
+                };
+                let bar = input.index().measures()[at.measure].start;
+                let onset = bar.checked_add(main.onset).expect("checked onset");
+                let finish = bar.checked_add(main.end).expect("checked end");
+                let (start, end) = beams
+                    .components
+                    .get(key)
+                    .filter(|_| item.grace.is_none())
+                    .map_or((onset, finish), |beam| (beam.start, beam.end));
+                let own = at.voice.expect("an indexed voice");
+                let present = activity.get(&lane).map(|events| {
+                    ordered_voices(events, guests.get(&lane), &tops, lane.1, start, end)
+                });
+                let others = present
+                    .as_ref()
+                    .is_some_and(|voices| voices.iter().any(|voice| *voice != own));
+                // A grace on another staff than its host has no rank there.
+                let order = present.filter(|order| order.contains(&own));
+                let ranks = order.as_deref();
+                let extreme = || {
+                    extreme_direction(
+                        input,
+                        staff,
+                        beams
+                            .extremes
+                            .get(key)
+                            .copied()
+                            .or_else(|| heights(heads.iter().filter_map(|head| height(head)))),
+                    )
+                };
                 let default = if let Some(&shared) = shared_defaults.get(key) {
                     shared
                 } else if first.kind == RecordKind::Rest || !kind.is_some_and(has_stem) {
@@ -285,25 +371,27 @@ impl Notation {
                 } else if let Some(ranks) = ranks.filter(|ranks| ranks.len() > 1) {
                     if at.voice == ranks.first().copied() {
                         Stem::Up
-                    } else if at.voice == ranks.last().copied() {
-                        Stem::Down
                     } else {
-                        extreme_direction(heights(heads.iter().filter_map(|head| height(head))))
+                        Stem::Down
                     }
                 } else if ranks.is_some_and(|ranks| ranks.len() == 1)
-                    && matches!(item.grace, Some(GraceAttachment::Before(host)) if voice.items[host].heads.iter().any(|head| written_staff(head) == staff))
+                    && matches!(item.grace, Some(GraceAttachment::Before(host)) if voice.items[host].heads.iter().any(|head| printed_staff(input,head) == lane.1))
                 {
                     Stem::Up
                 } else {
-                    extreme_direction(
-                        beams
-                            .extremes
-                            .get(key)
-                            .copied()
-                            .or_else(|| heights(heads.iter().filter_map(|head| height(head)))),
-                    )
+                    extreme()
                 };
                 let actual = shared.get(key).copied().or(explicit).unwrap_or(default);
+                let first = ranks.is_some_and(|voices| voices.first() == Some(&own));
+                if input.rhythm(item).dots() > 0
+                    && others
+                    && (actual == Stem::Down || (actual == Stem::None && !first))
+                {
+                    dots_below.extend(heads.iter().map(|head| head.pointer.clone()));
+                }
+                if let Some(order) = order {
+                    voice_ranks.push((portion_carrier(&heads).pointer.clone(), lane.1, order));
+                }
                 for head in heads {
                     defaults.insert(head.pointer.clone(), default);
                     stems.insert(head.pointer.clone(), actual);
@@ -312,7 +400,8 @@ impl Notation {
         }
         Self {
             beams,
-            lanes,
+            ranks: voice_ranks,
+            dots_below,
             stems,
             defaults,
             shared,
@@ -450,6 +539,9 @@ pub(crate) fn tuplets<'a>(input: &Inputs<'a>) -> impl Iterator<Item = Tuplet<'a>
 
 impl Tuplet<'_> {
     pub(crate) fn default_bracket(&self, input: &Inputs<'_>) -> bool {
+        let bar = input.index().measures()[self.head.position.measure].start;
+        let start = bar.checked_add(self.item.onset).expect("checked onset");
+        let end = bar.checked_add(self.item.end).expect("checked end");
         let beams = &input.notation().beams;
         let mut heads = self.items().flat_map(|item| &item.heads);
         !heads
@@ -457,8 +549,8 @@ impl Tuplet<'_> {
             .and_then(|head| beams.components.get(head.pointer.as_str()))
             .is_some_and(|component| {
                 component.members == heads.clone().count() + 1
-                    && component.start == self.item.onset
-                    && component.end == self.item.end
+                    && component.start == start
+                    && component.end == end
                     && heads
                         .all(|head| beams.components.get(head.pointer.as_str()) == Some(component))
             })
@@ -479,7 +571,10 @@ pub(super) fn tuplet_placement(input: &Inputs<'_>) -> Values {
                 .flat_map(|item| &item.heads)
                 .map(|head| input.notation().stem(head))
                 .filter(|&stem| stem != Stem::None);
-            let below = stems.next() == Some(Stem::Down) && stems.all(|stem| stem == Stem::Down);
+            let part = &input.document.music.parts[tuplet.head.position.part.unwrap()];
+            let below = !super::presentation::single_staff_with_lyrics(input, part)
+                && stems.next() == Some(Stem::Down)
+                && stems.all(|stem| stem == Stem::Down);
             prediction(
                 tuplet.address(input),
                 json!(if below {
@@ -501,10 +596,7 @@ pub(crate) fn shared_head_groups<'a>(
         if item.grace.is_some() || head.kind == RecordKind::Rest {
             continue;
         }
-        let Some(pitch) = input.pitches().heads[head.pointer.as_str()].written else {
-            result.push((head.pointer.as_str(), Vec::new()));
-            continue;
-        };
+        let level = input.pitches().heads[head.pointer.as_str()].level;
         let kind = input.rhythm(item).written_type().unwrap();
         let style = input.addressed_style::<NoteheadStyle>(&head.pointer);
         let event = input.addressed_style::<EventStyle>(&head.pointer);
@@ -516,28 +608,34 @@ pub(crate) fn shared_head_groups<'a>(
             } else {
                 NotationSize::Full
             });
-        let family = match kind {
-            WrittenValue::Whole
-            | WrittenValue::Breve
-            | WrittenValue::Long
-            | WrittenValue::Maxima => kind.as_str(),
-            _ => "ordinary",
-        };
         let shape = style
             .and_then(|row| row.shape)
-            .unwrap_or(NoteheadShape::Normal);
-        let filled = style
-            .and_then(|row| row.filled)
-            .unwrap_or_else(|| basic::filled(kind));
-        // Heads share by the glyph they print: an explicit default glyph
-        // prints the same as no override.
-        let printed = style
-            .and_then(|row| row.smufl.as_deref())
-            .or_else(|| crate::appearance::notehead_glyph(kind, shape, filled));
-        let glyph = (family, shape.as_str(), filled, size.as_str(), printed);
+            .unwrap_or_else(|| basic::notehead(input, input.head(item, head).note));
+        let staff = written_staff(head);
+        let tablature = input.tablatures().own(staff);
+        let fret = tablature.and_then(|tablature| tablature.fret(head));
+        let notehead = tablature.is_none().then(|| {
+            let family = match kind {
+                WrittenValue::Whole
+                | WrittenValue::Breve
+                | WrittenValue::Long
+                | WrittenValue::Maxima => kind.as_str(),
+                _ => "ordinary",
+            };
+            let filled = style
+                .and_then(|row| row.filled)
+                .unwrap_or_else(|| basic::filled(kind));
+            // Heads share by the glyph they print: an explicit default glyph
+            // prints the same as no override.
+            let printed = style
+                .and_then(|row| row.smufl.as_deref())
+                .or_else(|| crate::appearance::notehead_glyph(kind, shape, filled));
+            (family, filled, printed)
+        });
+        let look = (shape.as_str(), size.as_str(), notehead, fret);
         let at = head.position;
         groups
-            .entry((at.measure, at.offset, written_staff(head), pitch, glyph))
+            .entry((at.measure, at.offset, staff, level, look))
             .or_default()
             .push((at, head.pointer.as_str()));
     }

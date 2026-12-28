@@ -219,9 +219,85 @@ impl Origins {
             } else {
                 INVALID_MUSICXML_TIE
             };
+            if let Some(message) = diagnostic
+                .location
+                .filter(|_| diagnostic.code == INVALID_MUSICXML_TIE)
+                .and_then(|location| broken_tie(note_at(root, location)?))
+            {
+                diagnostic.message = message;
+            }
             diagnostic.pointer.clear();
         }
     }
+}
+
+/// The note at a place of the source, or around it.
+fn note_at<'a, 'i>(root: Xml<'a, 'i>, location: (usize, usize)) -> Option<Xml<'a, 'i>> {
+    let elements: Vec<_> = root.descendants().filter(Xml::is_element).collect();
+    let index = elements.partition_point(|row| xml::location(*row) < location);
+    elements
+        .get(index)?
+        .ancestors()
+        .find(|row| row.has_tag_name("note"))
+}
+
+/// Says with the pitches of the source why the tie that starts at a note does not reach its end.
+pub(super) fn broken_tie(note: Xml<'_, '_>) -> Option<String> {
+    let spelled = |note: Xml<'_, '_>| {
+        let pitch = child(note, "pitch")?;
+        let alter = match value(pitch, "alter") {
+            Some("1") => "#",
+            Some("2") => "##",
+            Some("-1") => "b",
+            Some("-2") => "bb",
+            _ => "",
+        };
+        Some((
+            format!("{}{alter}", value(pitch, "step")?),
+            value(pitch, "octave")?.to_owned(),
+        ))
+    };
+    let (step, octave) = spelled(note)?;
+    let measure = note.parent_element()?;
+    let voice = value(note, "voice");
+    let mut later = note
+        .next_siblings()
+        .skip(1)
+        .chain(
+            measure
+                .next_siblings()
+                .skip(1)
+                .flat_map(|bar| bar.children()),
+        )
+        .filter(|row| row.has_tag_name("note") && value(*row, "voice") == voice)
+        .skip_while(|row| child(*row, "chord").is_some());
+    let next = later.next()?;
+    let mut heads = vec![next];
+    heads.extend(later.take_while(|row| child(*row, "chord").is_some()));
+    let pitches: Vec<_> = heads.into_iter().filter_map(spelled).collect();
+    let same = pitches.contains(&(step.clone(), octave.clone()));
+    let far = pitches
+        .iter()
+        .any(|(other, height)| *other == step && *height != octave);
+    let reason = if pitches.is_empty() {
+        "its voice goes on with a rest".to_owned()
+    } else if same {
+        "the next one in its voice does not begin where this note ends".to_owned()
+    } else if far {
+        "its voice continues with the same letter in another octave. Check the octaves \
+         and any octave lines between the notes"
+            .to_owned()
+    } else {
+        let list: Vec<_> = pitches
+            .iter()
+            .map(|(step, octave)| format!("{step}{octave}"))
+            .collect();
+        format!("its voice goes on with {}", list.join(" "))
+    };
+    Some(format!(
+        "The tie from {step}{octave} does not reach another {step}{octave}: {reason}. A \
+         tie joins a note to the next one of its pitch"
+    ))
 }
 
 fn at_ancestor<'a>(sites: &'a BTreeMap<String, Site>, mut pointer: &str) -> Option<&'a Site> {

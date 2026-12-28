@@ -4,7 +4,7 @@ pub(crate) use accidentals::{accidental_display, requirements as accidental_requ
 
 use super::*;
 use crate::routes::RouteCut;
-use crate::{CutSide, OssiaStaffContext, RecordKind, WrittenPosition};
+use crate::{CutSide, OssiaStaffContext, WrittenPosition};
 use std::collections::BTreeSet;
 
 use crate::Pitch;
@@ -20,6 +20,10 @@ pub(crate) struct HeadPitch {
     pub context: OssiaStaffContext,
     pub written: Option<Pitch>,
     pub displayed: Option<Pitch>,
+    /// The pitch as which the printed head is compared with others: its written pitch, or that of
+    /// the position of an unpitched head, its own or its instrument's (presentation, Section 5.2),
+    /// or of the line of a string (Section 5.3).
+    pub level: Option<Pitch>,
     pub height: Option<i16>,
 }
 
@@ -78,9 +82,9 @@ fn cut_only(at: WrittenPosition) -> WrittenPosition {
     WrittenPosition::at(at.measure, at.offset).with_side(at.side)
 }
 
-fn height(context: &OssiaStaffContext, diatonic: i16, unpitched: bool) -> Option<i16> {
-    let clef = context.clef.as_ref()?;
-    let bottom = match clef.name {
+/// The diatonic number of the lowest line under a pitched clef without an octave.
+pub fn lowest_line(clef: crate::schema::ClefKind) -> Option<i16> {
+    Some(match clef {
         crate::schema::ClefKind::Treble => 30,
         crate::schema::ClefKind::Bass => 18,
         crate::schema::ClefKind::Alto => 24,
@@ -90,10 +94,13 @@ fn height(context: &OssiaStaffContext, diatonic: i16, unpitched: bool) -> Option
         crate::schema::ClefKind::BaritoneC | crate::schema::ClefKind::BaritoneF => 20,
         crate::schema::ClefKind::FrenchViolin => 32,
         crate::schema::ClefKind::SubBass => 16,
-        crate::schema::ClefKind::Percussion if unpitched => 30,
-        _ => return None,
-    };
-    Some(diatonic - bottom - 7 * i16::from(clef.octave))
+        crate::schema::ClefKind::Percussion => return None,
+    })
+}
+
+fn height(context: &OssiaStaffContext, diatonic: i16) -> Option<i16> {
+    let clef = context.clef.as_ref()?;
+    Some(diatonic - lowest_line(clef.name)? - 7 * i16::from(clef.octave))
 }
 
 impl Pitches {
@@ -102,7 +109,7 @@ impl Pitches {
         let positions: BTreeMap<_, _> = input
             .style_list::<PositionStyle>()
             .iter()
-            .filter_map(|row| Some((row.of.as_str(), Pitch::parse(&row.pitch)?.diatonic)))
+            .map(|row| (row.of.as_str(), row.position))
             .collect();
         let index = input.index();
         let ossias = input.routes.ossias();
@@ -112,8 +119,10 @@ impl Pitches {
             let staff = head.position.staff.unwrap();
             let staff_name = input.staff(staff).unwrap_or_default();
             let context = ossias.signature_context(staff_name, at, index);
+            let tablature = input.tablatures().own(staff);
             let written = head
                 .pitch
+                .filter(|_| tablature.is_none())
                 .map(|pitch| pitch.written(&context.transposition));
             let displayed = written.map(|mut pitch| {
                 let shift = octaves
@@ -127,25 +136,27 @@ impl Pitches {
                 pitch.diatonic += 7 * shift;
                 pitch
             });
-            let unpitched = head.kind == RecordKind::Unpitched;
-            let position = if unpitched {
-                input
+            let instrument = index.instruments.get(input.head(item, head).note);
+            let position = instrument.map(|row| {
+                let own = input
                     .id_at(&head.pointer)
-                    .and_then(|name| positions.get(name).copied())
-                    .or_else(|| {
-                        let pitch = super::basic::unpitched_position(input.head(item, head).note)?;
-                        Some(Pitch::parse(pitch)?.diatonic)
-                    })
-            } else {
-                displayed.map(|pitch| pitch.diatonic)
-            };
-            let height = position.and_then(|diatonic| height(&context, diatonic, unpitched));
+                    .and_then(|name| positions.get(name));
+                own.copied().unwrap_or(row.position)
+            });
+            let line = tablature
+                .zip(head.string)
+                .map(|(tablature, string)| tablature.height(string));
+            let position = position.or(line);
+            let height = position
+                .map(i16::from)
+                .or_else(|| displayed.and_then(|pitch| height(&context, pitch.diatonic)));
             heads.insert(
                 head.pointer.clone(),
                 HeadPitch {
                     context,
                     written,
                     displayed,
+                    level: written.or(position.map(Pitch::at_position)),
                     height,
                 },
             );
@@ -307,6 +318,7 @@ pub(crate) fn check_written_pitches(
     index: &Index,
     routes: &crate::RouteModel,
 ) -> crate::decode::Result<()> {
+    let tablatures = Tablatures::new(music, index);
     if !music
         .measures
         .iter()
@@ -324,10 +336,11 @@ pub(crate) fn check_written_pitches(
         for voice in &bar.voices {
             for item in &voice.items {
                 for head in &item.heads {
-                    let Some(pitch) = head.pitch else {
+                    let at = head.position;
+                    let on_tablature = tablatures.own(at.staff.expect("indexed staff")).is_some();
+                    let Some(pitch) = head.pitch.filter(|_| !on_tablature) else {
                         continue;
                     };
-                    let at = head.position;
                     let part = music.parts[at.part.unwrap()]
                         .id
                         .as_deref()

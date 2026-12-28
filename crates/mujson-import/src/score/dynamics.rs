@@ -40,7 +40,7 @@ pub(super) fn read(
         out.push(xml::notice(
             node,
             MUSICXML_PRINTED_BLANK_RUN,
-            "Omitted unprinted dynamic text",
+            "Left out unprinted dynamic text",
         ));
         if marks.is_empty() {
             return Ok((None, None));
@@ -57,7 +57,7 @@ pub(super) fn read(
                     return Err(at(
                         mark,
                         INVALID_MUSICXML_APPEARANCE,
-                        "Dynamic cannot have both bracket forms",
+                        "Choose brackets or parentheses for this dynamic marking, not both",
                     ));
                 }
                 (Some("yes"), _) => ("(", ")"),
@@ -82,14 +82,18 @@ pub(super) fn read(
                     at(
                         mark,
                         UNKNOWN_PRINTED_GLYPH,
-                        format!("Unknown SMuFL glyph {name:?}"),
+                        format!(
+                            "MuJSON does not recognize the music symbol {name:?}. Check its SMuFL \
+                         name"
+                        ),
                     )
                 })?;
                 if !raw.trim().is_empty() {
                     let mut notice = xml::notice(
                         mark,
                         MUSICXML_PRINTED_RUN_STYLE_LOSS,
-                        "The smufl name supplies the glyph of this other-dynamics fragment",
+                        "This dynamic marking gives both text and the name of a music symbol. \
+                         Used the symbol",
                     );
                     notice.severity = mujson_core::Severity::Warning;
                     out.push(notice);
@@ -106,7 +110,7 @@ pub(super) fn read(
             return Err(at(
                 mark,
                 INVALID_MUSICXML_DYNAMICS,
-                "Unknown standard dynamic element",
+                "Check the spelling of this dynamic mark",
             ));
         }
         if !close.is_empty() {
@@ -121,14 +125,14 @@ pub(super) fn read(
         return Err(at(
             node,
             INVALID_MUSICXML_DYNAMICS,
-            "Dynamics requires at least one mark",
+            "Add a dynamic mark or leave out the empty group",
         ));
     }
     let (value, text) = interpret(&runs);
     let loss = match (value, text.as_ref()) {
         (None, None) => Some((
             MUSICXML_PRINTED_BLANK_RUN,
-            "Blank dynamic text has no printed inscription",
+            "Left out a dynamic marking with no text",
         )),
         (None, Some(_)) => Some((
             MUSICXML_DYNAMIC_AS_TEXT,
@@ -136,7 +140,7 @@ pub(super) fn read(
         )),
         (Some(_), Some(_)) => Some((
             MUSICXML_DYNAMIC_TEXT_RETAINED,
-            "Retained the standard dynamic value and its custom text",
+            "Kept the standard dynamic value and its custom text",
         )),
         _ => None,
     };

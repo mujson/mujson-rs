@@ -1,8 +1,8 @@
 use crate::codes::*;
 use crate::decode::Context;
-use crate::order::RecordClass::{self, *};
 use crate::path::Path;
 use crate::schema::MarkKind;
+use crate::schema::RecordClass::{self, *};
 use crate::{message, Fault};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -13,21 +13,21 @@ pub(crate) fn check(
     path: &Path,
     ctx: &mut Context<'_>,
 ) {
-    use crate::NoteKind::{self, Pitched};
-    let note = NoteKind::of(
-        fields
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
-    if fields.contains_key("fingering") && note != Pitched {
-        let message = format!(
-            "{} cannot have a fingering. Only a pitched note has one.",
-            noun(note)
-        );
+    let note = fields.get("note").and_then(Value::as_str);
+    let kind = note.map(crate::NoteKind::of);
+    let rest = kind == Some(crate::NoteKind::Rest);
+    if fields.contains_key("fingering") && rest {
         ctx.report(Fault::new(
             INVALID_FINGERING,
             path.field("fingering"),
+            "A rest cannot have a fingering.",
+        ));
+    }
+    if fields.contains_key("string") && kind.is_some_and(|kind| kind != crate::NoteKind::Pitched) {
+        let message = "Only a note with a pitch is played on a string.";
+        ctx.report(Fault::new(
+            INVALID_STRING_NUMBER,
+            path.field("string"),
             message,
         ));
     }
@@ -60,15 +60,15 @@ pub(crate) fn check(
                  that head and not of the chord."
             );
             ctx.report(Fault::new(INVALID_MARK, at, message));
-        } else if let Some(code) = refused(owner, note, tag) {
+        } else if let Some(code) = refused(owner, rest, tag) {
             let owner_noun = if owner == Barline {
                 "A barline"
             } else {
-                noun(note)
+                "A rest"
             };
             let allowed = MarkKind::WORDS.iter().copied().filter(|word| {
                 word.parse()
-                    .is_ok_and(|other| refused(owner, note, other).is_none())
+                    .is_ok_and(|other| refused(owner, rest, other).is_none())
             });
             let allowed: Vec<_> = allowed.map(message::quote).collect();
             let allowed = if allowed.len() <= 4 {
@@ -95,28 +95,18 @@ pub(crate) fn check(
     }
 }
 
-fn noun(note: crate::NoteKind) -> &'static str {
-    match note {
-        crate::NoteKind::Pitched => "A pitched note",
-        crate::NoteKind::Rest => "A rest",
-        crate::NoteKind::Unpitched => "An unpitched note",
-    }
-}
-
-/// The code that refuses a mark on this kind of record.
-fn refused(owner: RecordClass, note: crate::NoteKind, tag: MarkKind) -> Option<&'static str> {
-    use crate::NoteKind::{Rest, Unpitched};
+/// The code that refuses a mark on a barline or a rest.
+fn refused(owner: RecordClass, rest: bool, tag: MarkKind) -> Option<&'static str> {
     let per_head = tag.per_head();
-    match (owner, note, tag) {
-        (Barline, _, MarkKind::Fermata)
-        | (_, Rest, MarkKind::Fermata | MarkKind::BreathMark | MarkKind::Caesura) => None,
-        (Barline, _, _) => Some(INVALID_MARK_TARGET),
-        (_, Rest | Unpitched, MarkKind::LetRing) => Some(INVALID_LET_RING_TARGET),
-        (_, Rest | Unpitched, MarkKind::String) => Some(INVALID_TECHNICAL_MARK_TARGET),
-        (_, Rest, _) if per_head && tag.is_ornament() => Some(INVALID_ORNAMENT_TARGET),
-        (_, Rest, _) if per_head => Some(INVALID_TECHNICAL_MARK_TARGET),
-        (_, Rest, _) => Some(INVALID_NOTATION_ARTICULATION),
-        _ => None,
+    match tag {
+        MarkKind::Fermata => None,
+        _ if owner == Barline => Some(INVALID_MARK_TARGET),
+        MarkKind::BreathMark | MarkKind::Caesura => None,
+        _ if !rest => None,
+        MarkKind::LetRing => Some(INVALID_LET_RING_TARGET),
+        _ if per_head && tag.is_ornament() => Some(INVALID_ORNAMENT_TARGET),
+        _ if per_head => Some(INVALID_TECHNICAL_MARK_TARGET),
+        _ => Some(INVALID_NOTATION_ARTICULATION),
     }
 }
 

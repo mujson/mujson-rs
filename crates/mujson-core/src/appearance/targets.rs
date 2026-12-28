@@ -3,7 +3,7 @@ use crate::harmony::ChordSymbol;
 use crate::schema::{
     self, AppearanceRow::*, Clef, IndicationKind, Key, Segment, TimeForm, TimeSymbol, TimeText,
 };
-use crate::{message, Meter, Rational, RecordKind, WrittenPosition};
+use crate::{message, tablature, time_signatures, Meter, Rational, WrittenPosition};
 
 pub(super) fn check(
     row: &Row<'_>,
@@ -84,11 +84,6 @@ pub(super) fn check(
         MarkStyle(style) => {
             exists(mark(row, document, index, style.mark).is_some())?;
             row.fields(
-                &["font", "enclosure"],
-                style.mark == crate::schema::MarkKind::String,
-                "only the mark \"string\" has it",
-            )?;
-            row.fields(
                 &["with_natural"],
                 style.mark == crate::schema::MarkKind::AccidentalMark,
                 "only the mark \"accidental_mark\" has it",
@@ -146,7 +141,7 @@ pub(super) fn check(
                         .any(|(_, _, syllable)| syllable.note_id == row.of)
             }))?;
         }
-        TimeFormStyle(style) => time_form(row, document, style.form.as_ref(), index, measure())?,
+        TimeFormStyle(style) => time_form(row, input, style, measure())?,
         ClefStyle(style) => exists(clef_at(style, &document.music, index).is_some())?,
         KeyStyle(style) => exists(key_at(style, &document.music, index).is_some())?,
         TieStyle(style) => {
@@ -199,26 +194,40 @@ pub(super) fn check(
             "size",
             "\"grace_cue\" is not a size for an ossia. It can be \"full\", \"cue\" or \"large\".",
         )?,
-        PositionStyle(style)
-            if index
-                .name(row.of)
-                .is_some_and(|name| name.kind == RecordKind::Unpitched) =>
-        {
-            let pitch = crate::Pitch::parse(&style.pitch).unwrap().diatonic();
-            row.require(
-                (-16..=16).contains(&(pitch - 30)),
-                BAD,
-                "pitch",
-                format!(
-                    "The position {} is too far from the staff. It must be at most 16 steps from the \
-                     middle line, \"B4\".",
-                    message::quote(&style.pitch)
-                ),
-            )?;
+        StringStyle(_) => {
+            let head = document.head_at(&row.target_path);
+            exists(head.is_some_and(|head| head.string.is_some()))?;
+            let message = "This note is on a tablature, where its line shows the string.";
+            row.require(!on_tablature(row, input), REF, "of", message)?;
         }
+        AccidentalStyle(_) => {
+            let message = "This note is on a tablature, where no accidentals are printed.";
+            row.require(!on_tablature(row, input), REF, "of", message)?;
+        }
+        NoteheadStyle(style) if on_tablature(row, input) => {
+            const WHY: &str = "a note on a tablature is printed as its fret, or as a cross";
+            use schema::NoteheadShape::{Normal, X};
+            row.fields(&["smufl", "filled"], false, WHY)?;
+            row.fields(&["shape"], matches!(style.shape, Some(Normal | X)), WHY)?;
+        }
+        PositionStyle(_) => row.require(
+            crate::semantic::Head::named(index, row.of)
+                .is_some_and(|head| head.head.pitch.is_none()),
+            REF,
+            "of",
+            "A pitched note stands at the height of its pitch. \"position\" is for a rest or an \
+             unpitched note.",
+        )?,
         _ => {}
     }
     Ok(())
+}
+
+/// Whether the head of a row is printed as a fret and nothing else.
+fn on_tablature(row: &Row<'_>, input: &Inputs<'_>) -> bool {
+    crate::semantic::Head::named(input.index(), row.of)
+        .and_then(|head| head.head.position.staff)
+        .is_some_and(|staff| input.tablatures().own(staff).is_some())
 }
 
 pub(super) fn kind(row: &Row<'_>) -> Option<IndicationKind> {
@@ -294,21 +303,49 @@ fn key_at<'a>(
 
 fn time_form(
     row: &Row<'_>,
-    document: &Document,
-    form: Option<&TimeForm>,
-    index: &Index,
+    input: &Inputs<'_>,
+    style: &schema::TimeFormStyle,
     measure: Option<usize>,
 ) -> Result<()> {
-    row.require(
-        measure.is_some_and(|m| document.music.measures[m].time.is_some()),
-        INVALID_TIME_FORM,
-        "of",
-        format!(
-            "Measure {} does not write \"time\", so no time signature is printed there.",
+    let shows = |scope: &&str| input.tablatures().shows_another(input.index().rank(scope));
+    if let Some(scope) = style.scope.as_deref().filter(shows) {
+        let message = tablature::without_time_signature(scope);
+        return Err(row.error(INVALID_TABLATURE, "scope", message));
+    }
+    let written = &input.document.music.measures[measure.expect("a row for a measure")];
+    let scopes = time_signatures::wider(input.document, input.index(), style.scope.as_deref());
+    let Some(signature) = time_signatures::written(written, scopes) else {
+        let scope = style.scope.as_deref().map_or_else(String::new, |scope| {
+            format!(" for {}", message::quote(scope))
+        });
+        let message = format!(
+            "Measure {} writes no time signature{scope}, so none is printed there.",
             message::quote(row.of)
+        );
+        return Err(row.error(INVALID_TIME_FORM, "of", message));
+    };
+    let meter = Meter::parse(signature.time).expect("checked meter");
+    fits(row, style.form.as_ref(), &meter)?;
+    let Some(grouping) = &style.grouping else {
+        return Ok(());
+    };
+    let length = |meter: &Meter| meter.nominal_length();
+    let groups = Meter::parse(grouping).expect("checked beat groups");
+    let message = match length(&meter) {
+        None => "Free time (\"senza_misura\") has no beats to group.".into(),
+        Some(full) if length(&groups) != Some(full) => format!(
+            "The beat groups {} last {}, and the time signature {meter} {}. They must fill it.",
+            message::quote(grouping),
+            message::quarters(length(&groups).expect("beat groups have a length")),
+            message::quarters(full),
         ),
-    )?;
-    let meter = &index.measures()[measure.unwrap()].meter;
+        Some(_) => return Ok(()),
+    };
+    Err(row.error(INVALID_METER_GROUPING, "grouping", message))
+}
+
+/// Whether a time signature can be printed in a form.
+fn fits(row: &Row<'_>, form: Option<&TimeForm>, meter: &Meter) -> Result<()> {
     let terms = meter.terms();
     let one_lower = terms.len() == 1;
     let one_upper = one_lower && terms[0].numerators().len() == 1;
@@ -337,7 +374,7 @@ fn time_form(
         Some(TimeForm::Interchangeable(row)) => {
             let other = Meter::parse(&row.interchangeable).ok();
             let same_length =
-                |other: Meter| other != **meter && other.nominal_length() == meter.nominal_length();
+                |other: Meter| other != *meter && other.nominal_length() == meter.nominal_length();
             if !terms.is_empty() && other.is_some_and(same_length) {
                 return Ok(());
             }
@@ -417,15 +454,6 @@ fn span(
         "This is a pedal. Its look is in the table \"pedal\".",
     )?;
     let line = kind == IndicationKind::Line;
-    let labeled = matches!(
-        kind,
-        IndicationKind::Line
-            | IndicationKind::Slide
-            | IndicationKind::Glissando
-            | IndicationKind::HammerOn
-            | IndicationKind::PullOff
-            | IndicationKind::OctaveLine
-    );
     let flexible = matches!(
         kind,
         IndicationKind::Line
@@ -442,14 +470,19 @@ fn span(
         flexible,
         "a span of this kind has no line to choose",
     )?;
+    // These have a label that follows from the sign.
+    let labelled = matches!(
+        kind,
+        IndicationKind::HammerOn | IndicationKind::PullOff | IndicationKind::OctaveLine
+    );
+    row.fields(
+        &["text"],
+        labelled,
+        "only an octave line, a hammer-on or a pull-off has it here",
+    )?;
     row.fields(
         &["enclosure", "language", "font"],
-        labeled
-            && (text.is_some()
-                || matches!(
-                    kind,
-                    IndicationKind::HammerOn | IndicationKind::PullOff | IndicationKind::OctaveLine
-                )),
+        labelled || text.is_some(),
         "this span prints no text",
     )?;
     row.fields(

@@ -8,7 +8,7 @@ use crate::decode::{self, Context};
 use crate::index::VoiceOwner;
 use crate::names::RecordKind;
 use crate::path::{Path, Step, Tree};
-use crate::schema::{Item, Measure, NamedRows};
+use crate::schema::{Item, Measure, MeasureContext, NamedRows};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -153,11 +153,17 @@ pub(crate) fn check_measures(music: &Value, ctx: &mut Context<'_>) {
             value.map(str::to_owned)
         };
         let time = text("time");
+        // The note values of a staff with a time signature of its own have other lengths.
+        let own_time = row["context"].as_object().is_some_and(|fields| {
+            let known = <MeasureContext as crate::decode::Wire>::FIELDS;
+            let mut fields = fields.keys().map(String::as_str);
+            fields.any(|key| key == "time" || !known.contains(&key))
+        });
         // A broken field can be the time signature of this measure and of those that follow.
-        if time.is_some() {
-            meter_known = true;
-        } else if unknown_field || broken("time") {
+        if own_time || time.is_none() && (unknown_field || broken("time")) {
             meter_known = false;
+        } else if time.is_some() {
+            meter_known = true;
         }
         if !meter_known || unknown_field || broken("length") {
             ctx.unsound_measures.insert(i);
@@ -172,13 +178,11 @@ pub(crate) fn check_measures(music: &Value, ctx: &mut Context<'_>) {
             voices.extend(items.flatten().map(|items| (name.clone(), items)));
         }
         let align = row.get("align").filter(|_| !broken("align"));
-        let grouping = row.get("grouping").filter(|_| !broken("grouping"));
         measures.push(Measure {
             id: text("id"),
             time,
             length: text("length"),
             align: align.and_then(|value| record(value, &path.field("align"), ctx)),
-            grouping: grouping.and_then(|value| record(value, &path.field("grouping"), ctx)),
             voices: Some(NamedRows(voices)),
             ..Measure::default()
         });
@@ -188,7 +192,7 @@ pub(crate) fn check_measures(music: &Value, ctx: &mut Context<'_>) {
         .filter_map(|row| Some([row["from"].as_str()?, row["to"].as_str()?]))
         .flatten()
         .collect();
-    crate::index::build_measures(&mut measures, ctx);
+    crate::index::build_measures(&[], &mut measures, ctx);
     crate::index::build_voices(&mut measures, &owners, &halved, ctx);
 }
 

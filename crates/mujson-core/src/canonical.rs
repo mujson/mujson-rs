@@ -7,6 +7,7 @@ mod tables;
 use crate::codes::DUPLICATE_SPAN;
 use crate::decode::Wire;
 use crate::decode::{Context, Refused, Result};
+use crate::derivations::{Cache, Inputs};
 use crate::index::{CutSide, WrittenPosition};
 use crate::names::Index;
 use crate::scalar::{position, Cut, Rational};
@@ -112,6 +113,7 @@ pub(crate) fn finish(
     ctx.notices.append(declaration_notices);
     tables::voices(music, ctx);
     signatures::check(music, ctx);
+    crate::tablature::check(music, ctx);
     tables::music(music, ctx);
     let keys = routes.ossias().check_written_keys(&ctx.index, music);
     ctx.attempt(keys);
@@ -119,7 +121,15 @@ pub(crate) fn finish(
     ctx.attempt(pitches);
     let appearance = finish_appearance(document, &routes, &extents, ctx);
     ctx.attempt(appearance);
-    for double in crate::semantic::spans::doubles(document) {
+    routes.rebase_addresses(document, &ctx.original);
+    let doubles = if ctx.refuses() {
+        crate::semantic::spans::doubles(document)
+    } else {
+        let cache = Cache::new(document, &ctx.index);
+        let input = Inputs::from_records(document, &ctx.index, &routes, &extents, &cache);
+        crate::semantic::spans::effective_doubles(&input)
+    };
+    for double in doubles {
         let table = double.table;
         let error = Fault::new(
             DUPLICATE_SPAN,
@@ -131,7 +141,6 @@ pub(crate) fn finish(
             "first written here",
         ));
     }
-    routes.rebase_addresses(document, &ctx.original);
     Ok((routes, extents))
 }
 

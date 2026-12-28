@@ -33,13 +33,21 @@ pub(crate) fn at(
     failure(code, Some(location(node)), message)
 }
 
-pub(crate) fn vocabulary<T: std::str::FromStr>(
+/// The parsed value, or a refusal that quotes the value as the file spells it.
+pub(crate) fn vocabulary<T>(
     node: Node<'_, '_>,
+    field: &str,
     raw: &str,
     code: &'static str,
+    parsed: std::result::Result<T, ()>,
 ) -> Result<T> {
-    raw.parse()
-        .map_err(|_| at(node, code, "Value is outside the permitted vocabulary"))
+    parsed.map_err(|()| {
+        at(
+            node,
+            code,
+            format!("MuJSON has no {field} {raw:?}. Check the spelling or choose another value"),
+        )
+    })
 }
 
 pub(crate) fn notice(
@@ -76,7 +84,11 @@ fn parse_context(
         MXL_RESOURCE_LIMIT
     };
     if text.len() > byte_limit {
-        return Err(failure(resource, None, "XML exceeds the byte budget"));
+        return Err(failure(
+            resource,
+            None,
+            "This XML file is too large to import",
+        ));
     }
     let declaration = crate::declaration::qualify(text, music)?;
     let document = Document::parse_with_options(
@@ -103,13 +115,14 @@ fn parse_context(
     })?;
     for node in document.descendants().filter(Node::is_element) {
         if node.ancestors().take(129).count() > 128 {
-            return Err(at(node, resource, "XML nesting exceeds the depth budget"));
+            return Err(at(node, resource, "The XML elements are nested too deeply"));
         }
         if node.tag_name().namespace().is_some() {
             return Err(at(
                 node,
                 UNSUPPORTED_XML_NAMESPACE,
-                "Unexpected XML namespace",
+                "This XML namespace is not supported. Save the score as MusicXML without a \
+                 namespace",
             ));
         }
     }
@@ -138,7 +151,7 @@ pub(crate) fn required<'a, 'i>(node: Node<'a, 'i>, tag: &'static str) -> Result<
         _ => Err(at(
             node,
             INVALID_MUSICXML_SHAPE,
-            format!("Expected one {tag}"),
+            format!("Write exactly one {tag} here"),
         )),
     }
 }
@@ -156,7 +169,13 @@ pub(crate) fn decimal(node: Node<'_, '_>, code: &'static str) -> Result<Rational
 
 pub(crate) fn decimal_value(node: Node<'_, '_>, raw: &str, code: &'static str) -> Result<Rational> {
     let raw = raw.trim();
-    let invalid = || at(node, code, "Expected a decimal number");
+    let invalid = || {
+        at(
+            node,
+            code,
+            "Write a number here, using a decimal point for fractions",
+        )
+    };
     let mut unsigned = raw.trim_start_matches(['+', '-']).split('.');
     let whole = unsigned.next().unwrap_or_default();
     let fractional = unsigned.next().unwrap_or_default().trim_end_matches('0');
@@ -188,13 +207,28 @@ pub(crate) fn shape(node: Node<'_, '_>, allowed: &[&str], attributes: &[&str]) -
             return Err(at(
                 child,
                 UNSUPPORTED_MUSICXML_ELEMENT,
-                child.tag_name().name(),
+                format!(
+                    "META-INF/container.xml in this archive has an unexpected <{}> inside <{}>. \
+                     Save the score again",
+                    child.tag_name().name(),
+                    node.tag_name().name()
+                ),
             ));
         }
     }
     for attribute in node.attributes() {
         if !attributes.contains(&attribute.name()) {
-            return Err(at(node, UNSUPPORTED_MUSICXML_ATTRIBUTE, attribute.name()));
+            return Err(at(
+                node,
+                UNSUPPORTED_MUSICXML_ATTRIBUTE,
+                format!(
+                    "META-INF/container.xml in this archive has an unexpected {}={:?} on <{}>. \
+                     Save the score again",
+                    attribute.name(),
+                    attribute.value(),
+                    node.tag_name().name()
+                ),
+            ));
         }
     }
     Ok(())
@@ -207,12 +241,16 @@ pub(crate) fn number<T: std::str::FromStr>(
 ) -> Result<Option<T>> {
     child(node, tag)
         .map(|child| {
-            child
-                .text()
-                .unwrap_or("")
-                .trim()
-                .parse()
-                .map_err(|_| at(child, code, format!("Invalid {tag}")))
+            child.text().unwrap_or("").trim().parse().map_err(|_| {
+                at(
+                    child,
+                    code,
+                    format!(
+                        "Check the number {:?} in <{tag}>",
+                        child.text().unwrap_or("").trim()
+                    ),
+                )
+            })
         })
         .transpose()
 }
@@ -235,6 +273,20 @@ pub(crate) fn mul(node: Node<'_, '_>, left: Rational, right: Rational) -> Result
 pub(crate) fn div(node: Node<'_, '_>, left: Rational, right: Rational) -> Result<Rational> {
     left.checked_div(right)
         .map_err(|error| at(node, INVALID_MUSICXML_DURATION, error))
+}
+
+/// A formatting attribute of a printed run. A run of words, a rehearsal mark or a run of a credit
+/// takes what it does not write from the run before it.
+pub(crate) fn formatted<'a>(node: Node<'a, '_>, field: &str) -> Option<&'a str> {
+    let series: &[&str] = match node.tag_name().name() {
+        "words" | "symbol" => &["words", "symbol"],
+        "rehearsal" => &["rehearsal"],
+        "credit-words" | "credit-symbol" => &["credit-words", "credit-symbol"],
+        _ => return node.attribute(field),
+    };
+    node.prev_siblings()
+        .filter(|row| series.contains(&row.tag_name().name()))
+        .find_map(|row| row.attribute(field))
 }
 
 pub(crate) fn hidden(node: Node<'_, '_>) -> bool {

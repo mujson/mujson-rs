@@ -1,7 +1,10 @@
 use super::*;
 use crate::codes::*;
 use crate::scalar::{beam_levels, written_duration};
-use crate::{BeatGrid, MeasureIndex};
+use crate::MeasureIndex;
+use std::ops::Bound::{Excluded, Included};
+
+use super::beat_groups::{BeatGroups, Group};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Component {
@@ -31,12 +34,17 @@ struct Unit<'a> {
     heads: Vec<&'a HeadIndex>,
     staff: usize,
     levels: u32,
-    written_levels: u32,
     rest: bool,
     written: Rational,
     range: Heights,
-    incoming: Option<u32>,
+    /// The written `depth`.
+    explicit: Option<u32>,
+    default: u32,
+    /// Whether `depth` can be written here.
+    joinable: bool,
     shared: bool,
+    /// The beat group on the home staff of the voice.
+    group: Option<Group>,
 }
 
 impl<'a> Unit<'a> {
@@ -47,6 +55,7 @@ impl<'a> Unit<'a> {
         staff: usize,
         heads: Vec<&'a HeadIndex>,
         shared: &BTreeMap<String, Stem>,
+        groups: &BeatGroups,
     ) -> Self {
         let row = input.rhythm(item);
         let kind = row
@@ -56,9 +65,10 @@ impl<'a> Unit<'a> {
         let range = heights(
             heads
                 .iter()
+                .filter(|_| input.tablatures().own(staff).is_none())
                 .filter_map(|head| input.pitches().heads[head.pointer.as_str()].height),
         );
-        let incoming = heads.iter().find_map(|head| {
+        let explicit = heads.iter().find_map(|head| {
             input
                 .addressed_style::<BeamStyle>(&head.pointer)
                 .and_then(|row| row.depth)
@@ -66,8 +76,10 @@ impl<'a> Unit<'a> {
         let has_shared = heads
             .iter()
             .any(|head| shared.contains_key(head.pointer.as_str()));
-        let bar = &input.index().measures()[heads[0].position.measure];
-        let written_levels = kind.map_or(0, beam_levels);
+        let measure = heads[0].position.measure;
+        let bar = &input.index().measures()[measure];
+        let levels = kind.map_or(0, beam_levels);
+        let rest = heads[0].kind == RecordKind::Rest;
         Self {
             voice,
             bar,
@@ -75,16 +87,18 @@ impl<'a> Unit<'a> {
                 .start
                 .checked_add(item.onset)
                 .expect("checked absolute onset"),
-            rest: heads[0].kind == RecordKind::Rest,
+            rest,
             item,
             heads,
             staff,
             range,
-            incoming,
-            levels: written_levels,
-            written_levels,
+            explicit,
+            default: 0,
+            joinable: kind.is_some() && (levels > 0 || rest || item.grace.is_some()),
+            levels,
             written: kind.map_or(item.duration, |kind| written_duration(kind, dots)),
             shared: has_shared,
+            group: groups.start(measure, bar, voice.staff, item.onset),
         }
     }
 
@@ -92,33 +106,11 @@ impl<'a> Unit<'a> {
     fn key(&self) -> &'a str {
         portion_carrier(&self.heads).pointer.as_str()
     }
-}
 
-fn origin(grid: &BeatGrid, meter: Rational, offset: Rational) -> Option<Rational> {
-    let aligned = offset.checked_add(grid.phase).ok()?;
-    let cycles = aligned.checked_div(meter).ok()?.floor();
-    let cycle = meter.checked_mul(Rational::new(cycles, 1).ok()?).ok()?;
-    let mut at = cycle;
-    for &group in grid.groups.iter() {
-        let length = grid
-            .unit
-            .checked_mul(Rational::new(i64::from(group), 1).ok()?)
-            .ok()?;
-        let next = at.checked_add(length).ok()?;
-        if aligned < next {
-            break;
-        }
-        at = next;
+    /// The effective number of levels that join this portion to the one before.
+    fn join(&self) -> u32 {
+        self.explicit.unwrap_or(self.default)
     }
-    at.checked_sub(grid.phase).ok()
-}
-
-fn beat_origin(measure: &MeasureIndex, offset: Rational) -> Option<Rational> {
-    origin(
-        measure.grid.as_ref()?,
-        measure.meter.nominal_length()?,
-        offset,
-    )
 }
 
 fn interior_cuts(
@@ -126,7 +118,7 @@ fn interior_cuts(
     measure: usize,
     staff: usize,
     part: Option<&str>,
-) -> Vec<Rational> {
+) -> BTreeSet<Rational> {
     let written = &input.document.music.measures[measure];
     let length = input.index().measures()[measure].length;
     written
@@ -144,67 +136,6 @@ fn interior_cuts(
         .collect()
 }
 
-fn rest_capacity(units: &mut [Unit<'_>]) {
-    for i in 0..units.len() {
-        if units[i].rest {
-            let before = units[i].incoming.unwrap_or(0);
-            let after = units.get(i + 1).and_then(|next| next.incoming).unwrap_or(0);
-            units[i].levels = units[i].written_levels.max(before).max(after);
-        }
-    }
-}
-
-fn partition(units: &[Unit<'_>], predicted: &mut [u32]) {
-    let mut run = 0;
-    while run < units.len() {
-        let end = (run + 1..units.len())
-            .find(|&i| predicted[i] == 0)
-            .unwrap_or(units.len());
-        let Some(ranges) = units[run..end]
-            .iter()
-            .map(|unit| unit.range)
-            .collect::<Option<Vec<_>>>()
-        else {
-            run = end;
-            continue;
-        };
-        let mut start = 0;
-        while start < ranges.len() {
-            let (mut low, mut high) = ranges[start];
-            let mut stop = start + 1;
-            if high - low <= 8 {
-                while let Some(&(a, b)) = ranges.get(stop) {
-                    if high.max(b) - low.min(a) > 8 {
-                        break;
-                    }
-                    low = low.min(a);
-                    high = high.max(b);
-                    stop += 1;
-                }
-            }
-            if stop == ranges.len() {
-                break;
-            }
-            let boundary = (start + 2..=stop)
-                .rev()
-                .find(|&i| {
-                    let at = units[run + i].item.onset;
-                    beat_origin(units[run + i].bar, at).is_some_and(|origin| {
-                        at.checked_sub(origin)
-                            .and_then(|phase| phase.checked_mul(Rational::new(2, 1).unwrap()))
-                            .ok()
-                            .and_then(Rational::whole)
-                            .is_some()
-                    })
-                })
-                .unwrap_or(stop);
-            predicted[run + boundary] = 0;
-            start = boundary;
-        }
-        run = end;
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Lane {
     Staff,
@@ -212,55 +143,156 @@ enum Lane {
     Grace,
 }
 
-fn adjacent(left: &Unit<'_>, right: &Unit<'_>, grace: bool) -> bool {
-    if grace {
-        left.heads[0]
-            .position
-            .grace
-            .zip(right.heads[0].position.grace)
-            .is_some_and(|(a, b)| a + 1 == b)
-    } else {
-        left.heads[0].position.measure == right.heads[0].position.measure
-            && left.item.end == right.item.onset
+/// The staff span of a proposed or effective beam.
+struct Span {
+    upper: usize,
+    lower: usize,
+    single_staff_only: bool,
+}
+
+impl Span {
+    fn of_run<'a, 'b: 'a>(mut units: impl Iterator<Item = &'a Unit<'b>>) -> Self {
+        let first = units.next().expect("a beam has members");
+        let mut span = Self {
+            upper: first.staff,
+            lower: first.staff,
+            single_staff_only: false,
+        };
+        for unit in std::iter::once(first).chain(units) {
+            span.upper = span.upper.min(unit.staff);
+            span.lower = span.lower.max(unit.staff);
+            span.single_staff_only |= unit.shared || unit.heads.len() != unit.item.heads.len();
+        }
+        span
+    }
+
+    fn allowed(self) -> bool {
+        self.upper == self.lower || (!self.single_staff_only && self.lower == self.upper + 1)
     }
 }
 
-fn staff_defaults(
-    units: &[Unit<'_>],
-    off: bool,
-    cuts: &BTreeMap<(usize, usize), Vec<Rational>>,
-) -> Vec<u32> {
-    let mut depths = vec![0; units.len()];
-    if !off {
-        for (i, pair) in units.windows(2).enumerate() {
-            let [left, right] = pair else { unreachable!() };
-            let group = beat_origin(left.bar, left.item.onset);
-            if adjacent(left, right, false)
-                && !left.rest
-                && !right.rest
-                && !left.shared
-                && !right.shared
-                && group.is_some()
-                && group == beat_origin(right.bar, right.item.onset)
-                && !cuts
-                    .get(&(right.heads[0].position.measure, right.staff))
-                    .into_iter()
-                    .flatten()
-                    .any(|&cut| left.item.onset < cut && cut <= right.item.onset)
-            {
-                depths[i + 1] = left.levels.min(right.levels);
+fn defaults(units: &mut [Unit<'_>], cuts: &BTreeMap<(usize, usize), BTreeSet<Rational>>) {
+    let before = neighbours(units);
+    for (i, &prev) in before.iter().enumerate() {
+        let Some(j) = prev else { continue };
+        let left = &units[j];
+        let right = &units[i];
+        let m = right.heads[0].position.measure;
+        let barline = |staff| {
+            cuts.get(&(m, staff)).is_some_and(|cuts| {
+                cuts.range((Excluded(left.item.onset), Included(right.item.onset)))
+                    .next()
+                    .is_some()
+            })
+        };
+        if left.heads[0].position.measure == m
+            && left.item.end == right.item.onset
+            && !left.rest
+            && !right.rest
+            && !left.shared
+            && !right.shared
+            && left.group.is_some()
+            && left.group == right.group
+            && !barline(left.staff)
+            && !barline(right.staff)
+        {
+            units[i].default = left.levels.min(right.levels);
+        }
+    }
+
+    // A portion follows its own neighbour, even through a chord on two staves.
+    let mut links = before;
+    for (prev, unit) in links.iter_mut().zip(units.iter()) {
+        if unit.default == 0 {
+            *prev = None;
+        }
+    }
+    for stretch in runs(&links) {
+        let Some(group) = units[stretch[0]].group else {
+            continue;
+        };
+        let Some(quarter) = group.quarter else {
+            continue;
+        };
+        let shorter = |unit: &Unit<'_>| {
+            unit.levels > 1
+                || (unit.levels == 1
+                    && !unit.item.tuplets.is_empty()
+                    && unit
+                        .item
+                        .duration
+                        .checked_mul(Rational::new(2, 1).unwrap())
+                        .is_ok_and(|twice| twice < quarter))
+        };
+        if !stretch.iter().any(|&i| shorter(&units[i])) {
+            continue;
+        }
+        for i in stretch {
+            let Some(j) = links[i] else { continue };
+            let slot = group.origin(units[i].item.onset);
+            if slot.is_none() || slot != group.origin(units[j].item.onset) {
+                units[i].default = 0;
+                links[i] = None;
             }
         }
-        partition(units, &mut depths);
     }
-    depths
+
+    for run in runs(&links) {
+        if !Span::of_run(run.iter().map(|&i| &units[i])).allowed() {
+            for i in run {
+                if links[i].is_some_and(|j| units[j].staff != units[i].staff) {
+                    units[i].default = 0;
+                }
+            }
+        }
+    }
+}
+
+/// For each portion the one before it in its voice or list of graces: that of the item before on the
+/// same staff, or else that item on another one.
+fn neighbours(units: &[Unit<'_>]) -> Vec<Option<usize>> {
+    let mut before = 0..0;
+    let mut result = Vec::with_capacity(units.len());
+    for item in units.chunk_by(|a, b| a.item.pointer == b.item.pointer) {
+        result.extend(item.iter().map(|unit| {
+            let same = before.clone().find(|&i| units[i].staff == unit.staff);
+            same.or(before.clone().next())
+        }));
+        before = before.end..before.end + item.len();
+    }
+    result
+}
+
+/// The neighbours to which the portions are joined.
+fn joined(units: &[Unit<'_>]) -> Vec<Option<usize>> {
+    let neighbours = neighbours(units).into_iter();
+    let joined = neighbours.zip(units);
+    joined
+        .map(|(before, unit)| before.filter(|_| unit.join() > 0))
+        .collect()
+}
+
+/// Connected portions in voice order, given the joins to the preceding item.
+fn runs(links: &[Option<usize>]) -> impl Iterator<Item = Vec<usize>> {
+    let mut runs = Vec::<Vec<_>>::new();
+    let mut run_of = Vec::with_capacity(links.len());
+    for (i, &prev) in links.iter().enumerate() {
+        let run = prev.map_or(runs.len(), |j| run_of[j]);
+        if run == runs.len() {
+            runs.push(Vec::new());
+        }
+        runs[run].push(i);
+        run_of.push(run);
+    }
+    runs.into_iter().filter(|run| run.len() > 1)
 }
 
 impl Beams {
     pub(super) fn new(input: &Inputs<'_>, shared: &BTreeMap<String, Stem>) -> Self {
         let mut result = Self::default();
+        let groups = BeatGroups::new(input);
         let mut measured = BTreeMap::<_, Vec<_>>::new();
-        let mut cuts = BTreeMap::<_, Vec<_>>::new();
+        let mut cuts = BTreeMap::new();
         for (m, voice) in input.voices() {
             let Some(first) = voice.items.iter().find_map(|item| item.heads.first()) else {
                 continue;
@@ -272,7 +304,7 @@ impl Beams {
             let mut graces = BTreeMap::<_, Vec<_>>::new();
             for item in &voice.items {
                 for (staff, heads) in staff_heads(item) {
-                    let unit = Unit::new(input, item, voice, staff, heads, shared);
+                    let unit = Unit::new(input, item, voice, staff, heads, shared, &groups);
                     match item.grace {
                         Some(GraceAttachment::Before(host)) => {
                             graces.entry((host, false)).or_default().push(unit)
@@ -288,218 +320,131 @@ impl Beams {
                     }
                 }
             }
-            let mut last_grace = None;
-            let mut previous = 0;
-            for item in &voice.items {
-                if let Some(attachment) = item.grace {
-                    let current = beam_levels(input.rhythm(item).written_type().unwrap());
-                    let capacity = if last_grace == Some(attachment) {
-                        current.min(previous)
-                    } else {
-                        0
-                    };
-                    for head in &item.heads {
-                        let depth = input
-                            .addressed_style::<BeamStyle>(&head.pointer)
-                            .and_then(|row| row.depth)
-                            .unwrap_or_default();
-                        if depth > capacity {
-                            result.diagnostic.get_or_insert_with(|| {
-                                crate::Fault::new(
-                                    INVALID_NOTATION_BEAM,
-                                    head.pointer.as_str(),
-                                    format!(
-                                        "\"depth\" is {depth}, and this grace note and the one before it \
-                                         have {capacity} beams in common."
-                                    ),
-                                )
-                            });
-                        }
-                    }
-                    last_grace = Some(attachment);
-                    previous = current;
-                }
-            }
             for units in graces.into_values() {
-                result.grace_lanes(input, units, off, &BTreeMap::new());
+                result.graces(input, &groups, units, off);
             }
         }
         for ((_, off), mut units) in measured {
-            // Assemble written joins along the complete voice before
-            // projecting the remaining items onto their individual staves.
-            rest_capacity(&mut units);
-            let mut extracted = BTreeSet::new();
-            let mut current = 0;
-            while current < units.len() {
-                let mut end = current + 1;
-                while end < units.len()
-                    && units[end].incoming.unwrap_or(0) > 0
-                    && units[end - 1].absolute_onset < units[end].absolute_onset
-                {
-                    end += 1;
-                }
-                let run = &units[current..end];
-                let upper = run.iter().map(|unit| unit.staff).min().unwrap();
-                if run.iter().any(|unit| unit.staff != upper) {
-                    let lower = run.iter().map(|unit| unit.staff).max().unwrap();
-                    let first = &run[0];
-                    if lower != upper + 1
-                        || run.iter().any(|unit| {
-                            unit.shared
-                                || unit.heads.iter().any(|head| {
-                                    let clef =
-                                        &input.pitches().heads[head.pointer.as_str()].context.clef;
-                                    !matches!(head.kind, RecordKind::Note | RecordKind::Rest)
-                                        || clef.as_ref().is_none_or(|clef| {
-                                            clef.name == crate::schema::ClefKind::Percussion
-                                        })
-                                })
-                                || unit.item.heads.len() != unit.heads.len()
-                        })
-                    {
-                        result.diagnostic.get_or_insert_with(|| crate::Fault::new(
-                            UNSUPPORTED_CROSS_STAFF_BEAM_SCOPE,
-                            first.item.pointer.as_str(),
-                            "The notes under this beam are on two staves. Each chord must be on one staff, and \
-                             the staves must be next to each other and have clefs for pitches.",
-                        ));
-                    }
-                    let owner = run[0].key();
-                    for unit in run {
-                        extracted.insert(unit.key());
-                        for head in &unit.heads {
-                            result
-                                .cross
-                                .insert(head.pointer.clone(), (owner.to_owned(), upper));
-                        }
-                    }
-                    result.lane(run, false, Lane::CrossStaff, &BTreeMap::new());
-                }
-                current = end;
+            if !off {
+                defaults(&mut units, &cuts);
             }
-            let mut lanes = BTreeMap::<_, Vec<_>>::new();
-            for unit in units {
-                lanes.entry(unit.staff).or_default().push(unit);
-            }
-            for mut units in lanes.into_values() {
-                // Automatic groups are partitioned on the full written staff.
-                // Written cross-staff joins replace those defaults afterwards.
-                let defaults: BTreeMap<_, _> = units
-                    .iter()
-                    .map(Unit::key)
-                    .zip(staff_defaults(&units, off, &cuts))
-                    .collect();
-                for run in units.split_mut(|unit| extracted.contains(unit.key())) {
-                    rest_capacity(run);
-                    result.lane(run, off, Lane::Staff, &defaults);
+            // A rest under a beam has the levels of the joins on its two sides.
+            for (i, before) in joined(&units).into_iter().enumerate() {
+                let depth = units[i].join();
+                for i in before.into_iter().chain([i]) {
+                    if units[i].rest && units[i].joinable {
+                        units[i].levels = units[i].levels.max(depth);
+                    }
                 }
+            }
+            result.joins(&units);
+            for run in runs(&joined(&units)) {
+                let run: Vec<_> = run.iter().map(|&i| &units[i]).collect();
+                let lane = result.cross_staff(&run);
+                result.component(&run, lane);
             }
         }
         result
     }
 
-    fn grace_lanes<'a>(
+    /// The beams of one list of graces.
+    fn graces<'a>(
         &mut self,
         input: &Inputs<'a>,
-        units: Vec<Unit<'a>>,
+        groups: &BeatGroups,
+        mut units: Vec<Unit<'a>>,
         off: bool,
-        empty: &BTreeMap<&str, u32>,
     ) {
-        let groups: Vec<_> = units
-            .chunk_by(|a, b| a.item.pointer == b.item.pointer)
-            .collect();
-        let authored_cross_staff = groups.windows(2).any(|pair| {
-            pair[1].iter().any(|right| {
-                right.incoming.is_some_and(|depth| depth > 0)
-                    && pair[0].iter().all(|left| left.staff != right.staff)
-            })
-        });
-        if authored_cross_staff {
-            let combined: Vec<_> = groups
-                .into_iter()
-                .map(|group| {
-                    let first = &group[0];
-                    let item = first.item;
-                    let staff = item
-                        .representative
-                        .map_or(first.staff, |i| written_staff(&item.heads[i]));
-                    Unit::new(
-                        input,
-                        item,
-                        first.voice,
-                        staff,
-                        item.heads.iter().collect(),
-                        &BTreeMap::new(),
-                    )
+        for (i, before) in neighbours(&units).into_iter().enumerate() {
+            if let Some(before) = before.filter(|&b| !off && units[b].staff == units[i].staff) {
+                units[i].default = units[before].levels.min(units[i].levels);
+            }
+        }
+        self.joins(&units);
+        if joined(&units)
+            .into_iter()
+            .zip(&units)
+            .any(|(before, unit)| before.is_some_and(|i| units[i].staff != unit.staff))
+        {
+            // The list is one lane, each item on the staff of its representative head.
+            let items = units.chunk_by(|a, b| a.item.pointer == b.item.pointer);
+            units = items
+                .map(|portions| {
+                    let item = portions[0].item;
+                    let staff = item.representative.map(|i| written_staff(&item.heads[i]));
+                    let staff = staff.unwrap_or(portions[0].staff);
+                    let heads = item.heads.iter().collect();
+                    let none = BTreeMap::new();
+                    let mut unit =
+                        Unit::new(input, item, portions[0].voice, staff, heads, &none, groups);
+                    unit.explicit = portions.iter().map(Unit::join).max();
+                    unit
                 })
                 .collect();
-            self.lane(&combined, off, Lane::Grace, empty);
-        } else {
-            let mut by_staff = BTreeMap::<_, Vec<_>>::new();
-            for unit in units {
-                by_staff.entry(unit.staff).or_default().push(unit);
-            }
-            for lane in by_staff.into_values() {
-                self.lane(&lane, off, Lane::Grace, empty);
-            }
+        }
+        for run in runs(&joined(&units)) {
+            let run: Vec<_> = run.iter().map(|&i| &units[i]).collect();
+            self.component(&run, Lane::Grace);
         }
     }
 
-    fn lane(
-        &mut self,
-        units: &[Unit<'_>],
-        off: bool,
-        lane: Lane,
-        staff_defaults: &BTreeMap<&str, u32>,
-    ) {
-        let cross = matches!(lane, Lane::CrossStaff);
-        let grace = matches!(lane, Lane::Grace);
-        let mut links = vec![0; units.len()];
-        for (i, unit) in units.iter().enumerate() {
-            let previous = i.checked_sub(1).map(|p| &units[p]);
-            let contiguous = previous.is_some_and(|left| adjacent(left, unit, grace));
-            let depth = match previous {
-                Some(left) if cross || grace && !off && contiguous && left.staff == unit.staff => {
-                    left.levels.min(unit.levels)
-                }
-                Some(_) if !grace && contiguous => staff_defaults[unit.key()],
-                _ => 0,
-            };
-            if unit.levels > 0 {
-                self.predicted.push((unit.key().to_owned(), depth));
+    /// Records the default joins and checks the written ones.
+    fn joins(&mut self, units: &[Unit<'_>]) {
+        for (unit, before) in units.iter().zip(joined(units)) {
+            if unit.joinable {
+                self.predicted.push((unit.key().to_owned(), unit.default));
             }
-            let supporting = previous.filter(|_| contiguous || !grace && unit.incoming.is_some());
-            let capacity = supporting.map_or(0, |left| left.levels.min(unit.levels));
-            if let Some(depth) = unit.incoming.filter(|&depth| !grace && depth > capacity) {
+            let capacity = before.map_or(0, |i| units[i].levels.min(unit.levels));
+            if let Some(depth) = unit.explicit.filter(|&depth| depth > capacity) {
                 self.diagnostic.get_or_insert_with(|| {
                     crate::Fault::new(
                         INVALID_NOTATION_BEAM,
                         unit.key(),
                         format!(
-                            "\"depth\" is {depth}, and this note and the one before it have {capacity} \
-                             beams in common."
+                            "\"depth\" is {depth}, and this note and the one before it have \
+                             {capacity} beams in common."
                         ),
                     )
                 });
             }
-            links[i] = unit.incoming.unwrap_or(depth).min(capacity);
-        }
-        let mut start = 0;
-        while start < units.len() {
-            let end = (start + 1..units.len())
-                .find(|&i| links[i] == 0)
-                .unwrap_or(units.len());
-            if end - start >= 2 {
-                self.component(&units[start..end], &links[start..end], lane);
-            }
-            start = end;
         }
     }
 
-    fn component(&mut self, units: &[Unit<'_>], links: &[u32], lane: Lane) {
+    /// Records a run on two staves as a cross-staff group.
+    fn cross_staff(&mut self, run: &[&Unit<'_>]) -> Lane {
+        let span = Span::of_run(run.iter().copied());
+        if span.upper == span.lower {
+            return Lane::Staff;
+        }
+        let upper = span.upper;
+        if !span.allowed() {
+            self.diagnostic.get_or_insert_with(|| {
+                crate::Fault::new(
+                    UNSUPPORTED_CROSS_STAFF_BEAM_SCOPE,
+                    run[0].item.pointer.as_str(),
+                    "A beam may cross only two adjacent staves, with each chord on one staff. \
+                     Write depth 0 to break the beam at a staff change.",
+                )
+            });
+        }
+        for head in run.iter().flat_map(|unit| &unit.heads) {
+            self.cross
+                .insert(head.pointer.clone(), (run[0].key().to_owned(), upper));
+        }
+        Lane::CrossStaff
+    }
+
+    fn component(&mut self, units: &[&Unit<'_>], lane: Lane) {
+        let mut links: Vec<_> = units.iter().map(|unit| unit.join()).collect();
+        links[0] = 0;
+        let last = units.last().expect("a beam has members");
         let component = Component {
-            start: units[0].item.onset,
-            end: units.last().unwrap().item.end,
+            start: units[0].absolute_onset,
+            end: last
+                .bar
+                .start
+                .checked_add(last.item.end)
+                .expect("checked end"),
             members: units.iter().map(|unit| unit.heads.len()).sum(),
             owner: self.next_component,
         };
@@ -554,7 +499,7 @@ impl Beams {
     }
 }
 
-fn hook_side(units: &[Unit<'_>], i: usize, level: u32, links: (u32, u32), lane: Lane) -> HookSide {
+fn hook_side(units: &[&Unit<'_>], i: usize, level: u32, links: (u32, u32), lane: Lane) -> HookSide {
     let (left, right) = links;
     let deeper = || match left.min(level - 1).cmp(&right.min(level - 1)) {
         std::cmp::Ordering::Greater => Some(HookSide::Left),
@@ -574,9 +519,7 @@ fn hook_side(units: &[Unit<'_>], i: usize, level: u32, links: (u32, u32), lane: 
     if i + 1 == units.len() {
         return HookSide::Left;
     }
-    let previous = &units[i - 1];
-    let current = &units[i];
-    let next = &units[i + 1];
+    let [previous, current, next] = [units[i - 1], units[i], units[i + 1]];
     if level == 2
         && current.written == Rational::new(1, 4).unwrap()
         && [previous, current, next]
@@ -600,8 +543,11 @@ fn hook_side(units: &[Unit<'_>], i: usize, level: u32, links: (u32, u32), lane: 
         .last()
         .map(|&i| &current.voice.items[i]);
     if let Some(tuplet) = tuplet {
-        let inside =
-            |unit: &Unit<'_>| unit.item.onset >= tuplet.onset && unit.item.end <= tuplet.end;
+        let inside = |unit: &Unit<'_>| {
+            unit.heads[0].position.measure == current.heads[0].position.measure
+                && unit.item.onset >= tuplet.onset
+                && unit.item.end <= tuplet.end
+        };
         match (inside(previous), inside(next)) {
             (true, false) => return HookSide::Left,
             (false, true) => return HookSide::Right,
@@ -613,11 +559,10 @@ fn hook_side(units: &[Unit<'_>], i: usize, level: u32, links: (u32, u32), lane: 
     }
     let origin = tuplet
         .map(|item| item.onset)
-        .or_else(|| {
-            matches!(lane, Lane::Staff)
-                .then(|| beat_origin(current.bar, current.item.onset))
-                .flatten()
-        })
+        .or(current
+            .group
+            .map(|group| group.start)
+            .filter(|_| matches!(lane, Lane::Staff)))
         .unwrap_or(Rational::ZERO);
     let aligned = current
         .item
@@ -657,22 +602,6 @@ pub(in crate::derivations) fn beam_hooks(input: &Inputs<'_>) -> Values {
                 input.address_as(name, Some(DerivationSubpart::BeamHook { level: *level })),
                 json!({"level": level, "side": side}),
             )
-        })
-        .collect()
-}
-
-pub(in crate::derivations) fn cross_staff_membership(input: &Inputs<'_>) -> Values {
-    input
-        .heads()
-        .filter(|(_, item, _)| item.grace.is_none())
-        .map(|(_, _, head)| {
-            let id = input
-                .notation()
-                .beams
-                .cross
-                .get(head.pointer.as_str())
-                .map(|(pointer, _)| input.address_as(pointer, Some(DerivationSubpart::Beam)));
-            prediction(input.address(&head.pointer), json!(id))
         })
         .collect()
 }

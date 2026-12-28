@@ -9,9 +9,11 @@ pub use notation::ornament_pattern_rank;
 pub(crate) mod pitch;
 pub(crate) mod presentation;
 pub(crate) use pitch::check_written_pitches;
+pub use pitch::lowest_line;
 mod routes;
 
 use crate::schema::{self, *};
+use crate::tablature::Tablatures;
 use crate::{HeadIndex, Index, ItemIndex, Rational, Score, VoiceIndex};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -27,6 +29,7 @@ macro_rules! registry {
         /// (for example `"measure_number"`); `str::parse` accepts those names. Rules are ordered as in
         /// [`DerivationRule::ALL`].
         #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        #[non_exhaustive]
         pub enum DerivationRule { $(#[doc = concat!("The `", $name, "` rule.")] $variant,)+ }
 
         impl DerivationRule {
@@ -38,7 +41,7 @@ macro_rules! registry {
                 match self { $(Self::$variant => $name,)+ }
             }
 
-            fn evaluate(self, input: &Inputs<'_>) -> Values {
+            pub(crate) fn evaluate(self, input: &Inputs<'_>) -> Values {
                 match self { $(Self::$variant => $evaluator(input),)+ }
             }
         }
@@ -94,6 +97,7 @@ pub struct DerivationAddress {
 /// written as `null`.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DerivationSubpart {
     /// A mark of the record (`"mark"`).
     Mark {
@@ -110,21 +114,21 @@ pub enum DerivationSubpart {
         /// The side the fingerings are printed on.
         side: Placement,
     },
+    /// The string number of the record (`"string"`).
+    String,
     /// The tuplet the record starts (`"tuplet"`).
     Tuplet {
         /// One-based nesting depth; 1 is the outermost tuplet.
         depth: usize,
     },
-    /// The beam at the record (`"beam"`).
-    Beam,
     /// A beam hook (partial beam) of the record (`"beam_hook"`).
     BeamHook {
         /// Beam level, counted from 1 for the eighth-note beam.
         level: u32,
     },
-    /// A clef or key change in the measure's context (`"signature"`).
+    /// A clef, key signature or time signature in the measure's context (`"signature"`).
     Signature {
-        /// The staff the change applies to.
+        /// The staff it applies to.
         staff: String,
         /// The offset of the change within the measure, as a rational number
         /// of quarter notes (for example `"0"` or `"3/2"`).
@@ -140,7 +144,7 @@ pub enum DerivationSubpart {
     },
     /// The repeat that carries strophic lyrics (`"strophic_repeat"`).
     StrophicRepeat,
-    /// One voice of a measure (`"voice"`).
+    /// One voice at a staff portion (`"voice"`).
     Voice {
         /// The staff the voice is ranked on, when it has a name.
         staff: Option<String>,
@@ -171,11 +175,13 @@ registry! {
     PartNotationPolicy: "part_notation_policy" => presentation::part_notation_policy,
     HarmonyStyle: "harmony_style" => presentation::harmony_style,
     NoteStaff: "note_staff" => basic::note_staff,
+    MeasureMeter: "measure_meter" => basic::measure_meter,
     MeterInForce: "meter_in_force" => basic::meter_in_force,
     TimeForm: "time_form" => basic::time_form,
     MeasureCount: "measure_count" => basic::measure_count,
     MeasureDuration: "measure_duration" => basic::measure_duration,
     MeasureNumber: "measure_number" => basic::measure_number,
+    MeasureLabel: "measure_label" => basic::measure_label,
     BeatGrouping: "beat_grouping" => basic::beat_grouping,
     GraceStaff: "grace_staff" => basic::grace_staff,
     RepeatRounds: "repeat_rounds" => routes::repeat_rounds,
@@ -188,7 +194,6 @@ registry! {
     OssiaMainVoices: "ossia_main_voices" => routes::ossia_main_voices,
     OssiaStaffContext: "ossia_staff_context" => routes::ossia_staff_context,
     SharedNotehead: "shared_notehead" => notation::shared_notehead,
-    CrossStaffMembership: "cross_staff_membership" => notation::cross_staff_membership,
     PassSetOf: "pass_set_of" => routes::pass_set_of,
     PassSetTimes: "pass_set_times" => routes::pass_set_times,
     LyricRound: "lyric_round" => routes::lyric_round,
@@ -208,6 +213,7 @@ registry! {
     DisplayPitch: "display_pitch" => pitch::display_pitch,
     UnpitchedStaffPosition: "unpitched_staff_position" => basic::unpitched_staff_position,
     StaffHeight: "staff_height" => pitch::staff_height,
+    Fret: "fret" => basic::fret,
     AccidentalDisplay: "accidental_display" => pitch::accidental_display,
     BeamGrouping: "beam_grouping" => notation::beam_grouping,
     StemDirection: "stem_direction" => notation::stem_direction,
@@ -220,6 +226,7 @@ registry! {
     MultiRest: "multi_rest" => presentation::multi_rest,
     VoiceSide: "voice_side" => notation::voice_side,
     MarkPlacement: "mark_placement" => notation::mark_placement,
+    StringPrint: "string_print" => basic::string_print,
     StackingOrder: "stacking_order" => presentation::stacking_order,
     DotPlacement: "dot_placement" => notation::dot_placement,
     TupletPlacement: "tuplet_placement" => notation::tuplet_placement,
@@ -228,6 +235,7 @@ registry! {
     PageTextArea: "page_text_area" => basic::page_text_area,
     PageTextAlignment: "page_text_alignment" => basic::page_text_alignment,
     NoteheadFilled: "notehead_filled" => basic::notehead_filled,
+    NoteheadShape: "notehead_shape" => basic::notehead_shape,
     SlurPlacement: "slur_placement" => notation::slur_placement,
 }
 
@@ -278,15 +286,18 @@ macro_rules! named_styles {
 named_styles!(
     accidental: AccidentalStyle, bass_figure: BassFigureStyle, beam: BeamStyle,
     direction: DirectionStyle, display_staff: DisplayStaff, event: EventStyle,
-    fingering: FingeringStyle, mark: MarkStyle, notehead: NoteheadStyle, ossia: OssiaStyle,
+    fingering: FingeringStyle, mark: MarkStyle, measure: MeasureStyle, notehead: NoteheadStyle, ossia: OssiaStyle,
     other_articulation: OtherArticulationStyle, part: PartStyle, pedal: PedalAppearance,
     position: PositionStyle, span: SpanStyle, span_end: SpanEndStyle, stem: StemStyle,
-    tie: TieStyle,
+    string: StringStyle, tie: TieStyle, time_form: TimeFormStyle,
 );
 
 #[derive(Debug)]
 pub(crate) struct Cache {
     staves: BTreeMap<usize, String>,
+    /// The number of lines of the staves that write it, and of the staves of their ossias.
+    lines: BTreeMap<usize, u32>,
+    tablatures: Tablatures,
     ordinary_staves: Vec<Vec<String>>,
     names: BTreeMap<String, String>,
     styles: BTreeMap<&'static str, BTreeMap<String, Vec<usize>>>,
@@ -324,6 +335,18 @@ impl Cache {
                     .collect()
             })
             .collect();
+        let mut lines = BTreeMap::new();
+        for part in &document.music.parts {
+            for staff in &part.staves {
+                let written = staff.id.as_deref().zip(staff.lines);
+                lines.extend(written.map(|(name, count)| (index.rank(name), count)));
+            }
+            for staff in part.ossia.iter().flatten().flat_map(|ossia| &ossia.staves) {
+                let of_host = lines.get(&index.rank(&staff.host)).copied();
+                let row = staff.id.as_deref().zip(of_host);
+                lines.extend(row.map(|(name, count)| (index.rank(name), count)));
+            }
+        }
         let names = index
             .names()
             .map(|(id, name)| (name.pointer(), id.to_owned()))
@@ -336,6 +359,8 @@ impl Cache {
         }
         Self {
             staves,
+            lines,
+            tablatures: Tablatures::new(&document.music, index),
             ordinary_staves,
             names,
             styles,
@@ -414,6 +439,15 @@ impl<'a> Inputs<'a> {
 
     fn staff(&self, rank: usize) -> Option<&'a str> {
         self.cache.staves.get(&rank).map(String::as_str)
+    }
+
+    pub(crate) fn tablatures(&self) -> &'a Tablatures {
+        &self.cache.tablatures
+    }
+
+    /// The height of the middle of a staff (presentation, Section 8.5).
+    fn middle(&self, staff: usize) -> i64 {
+        i64::from(self.cache.lines.get(&staff).copied().unwrap_or(5)) - 1
     }
 
     fn measure(&self, i: usize) -> DerivationAddress {

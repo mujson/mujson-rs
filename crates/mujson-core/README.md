@@ -7,7 +7,7 @@ written content of a score (parts, staves, voices, measures, notes, marks,
 directions, spans, routes, lyrics) and the author's explicit presentation
 choices. Everything the file does not write is derived by a declared rule set,
 `"derivation_rules": "standard/1"`. This crate is the reference implementation
-of format version 0, a draft, and of the 61 rules of `standard/1`.
+of format version 0, a draft, and of the 65 rules of `standard/1`.
 
 ## What it does
 
@@ -24,9 +24,8 @@ of format version 0, a draft, and of the 61 rules of `standard/1`.
   spelling per value, fixed defaults omitted. Formatting is idempotent:
   `write(read(write(x)))` equals `write(x)`.
 - **Leave out derived values** — `drop_derived(&Score)` leaves out the written
-  values that the rules give anyway. The value of every field, the result of
-  every rule and the readings stay the same. Lists of passes (`times`) and a few
-  others stay as written; the documentation of the function names them.
+  values that hold without being written. The value of every field, the result
+  of every rule and the readings stay the same.
 - **Routes** — `Score::routes()` and `Score::readings()` expose the repeats,
   endings, jumps and choice points and the readings through them.
 
@@ -45,7 +44,7 @@ The crate needs Rust 1.85 or later and depends only on `serde` and
 
 ```toml
 [dependencies]
-mujson-core = "0.2"
+mujson-core = "0.3"
 ```
 
 ## Library usage
@@ -89,9 +88,9 @@ info[NONCANONICAL_INPUT fixed_default]: "rounds" is 2, the value it has without 
 
 $ cargo run -p mujson-core --example check_file -- crates/mujson-core/examples/data/refused.mujson
 refused: 2 diagnostic(s)
-error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n1". "from" must name a note, a grace note or a rest.
   --> refused.mujson:9:33 /music/spans/slur/0/from
-error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a pitched note or a grace note.
+error[INVALID_ANCHOR_EVENT]: No record has the name "n2". "to" must name a note, a grace note or a rest.
   --> refused.mujson:9:45 /music/spans/slur/0/to
 
 $ cargo run -p mujson-core --example derive
@@ -161,28 +160,30 @@ A derived value serializes as `{"address": {...}, "value": ...}`. The address
 has a `pointer` into the canonical document (`Score::document()`, not the
 input), the target's written `name` when it has one, and a `subpart` when the
 value belongs to a component of the record (tagged by `kind`: `mark`,
-`fingering`, `tuplet`, `beam`, `beam_hook`, `signature`, `ossia_boundary`,
+`fingering`, `string`, `tuplet`, `beam_hook`, `signature`, `ossia_boundary`,
 `strophic_repeat`, `voice`). The value has the JSON shape the field would have
 in the file.
 
-## Changes from 0.1 to 0.2
+## Changes from 0.2 to 0.3
 
-`Diagnostic`, `Notice` and `Refusal` have new fields and are `#[non_exhaustive]`,
-so that later fields break nothing:
+`DerivationRule`, `DerivationSubpart`, `Dropped`, `Read`, `DiagnosticOrigin` and
+`DiagnosticCategory` are `#[non_exhaustive]`. Allow for other variants in a
+`match` and use `..` when unpacking a result.
 
-- New are `Diagnostic::related`, `Notice::location`, `Notice::related` and
-  `Refusal::omitted`.
-- A struct literal no longer compiles. Write
-  `Diagnostic::new(code, severity, pointer, message)`, with `with_origin`,
-  `with_location` and `with_related` for the rest, and `Refusal::from(diagnostic)`.
-  There is no way to make a `Notice`: only this crate finds them.
-- A pattern needs `..`, as in `let Refusal { diagnostics, .. } = refusal;`.
+The draft of the format has changed, so files written for 0.2 may be refused or, where
+they leave a value to the rules, look different. Import them again from their sources.
+This holds above all for files made with `--drop-derived`: they lack the values that the
+rules of that time gave.
 
-`Refusal::diagnostics` can now have many errors, where it had one; the first need
-not be the one that 0.1 gave when a file has several. `location` is now also there
-for the errors of records, and its line and column are at least 1. `Diagnostic::display`
-gives a finding with its places as text. The codes and the notices are the same, and
-so are the files that are accepted. The messages have other words.
+- The records of `schema` follow the format: a part has `instruments`, a staff `lines` and
+  `tablature`, a head `string`, a measure `context.time`; beat groups, the labels of
+  measures and the texts of octave lines, hammer-ons and pull-offs are in `appearance`;
+  `metadata.opus` is gone.
+- An unpitched note names an instrument of its part; `snare_drum` is no word of the format
+  any more.
+- `Dropped::kept` is gone: every written value that equals its derived value is left out.
+- `cross_staff_membership` is no rule any more; `fret`, `measure_label`, `measure_meter`,
+  `notehead_shape` and `string_print` are new.
 
 ## Resource limits
 

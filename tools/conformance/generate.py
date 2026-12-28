@@ -219,7 +219,7 @@ def presentation(suite, reference):
     rules = set(re.findall(r"^\| `([\w.]+)` \|", (ROOT / "spec/spec/presentation.md").read_text().split("<!-- rules -->")[1], re.M))
     if rules != {case["rule"] for case in presentation_cases.CASES}:
         suite.problems.append(f"presentation: rules without a file or unknown: {rules ^ {case['rule'] for case in presentation_cases.CASES}}")
-    suite.index("presentation", "Accepted files with the values of one presentation rule. The values are those of the reference implementation; no second implementation has confirmed them yet.", entries)
+    suite.index("presentation", "Accepted files with the values of one presentation rule. A second implementation, written from the specification alone, gives the same values.", entries)
 
 
 def findings(suite, reference):

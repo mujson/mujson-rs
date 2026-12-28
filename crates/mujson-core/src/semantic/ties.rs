@@ -2,7 +2,7 @@ use super::{lyrics, spans::Tremolos, Head, VisitClock};
 use crate::budget::Findings;
 use crate::codes::*;
 use crate::decode::Result;
-use crate::index::{time, HeadId};
+use crate::index::{time, HeadId, HeadKey};
 use crate::input::child;
 use crate::routes::{HeadVisit, RouteCut, TieGap, TiePredecessors, Warning};
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
 
 use std::collections::{BTreeMap, BTreeSet};
 
-type Key = (usize, i32);
+type Key = (usize, HeadKey);
 type Attack = (Rational, i64);
 pub(super) type Edges = BTreeMap<HeadVisit, Vec<HeadVisit>>;
 
@@ -27,7 +27,7 @@ struct Tie<'a> {
 }
 
 fn physical_key(head: Head<'_>) -> Option<Key> {
-    Some((head.head.position.part?, head.head.pitch?.midi()))
+    Some((head.head.position.part?, head.head.key?))
 }
 
 struct Sound {
@@ -268,6 +268,10 @@ pub(super) fn validate_readings(
                 .voice_choice(&head.voice.name, head.cut(), index)
                 .is_some()
     };
+    let note = |head: Head<'_>| {
+        let row = document.head_at(&head.head.pointer);
+        row.expect("checked tie head").note
+    };
     let mut ties = Vec::new();
     let mut endpoints = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -313,12 +317,11 @@ pub(super) fn validate_readings(
                 )
             } else {
                 format!(
-                    "{} and {} have different pitches, {} and {}. A tie joins two notes of the same \
-                     pitch.",
+                    "{} is {} and {} is {}. A tie joins two notes of the same pitch or instrument.",
                     names[0],
+                    note(from),
                     names[1],
-                    from.head.pitch.map_or_else(String::new, |pitch| pitch.spelling()),
-                    to.head.pitch.map_or_else(String::new, |pitch| pitch.spelling())
+                    note(to)
                 )
             };
             let error = Fault::new(INVALID_PRINTED_TIE, &pointer, message);

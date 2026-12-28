@@ -91,7 +91,8 @@ mod xml;
 
 use mujson_core::{Diagnostic, Notice, Refusal, Score};
 pub use options::{
-    AnalysisLabels, ImportOptions, PageTextsFromMetadata, SourceWithoutBeams, VoiceHomeStaff,
+    AnalysisLabels, HiddenNotes, ImportOptions, PageTextsFromMetadata, SourceWithoutBeams,
+    VoiceHomeStaff,
 };
 
 /// The largest MusicXML text, or MXL archive, accepted, in bytes.
@@ -99,6 +100,7 @@ pub const MAX_XML_BYTES: usize = mujson_core::MAX_DOCUMENT_BYTES;
 
 /// A successfully imported score and the notices produced on the way.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Imported {
     /// The checked MuJSON score.
     pub score: Score,
@@ -217,7 +219,7 @@ pub fn import_musicxml_bytes_with_options(
         return Err(xml::failure(
             XML_RESOURCE_LIMIT,
             None,
-            "MusicXML exceeds the byte budget",
+            "This MusicXML file is too large to import",
         ));
     }
     import_text(bytes, options)
@@ -232,6 +234,12 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
         notices::refused_source(root, &mut error, Vec::new());
         error
     })?;
+    // A sign may move to a voice that comes first in the file. Reparse the
+    // edited text so the voice reader sees the sign once, on the printed note.
+    // The edits preserve line breaks so findings still point to the source lines.
+    let (revised, hidden_notices) = score::hidden_notes::prepare(root, options.hidden_notes)?;
+    let revised = revised.as_deref().map(xml::parse).transpose()?;
+    let root = revised.as_ref().map_or(root, |(doc, _)| doc.root_element());
     let score::BuiltScore {
         document,
         notices: mut source_notices,
@@ -243,14 +251,16 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
         source_overlaps,
         multi_rest_claims,
     } = score::build(root, options).map_err(|mut error| {
-        notices::refused_source(root, &mut error, Vec::new());
+        notices::refused_source(root, &mut error, hidden_notices.clone());
         error
     })?;
+    source_notices.extend(hidden_notices);
     if declared_version.is_some_and(|version| root.attribute("version") != Some(version)) {
         let mut notice = xml::notice(
             root,
             MUSICXML_VERSION_MISMATCH,
-            "MusicXML PUBLIC and root versions disagree",
+            "The MusicXML version on the DOCTYPE line differs from the one on the score. Kept the \
+             version on the score",
         );
         notice.severity = mujson_core::Severity::Warning;
         notice.location = None;
@@ -272,7 +282,7 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
     notices::printed_reviews(root, &score, &source_overlaps, &mut source_notices);
     notices::routed_ties(&score, &origins, &mut source_notices);
     notices::short_measures(&score, &mut source_notices);
-    notices::sparse_lyric_lines(&score, &origins, root, &mut source_notices);
+    notices::strophic_repeat(&score, &origins, root, &mut source_notices);
     notices::multi_rests::report(&score, &multi_rest_claims, &mut source_notices);
     let (score, dropped_values) = if options.drop_derived {
         score::drop_derived(&score, &names)
@@ -280,7 +290,7 @@ fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportE
         (score, 0)
     };
     // The notices point into the score as it is written.
-    let mujson_core::Read { score, notices } =
+    let mujson_core::Read { score, notices, .. } =
         mujson_core::check_with_notices(score.document().clone()).expect("a checked score");
     Ok(Imported {
         score,

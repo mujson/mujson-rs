@@ -212,7 +212,9 @@ struct Entry {
     address: DerivationAddress,
     ornament: Option<(String, MarkKind)>,
     position: Option<WrittenPosition>,
-    rank: (usize, bool),
+    /// By the kind of the mark; fingerings come before the first technical mark, string numbers
+    /// after the last.
+    rank: (usize, i8),
     pin: Option<usize>,
     style_path: Option<String>,
     side: Placement,
@@ -251,7 +253,7 @@ fn stack_groups(input: &Inputs<'_>) -> BTreeMap<(String, Placement), Vec<Entry>>
                     address: mark.address(input, Some(side)),
                     ornament: ornament_rank(mark.kind)
                         .and_then(|_| Some((input.id_at(&mark.owner)?.to_owned(), mark.kind))),
-                    rank: (mark.rank(), true),
+                    rank: (mark.rank(), 0),
                     position: mark.head.map(|head| head.position),
                     pin,
                     style_path,
@@ -261,13 +263,31 @@ fn stack_groups(input: &Inputs<'_>) -> BTreeMap<(String, Placement), Vec<Entry>>
     }
 
     for (_, item, head) in input.heads() {
-        let Some(fingers) = input.head(item, head).fingering else {
-            continue;
-        };
         let name = input.id_at(&head.pointer).unwrap_or_default();
         let unit = item
             .representative
             .map_or(head.pointer.as_str(), |i| item.heads[i].pointer.as_str());
+        let entry = |side, subpart, rank| Entry {
+            address: input.address_as(&head.pointer, Some(subpart)),
+            ornament: None,
+            rank,
+            pin: None,
+            style_path: None,
+            position: Some(head.position),
+            side,
+        };
+        let string = input.named_style::<StringStyle>(name);
+        let printed = string.and_then(|row| row.print);
+        if printed.or(basic::prints_string(input, head)) == Some(true) {
+            let side = string.and_then(|row| row.placement);
+            let side = side.unwrap_or(Placement::Above);
+            let rank = (MarkKind::Harmonic.rank(), 1);
+            groups
+                .entry((unit.to_owned(), side))
+                .or_default()
+                .push(entry(side, DerivationSubpart::String, rank));
+        }
+        let fingers = input.head(item, head).fingering.unwrap_or_default();
         let mut sides = BTreeSet::new();
         for (i, _) in fingers.split_whitespace().enumerate() {
             let style = input
@@ -277,19 +297,11 @@ fn stack_groups(input: &Inputs<'_>) -> BTreeMap<(String, Placement), Vec<Entry>>
                 .and_then(|(_, row)| row.placement)
                 .unwrap_or(Placement::Above);
             if sides.insert(side) {
+                let rank = (MarkKind::UpBow.rank(), -1);
                 groups
                     .entry((unit.to_owned(), side))
                     .or_default()
-                    .push(Entry {
-                        address: input
-                            .address_as(&head.pointer, Some(DerivationSubpart::Fingering { side })),
-                        ornament: None,
-                        rank: (11, false),
-                        pin: None,
-                        style_path: None,
-                        position: Some(head.position),
-                        side,
-                    });
+                    .push(entry(side, DerivationSubpart::Fingering { side }, rank));
             }
         }
     }

@@ -30,7 +30,7 @@ fn display_label(node: Xml<'_, '_>) -> Result<PrintedText> {
                 at(
                     row,
                     UNKNOWN_PRINTED_GLYPH,
-                    "Unknown name-display accidental",
+                    "Check the accidental printed in this name",
                 )
             })?;
             text.push_glyph(glyph);
@@ -110,7 +110,7 @@ pub(super) fn part_name(
                     out.notices.push(xml::notice(
                         row,
                         MUSICXML_PRINTED_RUN_STYLE_LOSS,
-                        "A Part's label shares its appearance across the printed runs",
+                        "Used one style for the whole part name",
                     ));
                 }
             }
@@ -170,8 +170,12 @@ pub(super) fn measure_label(node: Xml<'_, '_>, part: &str, measure: &mut Measure
 }
 
 pub(crate) fn word_attribute<'a>(node: Xml<'a, '_>, field: &str) -> Option<&'a str> {
-    node.ancestors()
-        .find_map(|ancestor| ancestor.attribute(field))
+    xml::formatted(node, field)
+        .or_else(|| {
+            node.ancestors()
+                .skip(1)
+                .find_map(|ancestor| ancestor.attribute(field))
+        })
         .or_else(|| {
             let root = node.document().root_element();
             child(root, "defaults")
@@ -182,15 +186,14 @@ pub(crate) fn word_attribute<'a>(node: Xml<'a, '_>, field: &str) -> Option<&'a s
 
 pub(super) fn font(node: Xml<'_, '_>, include_emphasis: bool) -> Result<Option<Font>> {
     let style = include_emphasis
-        .then(|| node.attribute("font-style"))
+        .then(|| xml::formatted(node, "font-style"))
         .flatten()
         .map(str::to_owned);
     let weight = include_emphasis
-        .then(|| node.attribute("font-weight"))
+        .then(|| xml::formatted(node, "font-weight"))
         .flatten()
         .map(str::to_owned);
-    let size = node
-        .attribute("font-size")
+    let size = xml::formatted(node, "font-size")
         .map(|raw| font_size(node, raw))
         .transpose()?;
     Ok(if style.is_some() || weight.is_some() || size.is_some() {
@@ -227,7 +230,7 @@ pub(super) fn font_size(node: Xml<'_, '_>, raw: &str) -> Result<String> {
         at(
             node,
             INVALID_MUSICXML_APPEARANCE,
-            "Font size requires a positive point size or a CSS level",
+            "Give the font size in positive points or use a named size",
         )
     })?;
     let relative = size / medium;
@@ -269,7 +272,7 @@ pub(super) fn page_credits(
             out.notices.push(xml::notice(
                 credit,
                 MUSICXML_PAGE_NUMBER_DROPPED,
-                "Omitted a page number produced by layout",
+                "Left out a page number produced by layout",
             ));
             continue;
         }
@@ -300,7 +303,7 @@ pub(super) fn page_credits(
                         at(
                             credit,
                             INVALID_MUSICXML_PAGE,
-                            "Expected a positive page number",
+                            "Give the page number as a whole number greater than zero",
                         )
                     })
             })
@@ -343,7 +346,7 @@ pub(super) fn page_credits(
             out.notices.push(xml::notice(
                 credit,
                 EMPTY_CREDIT_DROPPED,
-                "Omitted a credit containing only blank words",
+                "Left out a credit containing only blank words",
             ));
         }
         let mixed = runs.iter().any(|row| row.has_tag_name("credit-symbol"))
@@ -363,7 +366,11 @@ pub(super) fn page_credits(
                 let raw = run.text().unwrap_or("");
                 if run.has_tag_name("credit-symbol") {
                     let glyph = mujson_core::printed_glyph(raw.trim()).ok_or_else(|| {
-                        at(run, UNKNOWN_PRINTED_GLYPH, "Unknown MusicXML credit symbol")
+                        at(
+                            run,
+                            UNKNOWN_PRINTED_GLYPH,
+                            "Choose a known music symbol for this page credit",
+                        )
                     })?;
                     inscription.push_glyph(glyph);
                 } else {
@@ -375,29 +382,27 @@ pub(super) fn page_credits(
                 continue;
             }
             let font = font(first, true)?;
-            let enclosure = first
-                .attribute("enclosure")
+            let enclosure = xml::formatted(first, "enclosure")
                 .filter(|&value| value != "none")
                 .map(str::to_owned);
             let area = height.and_then(|height| {
-                let y = first
-                    .attribute("default-y")?
+                // A run without a position of its own follows the one before it.
+                let y = xml::formatted(first, "default-y")?
                     .parse::<f64>()
                     .ok()
                     .filter(|value| value.is_finite())?;
                 let area = if y < height / 2.0 { "foot" } else { "head" };
                 (area != mujson_core::interop::default_page_text_area(role)).then(|| area.into())
             });
-            let alignment = first
-                .attribute("halign")
-                .or_else(|| first.attribute("justify"))
+            let alignment = xml::formatted(first, "halign")
+                .or_else(|| xml::formatted(first, "justify"))
                 .map(str::to_owned);
-            let valign = match first.attribute("valign") {
+            let valign = match xml::formatted(first, "valign") {
                 Some("baseline") => {
                     out.notices.push(xml::notice(
                         first,
                         MUSICXML_PAGE_BASELINE_LOSS,
-                        "Page text baseline is represented by bottom alignment",
+                        "Aligned the bottom of the page text with the requested baseline",
                     ));
                     Some("bottom".into())
                 }
@@ -407,7 +412,7 @@ pub(super) fn page_credits(
             let language = first
                 .attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
                 .map(str::to_owned);
-            let color = first.attribute("color").map(str::to_owned);
+            let color = xml::formatted(first, "color").map(str::to_owned);
             let style = font.is_some()
                 || enclosure.is_some()
                 || area.is_some()
@@ -451,7 +456,7 @@ pub(super) fn page_credits(
             out.notices.push(xml::notice(
                 credit,
                 MUSICXML_CREDIT_IMAGE_LOSS,
-                "Omitted a credit image",
+                "Left out a credit image",
             ));
         }
     }
@@ -459,7 +464,7 @@ pub(super) fn page_credits(
         out.notices.push(xml::notice(
             first,
             IGNORED_EMPTY_CREDIT_WORDS,
-            "Omitted blank page-credit words",
+            "Left out blank page-credit words",
         ));
     }
     Ok(result)

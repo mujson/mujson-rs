@@ -8,14 +8,14 @@ pub(super) struct OverlapHead {
     pub(super) start: Rational,
     pub(super) end: Rational,
     pub(super) voice: usize,
-    pub(super) pitch: Option<Pitch>,
+    pub(super) level: Option<Pitch>,
 }
 
 /// The rank of a voice, from 1, and the number of voices ranked with it.
 type Rank = (usize, usize);
 /// The main heads other than rests by measure and printed staff.
 pub(super) type Overlap = BTreeMap<(usize, usize), Vec<OverlapHead>>;
-/// The highest written pitch of each voice with heads in an interval.
+/// The highest level (`HeadPitch`) of each voice with heads in an interval.
 pub(super) type Tops = BTreeMap<usize, Option<Pitch>>;
 pub(super) type GraceHeads = BTreeMap<(usize, usize), Vec<(WrittenPosition, Option<Pitch>)>>;
 
@@ -56,14 +56,14 @@ pub(super) fn tops(
             index.measures()[m].length
         };
         if let Some((first, last)) = graces {
-            for &(at, pitch) in grace_heads.get(&(m, staff)).into_iter().flatten() {
+            for &(at, level) in grace_heads.get(&(m, staff)).into_iter().flatten() {
                 if phase_key(first) <= phase_key(at)
                     && phase_key(at) <= phase_key(last)
                     && (at.voice != first.voice || grace_key(first) <= grace_key(at))
                     && (at.voice != last.voice || grace_key(at) <= grace_key(last))
                 {
                     let top = voices.entry(at.voice.unwrap()).or_default();
-                    *top = (*top).max(pitch);
+                    *top = (*top).max(level);
                 }
             }
         }
@@ -73,7 +73,7 @@ pub(super) fn tops(
         for head in &heads[..boundary] {
             if start < head.end {
                 let top = voices.entry(head.voice).or_default();
-                *top = (*top).max(head.pitch);
+                *top = (*top).max(head.level);
             }
         }
     }
@@ -153,14 +153,14 @@ pub(in crate::derivations) fn voice_rank(input: &Inputs<'_>) -> Values {
         .map(|(name, row)| (row.ordinal, name))
         .collect();
     let mut result = Vec::new();
-    for (&(measure, _, staff), ranks) in &input.notation().lanes {
+    for (pointer, staff, ranks) in &input.notation().ranks {
         for (i, voice) in ranks.iter().enumerate() {
             emit(
                 &mut result,
                 input.address_as(
-                    &format!("/music/measures/{measure}"),
+                    pointer,
                     Some(DerivationSubpart::Voice {
-                        staff: input.staff(staff).map(str::to_owned),
+                        staff: input.staff(*staff).map(str::to_owned),
                         voice: voices[voice].to_owned(),
                     }),
                 ),
@@ -177,7 +177,7 @@ fn target_ranks(input: &Inputs<'_>, value: impl Fn(Option<Rank>, Stem) -> Value)
         .filter_map(|row| row.head.map(|head| head.pointer.as_str()))
         .collect();
     for (_, item, head) in input.heads() {
-        if input.rhythm(item).dots() > 0 || marks.contains(head.pointer.as_str()) {
+        if marks.contains(head.pointer.as_str()) {
             emit(
                 &mut result,
                 input.address(&head.pointer),
@@ -190,7 +190,7 @@ fn target_ranks(input: &Inputs<'_>, value: impl Fn(Option<Rank>, Stem) -> Value)
             emit(
                 &mut result,
                 curve.address(input),
-                value(Some(rank), input.notation().stem(curve.first)),
+                value(Some(rank), curve.stem(input)),
             );
         }
     }
@@ -209,25 +209,38 @@ pub(in crate::derivations) fn voice_side(input: &Inputs<'_>) -> Values {
 
 pub(in crate::derivations) fn dot_placement(input: &Inputs<'_>) -> Values {
     let mut result = Vec::new();
-    for (_, item, head) in input.heads() {
-        if head.kind == RecordKind::Rest || input.rhythm(item).dots() == 0 {
+    for (_, item) in input.items() {
+        if input.rhythm(item).dots() == 0 {
             continue;
         }
-        let name = input.address(&head.pointer);
-        let prediction = input.pitches().heads[head.pointer.as_str()]
-            .height
-            .map(|height| {
+        let height = |head: &HeadIndex| input.pitches().heads[head.pointer.as_str()].height;
+        let spaces: BTreeSet<_> = item
+            .heads
+            .iter()
+            .filter_map(|head| {
+                let at = height(head)?;
+                (at.rem_euclid(2) != 0).then(|| (written_staff(head), at))
+            })
+            .collect();
+        for head in &item.heads {
+            if head.kind == RecordKind::Rest {
+                continue;
+            }
+            let prediction = height(head).map(|height| {
                 if height.rem_euclid(2) != 0 {
                     return "same_space";
                 }
-                if let Some(stem) = input.notation().shared.get(head.pointer.as_str()) {
-                    return stem.side().unwrap_or(Placement::Above).as_str();
+                let below = input.notation().dots_below.contains(&head.pointer);
+                let space = if below { height - 1 } else { height + 1 };
+                let occupied = spaces.contains(&(written_staff(head), space));
+                if below == occupied {
+                    "above"
+                } else {
+                    "below"
                 }
-                side(note_overlap(input, item, head), input.notation().stem(head))
-                    .unwrap_or(Placement::Above)
-                    .as_str()
             });
-        emit(&mut result, name, prediction);
+            emit(&mut result, input.address(&head.pointer), prediction);
+        }
     }
     result
 }
@@ -311,19 +324,8 @@ impl Curve<'_> {
                 || printed_staff(input, self.first),
                 |staff| input.index().rank(staff),
             );
-        let part = input
-            .staff(staff)
-            .and_then(|name| input.index().name(name))
-            .and_then(|entry| entry.part);
-        let mut anchors = [
-            Some(self.first),
-            (self.kind != IndicationKind::Tie).then_some(self.last),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|head| head.position.part == part);
-        let voice = anchors.next()?.position.voice?;
-        if anchors.any(|head| head.position.voice != Some(voice)) {
+        let voice = self.first.position.voice?;
+        if self.kind != IndicationKind::Tie && self.last.position.voice != Some(voice) {
             return None;
         }
         if self.start > self.end {
@@ -359,8 +361,21 @@ impl Curve<'_> {
         )
     }
 
+    /// Its first end, or the last one when the first is a rest, which has no stem.
+    fn stemmed(&self) -> (&ItemIndex, &HeadIndex) {
+        if self.first.kind == RecordKind::Rest {
+            (self.last_item, self.last)
+        } else {
+            (self.item, self.first)
+        }
+    }
+
+    fn stem(&self, input: &Inputs<'_>) -> Stem {
+        input.notation().stem(self.stemmed().1)
+    }
+
     fn side(&self, input: &Inputs<'_>) -> Option<Placement> {
-        side(self.rank(input), input.notation().stem(self.first))
+        side(self.rank(input), self.stem(input))
     }
 }
 
@@ -369,18 +384,22 @@ fn stem_or_position(input: &Inputs<'_>, item: &ItemIndex, head: &HeadIndex) -> S
     if stem != Stem::None {
         return stem;
     }
-    extreme_direction(heights(
-        item.heads
-            .iter()
-            .filter_map(|head| input.pitches().heads[head.pointer.as_str()].height),
-    ))
+    extreme_direction(
+        input,
+        written_staff(head),
+        heights(
+            item.heads
+                .iter()
+                .filter_map(|head| input.pitches().heads[head.pointer.as_str()].height),
+        ),
+    )
 }
 
 fn tie_side(input: &Inputs<'_>, item: &ItemIndex, head: &HeadIndex) -> Placement {
     let mut members: Vec<_> = item.heads.iter().collect();
     members.sort_by_key(|head| {
         let pitch = &input.pitches().heads[head.pointer.as_str()];
-        Reverse((pitch.height, pitch.written))
+        Reverse((pitch.height, pitch.level))
     });
     let count = members.len();
     let i = members
@@ -415,11 +434,14 @@ pub(in crate::derivations) fn tie_placement(input: &Inputs<'_>) -> Values {
 }
 
 fn slur_side(input: &Inputs<'_>, curve: &Curve<'_>) -> Placement {
-    let stem = stem_or_position(input, curve.item, curve.first);
+    let (item, head) = curve.stemmed();
+    let stem = stem_or_position(input, item, head);
     if curve.item.grace.is_some() && curve.last_item.grace.is_none() {
         return stem.opposite();
     }
-    if stem_or_position(input, curve.last_item, curve.last) != stem {
+    if curve.last.kind != RecordKind::Rest
+        && stem_or_position(input, curve.last_item, curve.last) != stem
+    {
         return Placement::Above;
     }
     if curve.first.position.voice == curve.last.position.voice && curve.start <= curve.end {

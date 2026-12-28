@@ -38,25 +38,28 @@ impl Claims {
     pub(super) fn observe(
         &mut self,
         site: (usize, &str, usize),
-        part: &str,
+        part: &PartReader<'_, '_, '_>,
         layer: Layer,
         heads: &[rhythm::SourceHead<'_, '_>],
     ) -> Result<()> {
         let (bar, voice, unit) = site;
         for (index, head) in heads.iter().enumerate() {
-            let Some(node) = child(head.xml, "accidental") else {
+            // One of an unpitched note is left out, with a notice (notation::head). A tablature
+            // prints none.
+            let printed =
+                child(head.xml, "unpitched").is_none() && !part.tablatures.has(head.staff);
+            let Some(node) = child(head.xml, "accidental").filter(|_| printed) else {
                 continue;
             };
-            let flag = |name| {
-                match node.attribute(name) {
+            let flag = |name| match node.attribute(name) {
                 None | Some("no") => Ok(false),
                 Some("yes") => Ok(true),
                 _ => Err(at(
                     node,
                     INVALID_MUSICXML_ACCIDENTAL,
-                    "Accidental attributes cautionary/parentheses/bracket/editorial require yes or no",
+                    "Accidental attributes cautionary/parentheses/bracket/editorial require yes \
+                     or no",
                 )),
-            }
             };
             flag("cautionary")?;
             let editorial = flag("editorial")?;
@@ -65,7 +68,7 @@ impl Claims {
                     return Err(at(
                         node,
                         INVALID_MUSICXML_BRACKETS,
-                        "Printed accidental cannot have both bracket forms",
+                        "Choose brackets or parentheses for this accidental, not both",
                     ));
                 }
                 (true, false) => Some("round".into()),
@@ -93,14 +96,14 @@ impl Claims {
                     return Err(at(
                         node,
                         INVALID_MUSICXML_APPEARANCE,
-                        "Invalid accidental size",
+                        "Check the size of this accidental",
                     ));
                 }
             };
             self.0
                 .entry((bar, voice.into()))
                 .or_insert_with(|| Lane {
-                    part: part.into(),
+                    part: part.id.clone(),
                     claims: Vec::new(),
                 })
                 .claims
@@ -153,7 +156,8 @@ impl Claims {
                         xml::failure(
                             NOTATION_ACCIDENTAL_CONTEXT_UNAVAILABLE,
                             Some(claim.location),
-                            "Cannot determine whether the accidental is required",
+                            "It is unclear whether this note needs its accidental. Check the key \
+                             and the previous notes on this staff",
                         )
                     })?;
                 if claim.hidden {
@@ -161,7 +165,7 @@ impl Claims {
                         return Err(xml::failure(
                             NOTATION_ACCIDENTAL_HIDE_REQUIRED,
                             Some(claim.location),
-                            "Required accidentals cannot be hidden in MusicXML",
+                            "This accidental is needed to read the pitch. Make it visible",
                         ));
                     }
                     notices.push(
@@ -169,7 +173,7 @@ impl Claims {
                             IGNORED_HIDDEN_ACCIDENTAL,
                             mujson_core::Severity::Info,
                             "",
-                            "Ignored hidden non-required accidental",
+                            "Left out a hidden accidental that was unnecessary",
                         )
                         .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
                         .with_location(claim.location),

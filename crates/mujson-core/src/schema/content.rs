@@ -1,7 +1,7 @@
 use super::*;
 use crate::codes::*;
 use crate::names::{target, RecordKind as Kind};
-use crate::scalar::{Auto, PitchKind, Rule::*, PART, STAFF, STAFF_SCOPE};
+use crate::scalar::{Auto, Rule::*, PART, STAFF, STAFF_SCOPE};
 use crate::DerivationRule as By;
 
 const CONTEXT: &str = INVALID_CONTEXT;
@@ -38,8 +38,6 @@ record!(
     title [default]: Option<String> => Metadata, Default("");
     /// The number of the work.
     work_number [default]: Option<String> => Metadata;
-    /// The opus number.
-    opus [default]: Option<String> => Metadata;
     /// The title of the movement.
     movement_title [default]: Option<String> => Metadata;
     /// The number of the movement.
@@ -97,11 +95,13 @@ record!(
     id [default]: Option<String>;
     /// How the part is called.
     name [default]: Option<PartName>;
+    /// The unpitched instruments that its notes name.
+    instruments [default]: Option<Vec<Instrument>> => Empty;
     /// The staves, from top to bottom.
     staves: Vec<Staff> => Count(1, MAX, INVALID_SCORE);
     /// Passages printed on staves of their own beside the main ones.
     ossia [default]: Option<Vec<Ossia>> => Empty;
-    /// The voices, in the order that ranks them.
+    /// The voices, declared from top to bottom on each staff.
     voices: Vec<Voice>;
 });
 record!(
@@ -115,10 +115,52 @@ record!(
     abbreviation [default]: Option<String> => Print(true, Auto::Forbid, TEXT), Default("");
 });
 record!(
+    /// An unpitched instrument of a part, such as a drum or a cymbal.
+    Instrument, "$record", Instrument {
+    /// The name that its notes write in place of a pitch.
+    id: String => InstrumentId;
+    /// The name that identifies the instrument; it is not printed.
+    name [default]: Option<String> => Plain(false, TEXT);
+    /// Where its notes stand: steps from the lowest line of the staff, which is 0.
+    position: i8 => Int(STAFF_POSITIONS.0, STAFF_POSITIONS.1, INVALID_INSTRUMENT);
+    /// The shape of its noteheads.
+    notehead [default]: Option<NoteheadShape> => Default(NoteheadShape::Normal.as_str());
+});
+record!(
     /// A staff of a part.
     Staff, "Staff", Staff {
     id [default]: Option<String>;
+    /// The number of its lines.
+    lines [default]: Option<u32> => Int(1, i64::from(u32::MAX), INVALID_SCORE), Default("5");
+    /// The strings that are its lines; omitted, the staff is no tablature.
+    tablature [default]: Option<Tablature>;
 });
+record!(
+    /// The strings of a tablature.
+    Tablature, "$record" {
+    /// The concert pitches of the open strings, from string 1, the top line.
+    strings: Vec<OpenString> => Count(1, 32, INVALID_TABLATURE);
+    /// The fret at which a capo is set, from which the frets are counted.
+    capo [default]: Option<u8> => Int(0, 24, INVALID_TABLATURE), Default("0");
+    /// The staff of the same part whose heads this one prints; omitted, it has its own.
+    shows [default]: Option<String> => SamePart(target(&[Kind::Staff], INVALID_TABLATURE));
+});
+
+/// The pitch of an open string.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OpenString(
+    /// The concert pitch, such as `E4`.
+    pub String,
+);
+
+impl Wire for OpenString {
+    fn process(value: &mut Value, path: &Path, ctx: &mut Context<'_>) -> Result<()> {
+        String::process(value, path, ctx)?;
+        PitchName.apply(value, path, ctx)?;
+        Ok(())
+    }
+}
 record!(
     /// A passage printed on its own staves beside the main ones.
     Ossia, "$record", Ossia {
@@ -154,19 +196,14 @@ record!(
     /// A measure: what all voices do in it.
     #[derive(Default)] Measure, "Measure", Measure {
     id [default]: Option<String>;
-    /// The printed time signature, such as `6/8`; omitted, the one in force continues (rule
-    /// `meter_in_force`).
+    /// The time signature of the measure, such as `6/8`; omitted, the most recently written one
+    /// continues (rule `measure_meter`).
     time [default]: Option<String> => Meter;
-    /// The length in quarter notes; omitted, that of the time signature in force (rule
+    /// The length in quarter notes; omitted, that of the time signature of the measure (rule
     /// `measure_duration`).
     length [default]: Option<String> => Ratio(true, INVALID_DURATION), Derived(&[By::MeasureDuration]);
     /// The number of this measure, from which numbering continues.
     number_from [default]: Option<i32>;
-    /// The printed measure label; omitted, the measure number (rule `measure_number`).
-    text [default]: Option<String> => Print(true, Auto::Omit, TEXT), Derived(&[By::MeasureNumber]);
-    /// The beat groups, in units of the finest denominator; omitted, those of the time signature
-    /// (rule `beat_grouping`).
-    grouping [default]: Option<Vec<u16>> => Count(1, 16, INVALID_METER_GROUPING), Derived(&[By::BeatGrouping]);
     /// The end of the full measure at which a short measure lies.
     align [default]: Option<MeasureAlignment> => Default(MeasureAlignment::Left.as_str());
     /// Whether the measure is counted; omitted, unless it is aligned `right` (rule
@@ -188,6 +225,8 @@ record!(
     clef [default]: Option<Vec<Clef>> => Empty;
     /// The key signatures.
     key [default]: Option<Vec<Key>> => Empty;
+    /// The time signatures of single parts and staves.
+    time [default]: Option<Vec<Time>> => Empty;
     /// The transpositions.
     transpose [default]: Option<Vec<Transpose>> => Empty;
     /// The changes of printed part names.
@@ -215,6 +254,14 @@ record!(
     scope [default]: Option<String> => Ref(STAFF_SCOPE);
     /// The accidentals in printed order, as concert pitch classes such as `F#`; empty for none.
     key: Vec<String> => Key;
+});
+record!(
+    /// A time signature of a part or staff that is not the one of the measure.
+    Time, "$record" {
+    /// The part or staff concerned.
+    scope: String => Ref(STAFF_SCOPE);
+    /// The time signature, such as `12/8`.
+    time: String => Meter;
 });
 record!(
     /// A transposition of a part.
@@ -301,7 +348,8 @@ record!(
     text: String => crate::scalar::Rule::Syllable(TEXT);
 });
 
-pub(super) const POSITION_PITCH: crate::scalar::Rule = Pitch(PitchKind::Natural);
+/// The lowest and the highest position on a staff (core, Section 5.4).
+pub const STAFF_POSITIONS: (i64, i64) = (-32, 32);
 
 /// One lyric word: one or more syllables.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -336,6 +384,7 @@ impl Wire for LyricWord {
 pub(crate) enum ContextKind {
     Clef,
     Key,
+    Time,
     Transpose,
     Label,
 }
@@ -345,6 +394,7 @@ impl ContextKind {
         match self {
             Self::Clef => "clef",
             Self::Key => "key",
+            Self::Time => "time",
             Self::Transpose => "transpose",
             Self::Label => "label",
         }

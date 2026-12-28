@@ -14,37 +14,34 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
             check_sound_play(node)?;
         }
         let unsupported = match (tag, parent) {
-            ("staff-type", Some("staff-details")) if raw == "tablature" => {
-                Some((UNSUPPORTED_MUSICXML_TAB, "Tablature staff"))
-            }
-            ("sign", Some("clef")) if raw == "TAB" => Some((UNSUPPORTED_MUSICXML_TAB, "TAB clef")),
-            ("staff-tuning" | "capo", Some("staff-details")) => {
-                Some((UNSUPPORTED_MUSICXML_TAB, "Tablature tuning or capo"))
-            }
-            ("scordatura", Some("direction-type"))
-            | ("pluck" | "fret" | "bend" | "open", Some("technical")) => Some((
+            ("pluck", Some("technical")) => Some((
                 UNSUPPORTED_MUSICXML_GUITAR_TECHNIQUE,
-                "Instrument technique has no MuJSON record",
+                "MuJSON cannot print this plucking fingering. Write the fingering as text or \
+                 remove it",
             )),
+            ("scordatura", Some("direction-type")) | ("bend" | "open", Some("technical")) => {
+                Some((
+                    UNSUPPORTED_MUSICXML_GUITAR_TECHNIQUE,
+                    "MuJSON cannot record this string technique. Write it as text or remove it",
+                ))
+            }
             ("accordion-registration", Some("direction-type")) => Some((
                 UNSUPPORTED_MUSICXML_ACCORDION_REGISTRATION,
-                "Accordion registration has no MuJSON record",
+                "MuJSON cannot print accordion register signs",
             )),
             ("alter" | "key-alter", Some("pitch" | "key"))
                 if raw.parse::<f64>().is_ok_and(|value| value.fract() != 0.0) =>
             {
                 Some((
                     UNSUPPORTED_MUSICXML_MICROTONE,
-                    "Fractional pitch alteration",
+                    "This alteration is a fraction of a semitone. MuJSON can write only whole \
+                     semitones",
                 ))
             }
             ("measure-repeat" | "beat-repeat" | "slash", Some("measure-style")) => Some((
                 UNSUPPORTED_MUSICXML_MEASURE_STYLE,
-                "Measure repeats, beat repeats and slash notation are unsupported",
-            )),
-            ("staff-lines", Some("staff-details")) if !matches!(raw, "1" | "5") => Some((
-                UNSUPPORTED_MUSICXML_STAFF_LINES,
-                "Unsupported staff line count",
+                "MuJSON cannot print measure repeats, beat repeats or slash notation. Write out \
+                 the notes",
             )),
             _ => None,
         };
@@ -85,6 +82,7 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
                         | "Finale Maestro"
                         | "Finale Broadway"
                         | "Gootville"
+                        | "Gootville Text"
                         | "Sebastian"
                 )
             );
@@ -92,14 +90,16 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
                 return Err(at(
                     node,
                     UNKNOWN_MUSICXML_PRIVATE_USE_FONT,
-                    "Private-use text requires a known SMuFL font",
+                    "This text has characters of a music font, but its font is unknown or is not a \
+                     SMuFL font, so it is not known which signs they are",
                 ));
             }
             if private_text.any(|ch| mujson_core::interop::printed_glyph_at(ch).is_none()) {
                 return Err(at(
                     node,
                     UNSUPPORTED_MUSICXML_SMUFL_GLYPH,
-                    "Unknown private-use glyph",
+                    "The music font uses a symbol MuJSON does not recognize. Use a standard music \
+                     sign or ordinary text",
                 ));
             }
         }
@@ -117,31 +117,27 @@ pub(crate) fn check(root: Node<'_, '_>) -> Result<()> {
                 return Err(at(
                     node,
                     UNSUPPORTED_MUSICXML_PRINT_OBJECT,
-                    format!("Hidden {tag} has no supported source interpretation"),
+                    format!(
+                        "This {} is hidden and MuJSON cannot hide it. Make it visible or remove it",
+                        tag.replace('-', " ")
+                    ),
                 ));
             }
-        }
-        if tag == "note"
-            && hidden(node)
-            && child(node, "rest").is_none()
-            && child(node, "cue").is_none()
-        {
-            return Err(at(
-                node,
-                HIDDEN_NON_CUE_NOTE,
-                "Hidden pitched note has no cue claim",
-            ));
         }
     }
     Ok(())
 }
 
 fn check_sound_play(sound: Node<'_, '_>) -> Result<()> {
-    let invalid = |node| {
+    let invalid = |node: Node<'_, '_>| {
+        let element = node.tag_name().name();
         at(
             node,
             INVALID_MUSICXML_SOUND,
-            "Invalid sound/play content or element order",
+            format!(
+                "The playback instructions or the direction containing them have an unexpected \
+                 <{element}>, a sign out of order or a missing or invalid value"
+            ),
         )
     };
     if let Some(direction) = sound

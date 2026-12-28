@@ -20,12 +20,35 @@ case("durations-of-a-tremolo", "The two notes of a measured tremolo have half of
      score([bar(v=["a=C4/2 b=E4/2", tuplet("3:2", "c=C4/4 d=E4/4 F4/4 G4/4")])], tremolo=[{"from": "a", "to": "b", "slashes": 2}, {"from": "c", "to": "d", "slashes": 2}]))
 case("meters-and-lengths", "The time signature in force, composite and additive ones, free time, short and long measures.", "6.1 6.2 14.2",
      score([bar(v="C4/1"), bar(v="C4/1"), bar(time="2/4+3/8", v="C4/2"), bar(time="3+2/8"), bar(length="4"), bar(time="senza_misura", length="7/2", v="C4/2."), bar(time="4/2"), bar(length="1/3")]))
+# A singer above a piano of two staves with other time signatures.
+SONG = [part(), part("q", ("rh", "lh"), (("r", "rh"), ("l", "lh")))]
+own = lambda **scopes: {"context": {"time": [{"scope": s, "time": t} for s, t in scopes.items()]}}
+case("two-time-signatures", "A piano in 12/8 under a voice in 4/4: its note values, tuplets, spaces and tremolos take 2/3 of their time, a whole-measure rest the measure. All positions count in 4/4. The pickup is a quarter in 4/4, a dotted quarter in 12/8.", "6.2 6.5 7.1 7.4 7.6 10.2 10.5",
+     score([bar({"r": "C5/4 D5/8", "l": "r/measure"}, length="1", align="right", v="G4/4", **own(q="12/8")),
+            bar({"r": ["C5/8 D5/8 E5/8", tuplet("2:3", "F5/8 G5/8"), "a=G5/4. b=A5/4. r/4."], "l": "_3/2 C3/4. c=D3/2."}, v=["G4/4", tuplet("3:2", "A4/8 B4/8 C5/8"), "d=D5/2"],
+                directions={"dynamic": [{"at": "1", "scope": "q", "value": "p"}, {"at": "3/2", "scope": "v", "value": "p"}]}),
+            bar({"r": "(e=D3,C5)/1.", "l": "G2/1."}, v="f=D5/1")],
+           parts=SONG, tie=[{"from": "d", "to": "f"}, {"from": "c", "to": "e"}], hairpin=[{"from": "m2@3", "to": "m3@2", "kind": "crescendo", "scope": "q"}], tremolo=[{"from": "a", "to": "b", "slashes": 1}]))
+case("time-signatures-in-force", "The latest writing that covers a staff holds; in one measure the staff wins over the part and the part over `time`. A new `time` ends every row, and a row can return to the time signature of the measure.", "6.2 6.5 14.2",
+     score([bar({"r": "C5/2.", "l": "C3/1"}, v="C5/2.", **own(q="12/8", lh="2/2")), bar({"r": "C5/2.", "l": "C3/1"}, v="C5/2."),
+            bar({"r": "C5/2.", "l": "C3/2."}, **own(q="3/2")), bar({"r": "C5/2.", "l": "C3/2."}, **own(rh="4/4")),
+            bar({"r": "C5/4.", "l": "C3/4."}, time="2/4", v="C5/4."), bar({"r": "C5/4.", "l": "C3/4."}, **own(lh="6/8")), bar({"r": "C5/1", "l": "C3/2."}, time="4/4", **own(q="4/4", lh="3/4"))], parts=SONG))
+case("time-signature-of-an-ossia", "The staff of an ossia has the time signature of its host, which here is not that of the measure.", "5.3 6.2 6.5 7.1 14.2",
+     score([bar(v=[note("C4/1.", times=[1])], x=[note("E4/2.", times=[2]), note("F4/2.", times=[2])], **own(s="12/8")), bar(v="D4/1.")], parts=ossia("merge"), repeat=[{"measures": ["m1", "m2"]}]))
 case("measure-numbers", "A pickup is measure 0; numbering starts again at `number_from`; `numbered` overrides the default.", "6.3 14.2",
      score([bar(length="1", align="right", v="C4/4"), bar(), bar(), bar(length="1"), bar(length="3", align="right"), bar(), bar(number_from=20), bar(numbered=False), bar(), bar(number_from=-1), bar(length="1", align="right", numbered=True), bar()]))
 case("staves-of-heads", "The staff of heads, rests and graces: written, the home staff, or that of the representative head of the host.", "7.2 7.5 14.2",
      score([bar(v=[note("C4/4", staff="t"), "r/4", {"type": "2", "graces": [*items("B3/8"), note("D4/8", staff="s")], "chord": [{"note": "G4"}, {"note": "C4", "staff": "t"}], "tail_graces": items("(E4,G4)/8")}], w="C3/1")], parts=PIANO))
-case("keys-of-pitches", "The MIDI number of pitches at the edges of the octave and of the range.", "7.2",
-     score([bar(v="C4/8 Cb4/8 B#3/8 B##3/8 Fbb4/8 E##4/8 C-1/8 G9/8"), bar(v=[note("F##4/4", graces=items("Cb5/8")), "s/4 r/2"])]))
+case("keys-of-pitches", "The MIDI number of pitches at the edges of the octave and of the range.", "1.3 7.2",
+     score([bar(v="C4/8 Cb4/8 B#3/8 B##3/8 Fbb4/8 E##4/8 C-1/8 G9/8"), bar(v=[note("F##4/4", graces=items("Cb5/8")), "r/2."])]))
+case("order-of-unpitched-heads", "Content is ordered by the positions of the instruments: the kick is the lowest note of the chord and carries its syllable and its stem, although the hi-hat is printed below it.", "7.2 7.3",
+     styled(score([bar(**PERCUSSION, v="(h=hihat,k=kick)/2 r/2")], parts=DRUMS, arpeggio=[{"bottom": "k", "top": "h"}], lyrics={"p": [words("k:boom")]}), position=[row("h", position=-1)], stem=[row("k", direction="up")]))
+case("unpitched-notes", "Notes that name instruments, in chords, as graces and tied. The snare drum struck in m2 sounds on; the lowest instrument stands for the chord.", "1.3 5.4 7.2 7.3 10.2 10.5",
+     score([bar(v=[note("(hihat,k=kick)/4", graces=items("snare/16")), "a=snare/4 b=snare/2"]), bar(v="c=snare/2 (d=hihat,kick)/2")], parts=DRUMS, tie=[{"from": "b", "to": "c"}], tremolo=[{"from": "a", "slashes": 2}], lyrics={"p": [words("k:boom")]}))
+case("tablature", "The tablature shows the heads of the staff above it, which are written and sound once. One note is struck on two strings; the lower string of the two is tied on.", "5.5 7.2 7.3 7.7 10.2 10.4",
+     score([bar(v=["(a=E2~6,b=G3~4,c=G3~3)/2", {"graces": items("g=B3~3/16"), "chord": items("(e=G3~4,d=A3~3)/2")[0]["chord"], "type": "2"}])], parts=tablature("s", "t"), arpeggio=[{"bottom": "a", "top": "c"}], tie=[{"from": "b", "to": "e"}], pull_off=[{"from": "g", "to": "d"}]))
+case("tablature-with-notes-of-its-own", "Two voices, rests and an ossia on a tablature; the pitches are concert pitches with a capo and a transposition too.", "5.3 5.5 7.7",
+     score([bar(v=["r/4", "E5~2/4", "G4~1/2"], w="C3~5/1", x="_2 A4~1/2", context={"transpose": [{"part": "p", "transpose": "-P8"}], "key": [{"key": ["F#"]}]})], parts=ossia("merge", voices=(("v", "s"), ("w", "s"))) | {"staves": tablature(capo=3)["staves"]}))
 case("representative-heads", "The representative head has the lowest spelling, not always the lowest key.", "7.3",
      score([bar(v=["(E#4,Fb4)/2", note("(a=B#4,b=Cb5)/2", graces=items("A4/8"))])], lyrics={"p": [words("a:la")]}))
 case("one-head-chord", "A chord with one head reads like a note.", "7.3", score([bar(v=["(a=C4)/2", {"type": "2", "marks": ["up_bow"], "chord": [{"note": "D4", "marks": ["accent"]}]}])]))

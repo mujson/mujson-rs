@@ -30,7 +30,7 @@ and they are the constants of `mujson_core::codes`.
 | `DIRECTION_TIMES_EXCEED_ROUTE` | warning | A direction's or hairpin's passes are not reached. | choices 3.6 |
 | `DUPLICATE_BARLINE_PLACE` | error | Two barlines at the same cut and scope. | core 6.4 |
 | `DUPLICATE_ID` | error | A name is declared twice. | core 3.3 |
-| `DUPLICATE_SPAN` | error | A span row that agrees with another one of its table in every field and in its appearance, names aside; also a second tie between the same two heads. | presentation 6.3 |
+| `DUPLICATE_SPAN` | error | A span row that agrees with another one of its table in every field and in its appearance, by their effective values and names aside; also a second tie between the same two heads. | presentation 6.3 |
 | `EMPTY_LOOP_BODY` | error | An open repeat with endings has no common body before its first ending. | choices 2.5 |
 | `EMPTY_OSSIA_STAFF` | error | An ossia has no printed item from which its range can be derived. | core 5.3 |
 | `INAPPLICABLE_HARMONY_STYLE` | error | A chord symbol style field does not apply to its chord. | presentation 4.4 |
@@ -39,16 +39,16 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_ACCIDENTAL_SMUFL` | error | An accidental glyph that does not denote the written accidental. | presentation 2.4 |
 | `INVALID_ACCIDENTAL_WITH_NATURAL` | error | `with_natural` on an accidental that is not a sharp or flat. | presentation 3.1 |
 | `INVALID_AFTER_GRACES` | error | `after_graces` without a qualifying before-grace at that cut. | core 6.6 |
-| `INVALID_ANCHOR_EVENT` | error | A reference that must name a note or grace note names something else, or a malformed note point. | core 3.3, 3.6, 10.1, 10.5, presentation 3.1 |
+| `INVALID_ANCHOR_EVENT` | error | A reference that must name a note or grace note (or, for a slur, a rest) names something else, or a malformed note point. | core 3.3, 3.6, 10.1, 10.5, presentation 3.1 |
 | `INVALID_ANCHOR_POSITION` | error | An invalid global cut or note point, or a reference that must name a measure. | core 3.6, 10.1 |
-| `INVALID_APPEARANCE_PROPERTIES` | error | An invalid or inadmissible appearance field value (for example a colour, `grace_cue` on an ossia, or an unpitched position outside C2 to G6). | presentation 3.1, 6.5, 5.2, 1.2, 2.1, 2.2, 3.3, 3.5, 4.1, 6.4, core 3.4 |
-| `INVALID_APPEARANCE_REFERENCE` | error | An appearance row whose address is invalid, duplicated or carries no choice. | presentation 1.2, 3.1, 3.2 |
+| `INVALID_APPEARANCE_PROPERTIES` | error | An invalid or inadmissible appearance field value (for example a colour, `grace_cue` on an ossia, or a position outside −32 to 32). | presentation 3.1, 6.5, 5.2, 5.3, 1.2, 2.1, 2.2, 3.3, 3.5, 4.1, 6.4, core 3.4 |
+| `INVALID_APPEARANCE_REFERENCE` | error | An appearance row whose address is invalid, duplicated or carries no choice. | presentation 1.2, 3.1, 3.2, 5.3 |
 | `INVALID_APPEARANCE_SMUFL` | error | A glyph that is not an admitted synonym. | presentation 2.4 |
-| `INVALID_ARPEGGIO_TARGET` | error | Arpeggio ends that do not form a group of pitched heads in one part at one onset and side, or a head in two arpeggios. | core 10.4 |
+| `INVALID_ARPEGGIO_TARGET` | error | Arpeggio ends that do not form a group of heads in one part at one onset and side, or a head in two arpeggios. | core 10.4 |
 | `INVALID_BARLINE` | error | An invalid barline row or style. | core 6.4, 3.4 |
 | `INVALID_CHOICE` | error | An invalid choice point: choice points that overlap; an optional jump without text, not forward, with `con`, or with no positive length; signs that are not distinct or not associated. | choices 2.1, 2.4, 2.2, 2.3, core 3.3, 11.2, 12.1 |
-| `INVALID_CHORD` | error | A chord without pitched heads, with fewer than two heads, or with duplicate heads. | core 7.3 |
-| `INVALID_CONTEXT` | error | An invalid context row (cut, scope, part reference, key accidental). | core 6.5, 6.6 |
+| `INVALID_CHORD` | error | A chord with a rest, with fewer than two heads, or with duplicate heads that are not on two strings. | core 7.3 |
+| `INVALID_CONTEXT` | error | An invalid context row (cut, scope, part reference, key accidental, a pitched clef on a staff without five lines). | core 6.5, 6.6, presentation 5.2 |
 | `INVALID_DERIVATION_RULES` | error | An invalid rule-set name. | core 4.2 |
 | `INVALID_DIRECTION` | error | An invalid direction value (unknown dynamic, invalid chord symbol). | core 9.2, 9.4 |
 | `INVALID_DIRECTION_ORDER` | error | An invalid stacking pin on a direction. | presentation 6.1 |
@@ -61,15 +61,16 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_ENCODING` | error | The input is not UTF-8. | core 3.1 |
 | `INVALID_EVENT_OFFSET` | error | An item extends beyond its measure. | core 6.1 |
 | `INVALID_FIGURED_BASS` | error | Invalid figures (count, empty figure, `extend`). | core 9.5, 3.12 |
-| `INVALID_FINGERING` | error | An invalid fingering string, or fingering on a head that is not pitched. | core 7.7, 3.12 |
+| `INVALID_FINGERING` | error | An invalid fingering string, or a fingering on a rest. | core 7.7, 3.12 |
 | `INVALID_GRACE_GROUP` | error | An invalid grace group, for example `slash` on a whole note or longer value. | core 7.5 |
 | `INVALID_HAIRPIN_SPAN` | error | Invalid hairpin ends or kind. | core 10.1 |
 | `INVALID_HAIRPIN_TIMES` | error | Invalid `times`/`of` on a hairpin. | core 3.8 |
-| `INVALID_ID` | error | An invalid name, including `""`. | core 3.3, 3.4 |
+| `INVALID_ID` | error | An invalid name, including `""`, and one of an instrument that is `rest` or has the form of a pitch. | core 3.3, 3.4, 5.4 |
+| `INVALID_INSTRUMENT` | error | A `note` that is neither a pitch nor the name of an instrument of the part, or the position of an instrument outside −32 to 32. | core 5.4, 7.2 |
 | `INVALID_ITEM` | error | An invalid item (written value, all-space tuplet). | core 7.1, 7.4, 3.12 |
 | `INVALID_JSON` | error | Invalid JSON, duplicate keys, a missing required or unknown field, a wrong type or number of elements, `null`. | core 3.1, 3.4, 3.6, 7.1, 7.5, 8.2, 11.2, presentation 2.1, 3.1 |
-| `INVALID_KEY_SIGNATURE` | error | A transposed (written) key beyond 14 sharps or flats. | presentation 5.3 |
-| `INVALID_LET_RING_TARGET` | error | `let_ring` on a rest or an unpitched note. (`let_ring` at chord level is `INVALID_MARK`.) | core 8.2 |
+| `INVALID_KEY_SIGNATURE` | error | A transposed (written) key beyond 14 sharps or flats. | presentation 5.4 |
+| `INVALID_LET_RING_TARGET` | error | `let_ring` on a rest. (`let_ring` at chord level is `INVALID_MARK`.) | core 8.2 |
 | `INVALID_LINE_SPREAD` | error | Spread pieces that do not reproduce the line's text at valid cuts. | presentation 3.1 |
 | `INVALID_LYRIC_LANGUAGE` | error | An invalid language tag. | core 13.1 |
 | `INVALID_LYRIC_LINE` | error | An invalid lyric line. | core 13.1 |
@@ -85,7 +86,7 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_MEASURE_REST` | error | A whole-measure rest that does not occupy its voice's complete measure. | core 7.2 |
 | `INVALID_METER_BEATS` | error | A zero numerator, or a single-numerator time signature beyond 1,024 units. | core 6.2, 3.12 |
 | `INVALID_METER_BEAT_UNIT` | error | A denominator outside 1 to 1024. | core 6.2 |
-| `INVALID_METER_GROUPING` | error | More than 16 numerators or more than 1,024 units in a time signature; an invalid `grouping`, or `grouping` on a measure in free time. | core 6.1, 3.12 |
+| `INVALID_METER_GROUPING` | error | More than 16 numerators or more than 1,024 units in a time signature; beat groups that are not written like a time signature, do not fill theirs, or are for free time. | core 3.12, presentation 7 |
 | `INVALID_NOTATED_DURATION` | error | An invalid written duration. | core 7.1, 9.3 |
 | `INVALID_NOTATION_ARTICULATION` | error | An articulation on a rest other than `fermata`, `breath_mark` or `caesura`. | core 8.1 |
 | `INVALID_NOTATION_BEAM` | error | A written beam depth or partial beam that cannot apply. | presentation 3.1 |
@@ -102,9 +103,9 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_PEDAL_POSITION` | error | An invalid pedal cut. | core 10.6 |
 | `INVALID_PEDAL_SPAN` | error | An invalid pedal row, including a missing `kind`. | core 10.6 |
 | `INVALID_PERCUSSION_STAFF` | error | A pitched head on a staff whose clef in force is a percussion clef. | presentation 5.2 |
-| `INVALID_PITCH_SPELLING` | error | An invalid pitch spelling, or a concert or written pitch outside the MIDI range. | core 7.2, presentation 5.3, 3.1 |
+| `INVALID_PITCH_SPELLING` | error | A concert or written pitch outside the MIDI range, or a written one that has no spelling. | core 7.2, 5.5, presentation 5.4 |
 | `INVALID_PRINTED_TEXT` | error | Invalid printed-text syntax. | core 3.10, 11.3, canonical 2.6 |
-| `INVALID_PRINTED_TIE` | error | A printed tie whose ends do not connect same-key pitched heads. | core 10.2, choices 3.1 |
+| `INVALID_PRINTED_TIE` | error | A printed tie whose ends do not connect heads of the same key. | core 10.2, choices 3.1 |
 | `INVALID_RATIONAL` | error | A rational that is not well-formed. | core 3.5 |
 | `INVALID_REPEAT` | error | Repeats that cross or duplicate each other; a repeat that crosses an ending boundary of the repeat around it; an invalid repeat. | core 11.2, 3.6 |
 | `INVALID_REST_NOTATION` | error | `type: "measure"` on something other than a whole-measure rest, or with dots. | core 7.2 |
@@ -115,17 +116,18 @@ and they are the constants of `mujson_core::codes`.
 | `INVALID_SCORE_METADATA` | error | A metadata string with a character not allowed in XML, or longer than 4 MiB. | core 4.3, 3.12, 3.4 |
 | `INVALID_SCORE_TEMPO_POINT` | error | An invalid tempo (`bpm`, `beat`, `equals`, text), including more than two dots on `beat` or `equals`. | core 9.3, 3.12, canonical 2.4 |
 | `INVALID_SHARED_STEM` | error | A shared stem that does not join two simultaneous stemmed items in different voices on one staff. | presentation 3.6 |
-| `INVALID_SLUR` | error | Slur ends in invalid order, or a slur from a head to itself. | core 10.3, 10.1, choices 3.2 |
+| `INVALID_SLUR` | error | Slur ends in invalid order, a slur from a head to itself, or one between two rests. | core 10.3, 10.1, choices 3.2 |
 | `INVALID_SOFT_PEDAL_CHANGE` | error | A soft pedal with changes. | core 10.6 |
 | `INVALID_SPAN_SEGMENT` | error | A print segment or pedal change outside its span, repeated, or on a span without segmentable ends. | core 10.6, presentation 6.4 |
 | `INVALID_STAFF_REFERENCE` | error | A reference that must name a staff names something else. | core 3.3, 5.2, 7.2 |
 | `INVALID_STATE_RETURN` | error | A return without an earlier reachable target in the same scope. | core 9.2, 9.3, choices 3.3 |
-| `INVALID_STRING_NUMBER` | error | An invalid string number. | core 8.2 |
-| `INVALID_TECHNICAL_MARK_TARGET` | error | A technical mark on a rest, or `string` on a rest or unpitched note. | core 8.2 |
+| `INVALID_STRING_NUMBER` | error | A `string` that is not a positive integer, on a rest or an unpitched note, or twice in a chord; a note of a tablature without a `string` that the tablature has, or below its open string. | core 5.5, 7.7 |
+| `INVALID_TABLATURE` | error | An invalid tablature (its strings, `capo`, `lines` beside it, or `shows`); a note where none may stand, or an unpitched one; a clef, key signature or octave line for it, or a time signature where it shows another staff. | core 5.1, 5.5, presentation 5.3 |
+| `INVALID_TECHNICAL_MARK_TARGET` | error | A technical mark on a rest. | core 8.2 |
 | `INVALID_TEXT_ANNOTATION` | error | An invalid text direction. | core 9.1, 3.6 |
 | `INVALID_TIE` | error | A tie with no compatible pair of ends on the route, or from a head to itself. | core 10.2, 10.1, choices 3.1 |
-| `INVALID_TIME_FORM` | error | A time form for a measure that writes no time, or that does not apply to the meter. | presentation 3.1, 2.3 |
-| `INVALID_TIME_SIGNATURE` | error | An invalid time signature, or a first measure without `time`. | core 6.1, 6.2, 3.4 |
+| `INVALID_TIME_FORM` | error | A `time_form` row for a measure that writes no time signature for its scope, or a form that does not fit the time signature. | presentation 3.1, 5.1, 2.3 |
+| `INVALID_TIME_SIGNATURE` | error | An invalid time signature, a first measure without `time`, or a time signature of a part or staff in free time. | core 6.1, 6.2, 3.4 |
 | `INVALID_TREMOLO` | error | An invalid tremolo row. | core 10.5 |
 | `INVALID_TUPLET` | error | An invalid tuplet ratio, more than 64 items in one level, or tuplets nested more than 4 levels deep. | core 7.4, 3.12 |
 | `INVALID_TUPLET_BARLINE` | error | A tuplet crosses an interior barline in its scope. | core 6.4, 7.4 |
@@ -158,20 +160,20 @@ and they are the constants of `mujson_core::codes`.
 | `TIE_TIMES_NO_CONNECTION` | error | A tie has no selected connection. | choices 3.1 |
 | `UNKNOWN_DERIVATION_RULES` | warning | A rule set other than `standard/1` and `unspecified`. | core 4.2 |
 | `UNKNOWN_PRINTED_GLYPH` | error | A glyph name not in the registry. | core 3.10 |
-| `UNPITCHED_HAS_TRANSPOSE` | error | An unpitched note in a part whose transposition in force is not `+P1`. | presentation 5.2 |
 | `UNPRINTED_COMPONENT` | info | Styling of a component that is not printed (unprinted styling). | presentation 3.1 |
 | `UNREACHABLE_JUMP_POINT` | warning | Written arrival numbers of a jump or optional cut are not reached. | choices 3.6 |
 | `UNREFERENCED_END_BARLINE` | info | A bare ordinary end barline, omitted (bare end barline). | canonical 2.2 |
 | `UNSUPPORTED_ALTERNATING_TIME` | error | An alternating time signature. | core 6.2 |
-| `UNSUPPORTED_CROSS_STAFF_BEAM_SCOPE` | error | A cross-staff beam that does not join complete onsets on two adjacent pitched staves. | presentation 8.4 |
-| `UNSUPPORTED_GRACE_CONTENT` | error | Grace content that is not supported (rests, unpitched notes, spaces, tuplets, cue, passes). | core 7.5 |
+| `UNSUPPORTED_CROSS_STAFF_BEAM_SCOPE` | error | A cross-staff beam that does not join complete onsets on two adjacent staves. | presentation 8.4 |
+| `UNSUPPORTED_CROSS_STAFF_METER` | error | A head, rest or grace on a staff whose time signature is not that of the home staff of its voice. | core 6.2 |
+| `UNSUPPORTED_GRACE_CONTENT` | error | Grace content that is not supported (rests, spaces, tuplets, cue, passes). | core 7.5 |
 | `UNSUPPORTED_IRRATIONAL_METER` | error | A denominator that is not a power of two. | core 6.2 |
-| `UNSUPPORTED_NONTRADITIONAL_KEY_TRANSPOSITION` | error | A transposition other than `+P1` applied to a concert key that is not a traditional key signature. | presentation 5.3 |
+| `UNSUPPORTED_NONTRADITIONAL_KEY_TRANSPOSITION` | error | A transposition other than `+P1` applied to a concert key that is not a traditional key signature. | presentation 5.4 |
 | `UNSUPPORTED_NOTATION_AUTO_SCOPE` | error | A stem choice the notation does not admit. | presentation 3.1 |
 | `UNSUPPORTED_NOTATION_BEAM_SCOPE` | error | A beam choice on an item without enough flags. | presentation 3.1 |
 | `UNSUPPORTED_OSSIA_CONTENT` | error | Content an ossia does not support. | core 5.3, 10.8, presentation 6.2 |
 | `UNSUPPORTED_OSSIA_CROSS_STAFF` | error | A head crosses onto or out of an ossia staff, or a main item leaves the hosts of its choice. | core 5.3 |
-| `UNSUPPORTED_TUPLET_SCOPE` | error | A cross-staff tuplet that does not cover two adjacent pitched staves with complete onsets. | core 7.4, presentation 5.2 |
+| `UNSUPPORTED_TUPLET_SCOPE` | error | A cross-staff tuplet that does not cover two adjacent staves with complete onsets. | core 7.4 |
 | `UNSUPPORTED_VERSION` | error | A format version other than 0. | core 4.1 |
 
 ## Notice kinds

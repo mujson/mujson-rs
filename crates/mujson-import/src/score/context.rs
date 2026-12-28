@@ -5,7 +5,11 @@ use mujson_core::schema::{Clef, Key, Transpose};
 const CONTEXT: &str = INVALID_MUSICXML_ATTRIBUTES;
 
 pub(super) fn staff_number(node: Xml<'_, '_>, source: Option<&str>) -> Result<u16> {
-    bounded_staff_number(node, source.unwrap_or("1"), "Invalid staff number")
+    bounded_staff_number(
+        node,
+        source.unwrap_or("1"),
+        "Give the staff number as a whole number greater than zero",
+    )
 }
 
 pub(super) fn bounded_staff_number(
@@ -17,7 +21,7 @@ pub(super) fn bounded_staff_number(
         at(
             node,
             RESOURCE_LIMIT,
-            "Staff number exceeds the import budget",
+            "This staff number is too large to import",
         )
     };
     match source.parse::<u16>() {
@@ -49,9 +53,13 @@ pub(super) fn meter(node: Xml<'_, '_>) -> Result<Meter> {
         match field.tag_name().name() {
             "beats" if beats.is_none() => beats = field.text(),
             "beat-type" => {
-                let left = beats
-                    .take()
-                    .ok_or_else(|| at(node, INVALID_MUSICXML_METER, "Missing beats"))?;
+                let left = beats.take().ok_or_else(|| {
+                    at(
+                        node,
+                        INVALID_MUSICXML_METER,
+                        "Give the number of beats in this time signature",
+                    )
+                })?;
                 groups.push(format!("{left}/{}", field.text().unwrap_or("")));
             }
             "interchangeable" | "time-relation" => {}
@@ -59,17 +67,26 @@ pub(super) fn meter(node: Xml<'_, '_>) -> Result<Meter> {
                 return Err(at(
                     field,
                     INVALID_MUSICXML_METER,
-                    "Unexpected time signature field",
+                    "The numbers in this time signature are out of order or incomplete. Pair each \
+                     beat count with its beat value",
                 ));
             }
         }
     }
     if beats.is_some() {
-        return Err(at(node, INVALID_MUSICXML_METER, "Missing beat-type"));
+        return Err(at(
+            node,
+            INVALID_MUSICXML_METER,
+            "Give the note value of each beat in this time signature",
+        ));
     }
     Meter::parse(&groups.join("+")).map_err(|error| {
         if error == UNSUPPORTED_IRRATIONAL_METER {
-            at(node, error, "Irrational meters are not supported")
+            at(
+                node,
+                error,
+                "MuJSON cannot write a beat whose denominator is not a power of two",
+            )
         } else {
             at(node, INVALID_MUSICXML_METER, error)
         }
@@ -95,15 +112,8 @@ pub(super) fn clef(
         (Some("C"), None | Some("3")) => ClefKind::Alto,
         (Some("C"), Some("4")) => ClefKind::Tenor,
         (Some("C"), Some("5")) => ClefKind::BaritoneC,
-        (Some("percussion"), None) => ClefKind::Percussion,
-        (Some("percussion"), _) => {
-            return Err(at(
-                node,
-                UNSUPPORTED_UNPITCHED_CLEF,
-                "Percussion clef specifies a line",
-            ));
-        }
-        (Some("TAB"), _) => return Err(at(node, UNSUPPORTED_MUSICXML_TAB, "TAB clef")),
+        // Its line has no meaning: the sign gives no pitch to any line.
+        (Some("percussion"), _) => ClefKind::Percussion,
         _ => {
             return Err(at(
                 node,
@@ -140,7 +150,8 @@ pub(super) fn key(
             at(
                 node,
                 UNSUPPORTED_MUSICXML_KEY,
-                "Key signature exceeds supported alterations",
+                "MuJSON cannot write this key signature after transposition. Check the key and \
+                 the transposition of the part",
             )
         })?;
     } else {
@@ -148,7 +159,8 @@ pub(super) fn key(
             return Err(at(
                 node,
                 UNSUPPORTED_NONTRADITIONAL_KEY_TRANSPOSITION,
-                "Cannot transpose a nontraditional key signature",
+                "MuJSON cannot transpose a key signature written with individual accidentals. Use \
+                 a key specified by its number of sharps or flats",
             ));
         }
         let steps = children(node, "key-step");
@@ -157,7 +169,7 @@ pub(super) fn key(
             return Err(at(
                 node,
                 INVALID_MUSICXML_KEY,
-                "Each key-step requires its key-alter",
+                "Give each note of this key signature its alteration in semitones",
             ));
         }
         for (step, alteration) in steps.zip(alters) {
@@ -183,7 +195,7 @@ fn integral_alteration(node: Xml<'_, '_>, code: &'static str) -> Result<i8> {
         at(
             node,
             UNSUPPORTED_MUSICXML_MICROTONE,
-            "Fractional pitch alteration",
+            "The alteration is a fraction of a semitone. MuJSON can write only whole semitones",
         )
     })?;
     i8::try_from(integer).map_err(|error| at(node, code, error.to_string()))
@@ -194,14 +206,15 @@ pub(super) fn spell(step: &str, alter: i8, node: Xml<'_, '_>) -> Result<String> 
         at(
             node,
             UNSUPPORTED_MUSICXML_PITCH,
-            "Unsupported pitch alteration",
+            "MuJSON has no accidental for this alteration. Use a pitch spelling between double \
+             flat and double sharp",
         )
     })?;
     if !mujson_core::interop::is_pitch_step(step) {
         return Err(at(
             node,
             INVALID_MUSICXML_PITCH,
-            "Expected a pitch step A–G",
+            "Give this note a letter from A to G",
         ));
     }
     Ok(format!("{step}{accidental}"))
@@ -216,7 +229,8 @@ pub(super) fn transpose(
         return Err(at(
             node,
             UNSUPPORTED_MUSICXML_TRANSPOSE,
-            "Only Part-wide transposition is supported",
+            "MuJSON has one transposition for the whole part. Write it once without a staff \
+             number or a <double> element",
         ));
     }
     let chromatic: i16 = number::<i8>(node, "chromatic", CONTEXT)?
@@ -225,7 +239,7 @@ pub(super) fn transpose(
             at(
                 node,
                 INVALID_MUSICXML_TRANSPOSE,
-                "Missing chromatic transposition",
+                "Give the transposition in semitones, using zero if the part sounds as written",
             )
         })?;
     let octave = i16::from(number::<i8>(node, "octave-change", CONTEXT)?.unwrap_or(0));
@@ -260,25 +274,41 @@ pub(super) fn concert_pitch(
     transpose: (i16, i16),
 ) -> Result<(String, mujson_core::Pitch)> {
     let pitch = transposed_pitch(node, transpose)?;
+    Ok((spelling(node, pitch)?, pitch))
+}
+
+pub(super) fn spelling(node: Xml<'_, '_>, pitch: mujson_core::Pitch) -> Result<String> {
     let alteration = i8::try_from(pitch.alteration())
         .map_err(|error| at(node, UNSUPPORTED_MUSICXML_PITCH, error.to_string()))?;
-    let spelling = format!(
-        "{}{}",
-        spell(pitch.letter(), alteration, node)?,
-        pitch.octave()
-    );
-    Ok((spelling, pitch))
+    let class = spell(pitch.letter(), alteration, node)?;
+    Ok(format!("{class}{}", pitch.octave()))
 }
 
 pub(super) fn transposed_pitch(
     node: Xml<'_, '_>,
     transpose: (i16, i16),
 ) -> Result<mujson_core::Pitch> {
-    let step = value(node, "step").unwrap_or("");
-    let octave = number::<i8>(node, "octave", INVALID_MUSICXML_PITCH)?
-        .filter(|octave| (0..=9).contains(octave))
-        .ok_or_else(|| at(node, INVALID_MUSICXML_PITCH, "Octave must be in 0..9"))?;
-    let alter = child(node, "alter")
+    pitch_of(node, ["step", "alter", "octave"], transpose)
+}
+
+/// The pitch in the elements for the step, the alteration and the octave, moved by the interval.
+pub(super) fn pitch_of(
+    node: Xml<'_, '_>,
+    [step, alter, octave]: [&'static str; 3],
+    transpose: (i16, i16),
+) -> Result<mujson_core::Pitch> {
+    let step = value(node, step).unwrap_or("");
+    // MusicXML limits the octave to 0..9, but some writers go on below or above.
+    let octave = number::<i8>(node, octave, INVALID_MUSICXML_PITCH)?
+        .filter(|octave| (-2..=11).contains(octave))
+        .ok_or_else(|| {
+            at(
+                node,
+                INVALID_MUSICXML_PITCH,
+                "Give the octave as a whole number from −2 to 11, usually 0 to 9",
+            )
+        })?;
+    let alter = child(node, alter)
         .map(|alter| integral_alteration(alter, UNSUPPORTED_MUSICXML_PITCH))
         .transpose()?
         .unwrap_or(0);
@@ -286,7 +316,7 @@ pub(super) fn transposed_pitch(
         return Err(at(
             node,
             INVALID_MUSICXML_PITCH,
-            "Expected a pitch step A–G",
+            "Give this note a letter from A to G",
         ));
     }
     let natural =
@@ -297,7 +327,7 @@ pub(super) fn transposed_pitch(
             at(
                 node,
                 INVALID_MUSICXML_PITCH,
-                "Concert pitch is outside the representable range",
+                "After transposition this pitch falls outside the range MuJSON can write",
             )
         })
 }
@@ -317,6 +347,7 @@ pub(super) fn merge_keys(parts: &[Part], out: &mut Output) {
             let staves: BTreeSet<_> = part
                 .staves
                 .iter()
+                .filter(|staff| staff.tablature.is_none())
                 .filter_map(|staff| staff.id.as_deref())
                 .collect();
             widen_keys(keys, &mut kept, &staves, part.id.as_deref());
@@ -421,15 +452,18 @@ pub(super) fn part_groups(list: Xml<'_, '_>, parts: &[Part], out: &mut Output) {
             out.notices.push(xml::notice(
                 name,
                 MUSICXML_PART_GROUP_NAME_LOSS,
-                "The cross-Part group name or abbreviation is omitted",
+                "Left out the name or abbreviation of the group of parts",
             ));
         }
         let symbol = value(node, "group-symbol").unwrap_or("none");
         let barline = value(node, "group-barline").unwrap_or("no");
         if to - from < 2 {
             if symbol != "none" || barline != "no" {
-                out.notices
-                    .push(loss(node, "A group of a single Part is omitted; a Part with several staves keeps its own brace"));
+                out.notices.push(loss(
+                    node,
+                    "Left out the group around this single part. This leaves its own staff \
+                     grouping intact",
+                ));
             }
             continue;
         }
@@ -440,14 +474,14 @@ pub(super) fn part_groups(list: Xml<'_, '_>, parts: &[Part], out: &mut Output) {
         }) {
             out.notices.push(loss(
                 node,
-                "A cross-Part group crosses or repeats an earlier group",
+                "Left out this group of parts because it crosses or repeats an earlier group",
             ));
             continue;
         }
         if barline == "Mensurstrich" {
             out.notices.push(loss(
                 child(node, "group-barline").unwrap_or(node),
-                "Barlines only between staves are omitted",
+                "Left out the barlines drawn only between staves",
             ));
         }
         let symbol = match symbol {
@@ -455,14 +489,16 @@ pub(super) fn part_groups(list: Xml<'_, '_>, parts: &[Part], out: &mut Output) {
             "line" => {
                 out.notices.push(loss(
                     child(node, "group-symbol").unwrap_or(node),
-                    "A group line uses a square bracket",
+                    "Used a square bracket instead of a line to group these parts",
                 ));
                 "square"
             }
             _ => {
                 if barline == "yes" {
-                    out.notices
-                        .push(loss(node, "A group without a printed symbol is omitted"));
+                    out.notices.push(loss(
+                        node,
+                        "Left out a group with no printed bracket or brace",
+                    ));
                 }
                 continue;
             }
@@ -572,12 +608,23 @@ pub(super) fn merge_part_copies(parts: &[Part], out: &mut Output) {
         }
     }
     if let Some(rows) = &mut out.appearance.time_form {
+        // The row of a part with a time signature of its own there is about that one.
+        let mut own = BTreeSet::new();
+        for measure in &out.measures {
+            let context = measure.context.iter();
+            let times = context.flat_map(|context| context.time.iter().flatten());
+            own.extend(times.map(|time| (measure.id.as_deref(), &*time.scope)));
+        }
         let groups = common_copies(
             parts,
             rows,
             |row| row.scope.as_deref(),
             |first, second| {
                 first.of == second.of
+                    && [first, second].iter().all(|row| {
+                        let scope = row.scope.as_deref().unwrap_or_default();
+                        !own.contains(&(Some(&*row.of), scope))
+                    })
                     && first.form == second.form
                     && first.alignment == second.alignment
                     && first.language == second.language

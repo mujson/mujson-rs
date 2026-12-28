@@ -1,9 +1,9 @@
 //! Spans written twice in the source: one of the two is kept (README, Conversion rules).
 use super::*;
 
-/// Merge every exact double into the first of the equal rows. Two different
-/// source IDs keep both rows, which the format then refuses. Ties are paired by
-/// rules of their own.
+/// Merge every double into the first of the equal rows. Two different source IDs
+/// keep both rows, which the format then refuses. Ties are paired by rules of
+/// their own.
 pub(super) fn merge(
     document: &mut Document,
     root: Xml<'_, '_>,
@@ -11,6 +11,19 @@ pub(super) fn merge(
     origins: &mut source::Origins,
     notices: &mut Vec<Diagnostic>,
 ) {
+    // Rows that are equal as they stand hide those that are equal by their derived values.
+    while merge_once(document, root, names, origins, notices) {}
+}
+
+/// Whether some rows were merged.
+fn merge_once(
+    document: &mut Document,
+    root: Xml<'_, '_>,
+    names: &names::SourceNames<'_>,
+    origins: &mut source::Origins,
+    notices: &mut Vec<Diagnostic>,
+) -> bool {
+    let found = notices.len();
     let mut doubles = BTreeMap::<_, Vec<_>>::new();
     for double in mujson_core::interop::doubled_spans(document) {
         doubles
@@ -19,7 +32,7 @@ pub(super) fn merge(
             .push((double.first, double.row));
     }
     if doubles.is_empty() {
-        return;
+        return false;
     }
     let ids: BTreeMap<_, _> = root
         .descendants()
@@ -43,10 +56,13 @@ pub(super) fn merge(
                     let Some(source) = names.merged(kept.as_deref(), other.as_deref()) else {
                         continue;
                     };
-                    let name = source.map(str::to_owned).or_else(|| rows[first].id.clone());
-                    // The styles of the two rows are equal: those of the first remain.
-                    if let Some(id) = rows[row].id.take() {
-                        renamed.insert(id, None);
+                    let other = rows[row].id.take();
+                    let name = source.map(str::to_owned);
+                    let name = name.or_else(|| rows[first].id.clone()).or_else(|| other.clone());
+                    // The styles of the two rows are equal: those of the first remain, or those
+                    // of the other one when only that states them.
+                    if let Some(id) = other {
+                        renamed.insert(id, name.clone().filter(|_| rows[first].id.is_none()));
                     }
                     let old = std::mem::replace(&mut rows[first].id, name.clone());
                     if let Some(id) = old.filter(|id| Some(id) != name.as_ref()) {
@@ -56,7 +72,7 @@ pub(super) fn merge(
                     let mut notice = xml::notice(
                         root,
                         SOURCE_REPAIRED,
-                        concat!("Merged an identical duplicate ", stringify!($table)),
+                        concat!("Kept one copy of the repeated ", stringify!($table)),
                     );
                     notice.location = origins.location(&format!("{path}/{row}"), root);
                     notices.push(notice);
@@ -87,8 +103,9 @@ pub(super) fn merge(
         tremolo,
         voice_leading
     );
+    let merged = notices.len() > found;
     let Some(appearance) = &mut document.appearance else {
-        return;
+        return merged;
     };
     macro_rules! rename {
         ($($table:ident),+) => {$(
@@ -105,4 +122,5 @@ pub(super) fn merge(
         )+};
     }
     rename!(display_staff, pedal, span, span_end);
+    merged
 }

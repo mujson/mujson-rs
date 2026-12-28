@@ -1,7 +1,7 @@
 use super::*;
 use crate::codes::*;
 use crate::message;
-use crate::scalar::{Auto, PitchKind, Rule::*, STAFF};
+use crate::scalar::{Auto, Rule::*, STAFF};
 use crate::DerivationRule as By;
 
 const ITEM: &str = INVALID_ITEM;
@@ -15,7 +15,7 @@ const DOTS: crate::scalar::Rule = Int(0, 8, ITEM);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Item {
-    /// A note, rest or unpitched note.
+    /// A note or rest.
     Note(Note),
     /// A chord: several heads sharing onset and duration.
     Chord(Chord),
@@ -87,13 +87,8 @@ impl Wire for Grace {
         let fields = decode::object(value, path)?;
         let refused = |message| Err(crate::Fault::new(GRACE, path, message));
         let note = fields.get("note").and_then(Value::as_str);
-        if let Some(note) =
-            note.filter(|note| crate::NoteKind::of(note) != crate::NoteKind::Pitched)
-        {
-            return refused(format!(
-                "A grace note cannot be {}. It needs a pitch, such as \"C4\".",
-                message::quote(note)
-            ));
+        if note.map(crate::NoteKind::of) == Some(crate::NoteKind::Rest) {
+            return refused("A grace note cannot be a rest.".into());
         }
         if fields
             .get("chord")
@@ -141,18 +136,19 @@ record!(
     /// The staff on which the head is written; omitted, the home staff of the voice (rule
     /// `note_staff`).
     staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::NoteStaff]);
-    /// The concert pitch, such as `C#4`, or `rest` or `snare_drum`.
-    note: String => Pitch(PitchKind::Note);
+    /// The concert pitch, such as `C#4`, or `rest`, or the name of an unpitched instrument of the part.
+    note: String => Note;
     #[serde(rename = "type")]
     r#type: WrittenValue;
     dots [default]: Option<u8> => DOTS, Default("0");
-    times [default]: Option<Vec<u32>> => Times(PASS);
-    of [default]: Option<[String; 2]> => Range(REPEAT);
+    times [default]: Option<Vec<u32>> => Times(PASS), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(REPEAT), Derived(&[By::PassSetOf]);
     /// Whether this is a cue note or cue rest, printed small and silent.
     cue [default]: Option<bool> => Default("false");
     /// The articulations, ornaments, technical signs and fermatas.
     marks [default]: Option<Vec<Mark>> => Empty;
     fingering [default]: Option<String> => Fingering;
+    string [default]: Option<u32> => Int(1, i64::from(u32::MAX), INVALID_STRING_NUMBER);
     #[serde(serialize_with = "crate::layout::optional_items")]
     graces [default]: Option<Vec<Grace>> => Empty;
     #[serde(serialize_with = "crate::layout::optional_items")]
@@ -164,8 +160,8 @@ record!(
     #[serde(rename = "type")]
     r#type: WrittenValue;
     dots [default]: Option<u8> => DOTS, Default("0");
-    times [default]: Option<Vec<u32>> => Times(PASS);
-    of [default]: Option<[String; 2]> => Range(REPEAT);
+    times [default]: Option<Vec<u32>> => Times(PASS), Derived(&[By::PassSetTimes]);
+    of [default]: Option<[String; 2]> => Range(REPEAT), Derived(&[By::PassSetOf]);
     /// The marks of the whole chord: articulations, breaths and fermatas.
     marks [default]: Option<Vec<Mark>> => Empty;
     #[serde(serialize_with = "crate::layout::optional_items")]
@@ -183,13 +179,14 @@ record!(
     /// The staff on which the head is written; omitted, the home staff of the voice (rule
     /// `note_staff`), or in a grace chord the staff of its host (rule `grace_staff`).
     staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::NoteStaff, By::GraceStaff]);
-    /// The concert pitch, such as `C#4`.
-    note: String => Pitch(PitchKind::Pitched);
+    /// The concert pitch, such as `C#4`, or the name of an unpitched instrument of the part.
+    note: String => Note;
     /// Whether this is a cue head, printed small and silent.
     cue [default]: Option<bool> => Default("false");
     /// The marks of this head: ornaments and technical signs.
     marks [default]: Option<Vec<Mark>> => Empty;
     fingering [default]: Option<String> => Fingering;
+    string [default]: Option<u32> => Int(1, i64::from(u32::MAX), INVALID_STRING_NUMBER);
 });
 record!(
     /// A grace note, which takes no musical time.
@@ -197,14 +194,15 @@ record!(
     id [default]: Option<String>;
     /// The staff on which the head is written; omitted, that of its host (rule `grace_staff`).
     staff [default]: Option<String> => SamePart(STAFF), Derived(&[By::GraceStaff]);
-    /// The concert pitch, such as `C#4`.
-    note: String => Pitch(PitchKind::Pitched);
+    /// The concert pitch, such as `C#4`, or the name of an unpitched instrument of the part.
+    note: String => Note;
     #[serde(rename = "type")]
     r#type: WrittenValue;
     dots [default]: Option<u8> => DOTS, Default("0");
     /// The articulations, ornaments, technical signs and fermatas.
     marks [default]: Option<Vec<Mark>> => Empty;
     fingering [default]: Option<String> => Fingering;
+    string [default]: Option<u32> => Int(1, i64::from(u32::MAX), INVALID_STRING_NUMBER);
     /// Whether the stem has a slash.
     slash [default]: Option<bool> => Default("false");
 });
@@ -253,8 +251,6 @@ pub enum Mark {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkDetail {
-    /// `{"string": ...}`
-    String(StringNumber),
     /// `{"fermata": ...}`
     Fermata(Fermata),
     /// `{"other_articulation": ...}`
@@ -285,7 +281,6 @@ impl Mark {
         match self {
             Self::Bare(kind) => *kind,
             Self::Detail(detail) => match detail.as_ref() {
-                MarkDetail::String(_) => MarkKind::String,
                 MarkDetail::Fermata(_) => MarkKind::Fermata,
                 MarkDetail::OtherArticulation(_) => MarkKind::OtherArticulation,
                 MarkDetail::OtherOrnament(_) => MarkKind::OtherOrnament,
@@ -392,7 +387,6 @@ impl Wire for Mark {
         };
         let params = &path.field(kind.as_str());
         match kind {
-            MarkKind::String => StringNumber::process(args, params, ctx)?,
             MarkKind::Fermata => Fermata::process(args, params, ctx)?,
             MarkKind::OtherArticulation => OtherArticulation::process(args, params, ctx)?,
             MarkKind::OtherOrnament => OtherOrnament::process(args, params, ctx)?,
@@ -429,12 +423,6 @@ impl Wire for Mark {
     }
 }
 
-record!(
-    /// The parameters of the mark `string`.
-    StringNumber, "$record" {
-    /// The string, counted from 1.
-    number: u32 => Int(1, i64::from(u32::MAX), INVALID_STRING_NUMBER);
-});
 record!(
     /// The parameters of the mark `fermata`.
     Fermata, "$record" {
