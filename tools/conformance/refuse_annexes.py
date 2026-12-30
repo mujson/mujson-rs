@@ -67,6 +67,16 @@ case("2.4", "clef-glyph", "The glyph of a clef belongs to its family.", styled(C
 case("2.4", "clef-without-a-default-glyph", "A C clef with an octave mark, other than one octave down, has no glyph.", styled(CLEFS, clef=[row("m1", staff="s", smufl="cClef")]), put(f"{M}/context/clef/0/octave", 1), at=f"{A}/clef/0/smufl")
 MARKED = score([bar(**treble(), v=[note("a=C5/2", marks=["accent", "trill", "scoop"]), "b=D5/2"])])
 case("2.4", "mark-glyph", "The glyph of a mark is one of its kind.", styled(MARKED, mark=[row("a", mark="trill", smufl="ornamentTrill")]), replace(f"{A}/mark/0/smufl", "ornamentTurn"))
+for mark, allowed, wrong in [
+    ("staccatissimo", "articStaccatissimo", "articStaccatissimoStroke"),
+    ("spiccato", "articStaccatissimoStroke", "articStaccatissimo"),
+    ("spiccato", "articStaccatissimoStroke", "articStaccatissimoWedge"),
+]:
+    sign = score([bar(**treble(), v=[note("a=C5/1", marks=[mark])])])
+    case("2.4", f"{mark}-{wrong.removeprefix('articStaccatissimo').lower() or 'plain'}",
+         f"The glyph of {mark} is one of its kind.",
+         styled(sign, mark=[row("a", mark=mark, placement="above", smufl=allowed+"Above")]),
+         replace(f"{A}/mark/0/smufl", wrong+"Above"))
 case("2.4", "mark-without-a-default-glyph", "A mark kind without a default glyph has no `smufl`.", styled(MARKED, mark=[row("a", mark="scoop", size="cue")]), put(f"{A}/mark/0/smufl", "brassScoop"))
 SIGN = score([bar(v="C4/1"), bar(v="D4/1")], target=[{"id": "se", "at": "m1", "text": "${segno}"}, {"id": "x", "at": "m2"}])
 case("2.4", "route-sign-glyph", "The glyph of a route sign is of the same kind.", styled(SIGN, route_sign=[row("se", smufl="segnoJapanese")]), replace(f"{A}/route_sign/0/smufl", "coda"))
@@ -290,6 +300,13 @@ case("3.2", "slur-backwards-without-a-repeat", "A slur backwards is played in so
 case("3.3", "line-that-is-never-reached", "Some reading reaches the start of a position line before its end.", score([bar(v="a=C4/1"), bar(v="b=D4/1"), bar(v="c=E4/1")], line=[{"from": "m1", "to": "m2"}], jump=[{"to": "end", "at": "m2@end"}]), replace(f"{S}/line/0", {"from": "m3", "to": "m3@end"}))
 case("3.3", "return-to-a-dynamic-that-is-never-played", "Some reading plays the dynamic to return to.", score([bar(v="C4/1", directions={"dynamic": [{"id": "d", "value": "p"}, {"return_to": "d", "at": "2", "text": "come prima"}]})]), put(f"{M}/directions/dynamic/0/times", [2]), at=f"{M}/directions/dynamic/1")
 case("3.4", "word-that-a-choice-splits", "A choice does not split a word.", score([bar(v="a=C4/2 b=D4/2", **SIGNS)], omissions=[{"heads": ["a", "b"], "signs": ["vi"]}], lyrics={"p": [words(["a:Glo", "b:ria"])]}), drop(f"{O}/0/heads/1"), at="/lyrics/p/0/words/0")
+case("3.4", "word-on-two-independent-ossias", "Choosing only one of two ossias must not leave half a word on it.",
+     score([bar({"y":"_2 b=F4/2"}, v="C4/2 D4/2", x="a=E4/2")],
+           parts=part(voices=(("v","s"), ("x","o"), ("y","other")), ossia=[
+               {"id": name, "kind": "choice", "staves": [{"id": staff, "host": "s"}]}
+               for name, staff in (("left","o"), ("right","other"))]),
+           lyrics={"p": [words("a:la", "b:la")]}),
+     replace("/lyrics/p/0/words", words(["a:la", "b:la"])["words"]), at="/lyrics/p/0/words/0/0")
 case("3.4", "extender-that-a-choice-breaks", "No later note of an extender sounds when a choice silences an earlier one.", score([bar(v="a=C4/4 b=D4/4 c=E4/2", **SIGNS)], omissions=[{"heads": ["b", "c"], "signs": ["vi"]}], lyrics={"p": [words("a:Ah_")]}), drop(f"{O}/0/heads/1"), at="/lyrics/p/0/words/0/0")
 case("3.5", "sides-of-different-lengths", "The two sides of an ossia choice cover the same time.", score([bar(v="C4/2 D4/2", x="E4/2 F4/4 G4/4")], parts=ossia("choice")), replace(f"{M}/voices/x", items("E4/2 _1 G4/4")), at="/music/parts/0/ossia/0")
 choices.without("2.4", "An optional cut does not write `replica: \"con\"`.", "An optional cut goes forward, and `con` on a jump that is no return is already a breach of core, Section 11.3.")

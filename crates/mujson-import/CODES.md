@@ -23,6 +23,14 @@ with origin `imported_mujson`.
 - The condition says when the code appears. The message gives details and
   may change. Programs match on the code.
 
+## MuseScore 4 input
+
+The MuseScore reader also uses the shared accidental and route diagnostics.
+`INVALID_STRING_NUMBER` identifies an invalid or conflicting string number,
+a missing string in the tuning, or a fret inconsistent with the sounding pitch.
+Locations in a compressed score name the main `.mscx` member and its line and column. The hidden-note
+codes below and the core checks also apply.
+
 ## Refusals: invalid source
 
 | Code | Severity | Condition |
@@ -36,11 +44,12 @@ with origin `imported_mujson`.
 | `HIDDEN_NOTE_REMOVED` | info | Left out a playback copy or a hidden note selected with `drop`. |
 | `HIDDEN_NOTE_SHOWN` | info | The option to show hidden notes made a hidden note without a printed match visible. |
 | `HIDDEN_NOTE_MARK_MOVED` | info | Moved a sign from a hidden note to a printed note. |
-| `HIDDEN_NOTE_MARK_DROPPED` | info | An omitted note lost a sign or lyric, or the importer removed the other end of a tie, slur, glissando or slide whose first or last sign was left out. |
+| `HIDDEN_NOTE_MARK_DROPPED` | info | A hidden note in either input lost a printed sign or lyric, or the importer removed the other end of a tie, slur, glissando or slide whose first or last sign was left out. |
 | `IMPORT_IO` | error (program) | The source file could not be read or the output could not be written. |
 | `INCONSISTENT_PART_MEASURES` | error | Parts have different numbers of measures, give different numbers to the same measure or disagree on the length of a measure longer than its meter. |
 | `INCONSISTENT_PART_REPEATS` | error | Parts give different counts for the same repeat. |
 | `INVALID_MEASURE_NUMBER` | error | Measure numbering restart is out of range. |
+| `INVALID_MUSESCORE` | error | The main MuseScore score, part order, time or pitch is inconsistent. |
 | `INVALID_MUSICXML_ACCIDENTAL` | error | An accidental has a cautionary, parentheses, bracket or editorial value other than yes or no. |
 | `INVALID_MUSICXML_APPEARANCE` | error | An accidental has an invalid size, a font size is neither a positive point size nor a named size, or a dynamic has both brackets and parentheses. |
 | `INVALID_MUSICXML_ATTRIBUTES` | error | The octave change of a clef or a chromatic, diatonic or octave value of a transposition is malformed or out of range. |
@@ -90,7 +99,6 @@ with origin `imported_mujson`.
 | `MISSING_MUSICXML_ROUTE_RULE` | error | A printed segno or coda lacks its playback attribute, or printed jump words have no playback instruction in the same direction. |
 | `MISSING_MUSICXML_ROUTE_SIGN` | error | A playback instruction for a jump or stop has no printed label. |
 | `NOTATION_ACCIDENTAL_CONTEXT_UNAVAILABLE` | error | The key or the preceding notes do not establish whether an accidental is needed. |
-| `NOTATION_ACCIDENTAL_HIDE_REQUIRED` | error | A required accidental is hidden. |
 | `ROUTE_TARGET_MISSING` | error | A jump has no matching target or more than one with the same name in the playback instructions. The importer looks for a segno before the jump and a coda after it. |
 | `UNKNOWN_MUSICXML_PRIVATE_USE_FONT` | error | Text contains a private-use character whose font is unknown or is not a SMuFL font. |
 | `UNREPRESENTABLE_DURATION` | error | The duration of a note and its written value with its tuplets do not agree. |
@@ -105,6 +113,11 @@ with origin `imported_mujson`.
 | `UNSUPPORTED_ENDING_WITHOUT_REPEAT` | error | No repeat sign ends with this ending; its bracket may stop before the measure where the repeat goes back. |
 | `UNSUPPORTED_HIDDEN_REST_MARK` | error | A fermata on a note or rest left out needs a printed note on its staff at that time with no conflicting fermata. |
 | `UNSUPPORTED_MID_MEASURE_ATTRIBUTES` | error | A `<divisions>` element occurs away from the start of a measure. |
+| `UNSUPPORTED_MUSESCORE_CONTENT` | error | A written duration, context change, tie or other feature needs a choice about the music. |
+| `UNSUPPORTED_MUSESCORE_ELEMENT` | error | An unfamiliar feature occurs at this place in a MuseScore file. |
+| `UNSUPPORTED_MUSESCORE_STAFF` | error | A staff has no usable tuning, changes tuning or capo, hides sounding music, or uses an unsupported clef. |
+| `UNSUPPORTED_MUSESCORE_TAB` | error | A tablature repeats only some of the notes of the staff next to it, or two tablatures repeat the same music in one part. Check where the two rows diverge so the common notes do not sound twice. |
+| `UNSUPPORTED_MUSESCORE_VERSION` | error | Open the older file and save it again with MuseScore 4. |
 | `UNSUPPORTED_MUSICXML_ACCORDION_REGISTRATION` | error | The file specifies an accordion registration. |
 | `UNSUPPORTED_MUSICXML_ARTICULATION` | error | An articulation has no corresponding mark in MuJSON. |
 | `UNSUPPORTED_MUSICXML_ATTRIBUTE` | error | An element has an attribute the importer does not support there. The message names the attribute. |
@@ -113,7 +126,7 @@ with origin `imported_mujson`.
 | `UNSUPPORTED_MUSICXML_DIRECTION` | error | A direction type the importer does not support (the message names it). |
 | `UNSUPPORTED_MUSICXML_ELEMENT` | error | An element occurs where the importer cannot read it in the score or archive description. This includes a bracket or brace between staves in a part. |
 | `UNSUPPORTED_MUSICXML_FERMATA` | error | A fermata shape is unknown, or a note or barline has conflicting fermata shapes or markings on the same side. |
-| `UNSUPPORTED_MUSICXML_FINGERING` | error | A `<fingering>` with nested elements or attributes that MuJSON has no field for. |
+| `UNSUPPORTED_MUSICXML_FINGERING` | error | A `<fingering>` with nested elements or attributes that MuJSON has no field for. Placement coordinates are ignored. |
 | `UNSUPPORTED_MUSICXML_FORMAT` | error | The root element is neither `score-partwise` nor `score-timewise`. |
 | `UNSUPPORTED_MUSICXML_GRACE_ATTACHMENT` | error | A group of grace notes has no unambiguous main note. |
 | `UNSUPPORTED_MUSICXML_GRACE_CONTEXT` | error | An octave line separates grace notes from their main note. |
@@ -134,7 +147,7 @@ with origin `imported_mujson`.
 | `UNSUPPORTED_MUSICXML_ORNAMENT` | error | An ornament has no corresponding sign in MuJSON. |
 | `UNSUPPORTED_MUSICXML_PEDAL` | error | A printed pedal glyph has no unique matching pedal instruction at that time, or a pedal has neither a sign nor a bracket. |
 | `UNSUPPORTED_MUSICXML_PITCH` | error | An alteration cannot be read as a whole number of semitones in range or has no spelling from double flat to double sharp. |
-| `UNSUPPORTED_MUSICXML_PRINT_OBJECT` | error | The file hides a sign that cannot be hidden, a clef outside the start of an ossia, or staff lines outside an empty ossia measure. |
+| `UNSUPPORTED_MUSICXML_PRINT_OBJECT` | error | The file hides a sign that cannot be hidden, a clef outside the start of an ossia, or a staff in a measure where it has notes. |
 | `UNSUPPORTED_MUSICXML_SMUFL_GLYPH` | error | A music symbol has a name or private-use character MuJSON cannot read. |
 | `UNSUPPORTED_MUSICXML_STAFF_LINES` | error | A staff with a clef for pitches and neither five lines nor one, a staff whose number of lines changes, or a number that is not positive. |
 | `UNSUPPORTED_MUSICXML_TAB` | error | A tablature without a tuning, or whose tuning, capo or transposition changes; a staff with the clef of a tablature and another one; a transposing one without any fret; a note of a tablature without a string, with two frets, or whose pitch is not that of its fret; notes that are not quite those of the staff beside the tablature. |
@@ -176,6 +189,13 @@ with origin `imported_mujson`.
 | `HIDDEN_REST_MARK_MOVED` | info | A fermata was moved to a printed note at the same time, or a breath mark was kept where an omitted note or rest began. |
 | `IGNORED_EMPTY_CREDIT_WORDS` | info | Left out blank page-credit words. |
 | `IGNORED_HIDDEN_ACCIDENTAL` | info | Left out an accidental that was hidden and unnecessary. |
+| `IGNORED_HIDDEN_NOTATION` | info | Hidden signs on notes, such as staccato dots or fermatas, were left out. One notice counts the signs of one kind in a part. |
+| `IGNORED_HIDDEN_STAFF` | info | A staff is hidden where it has no notes. The importer kept the staff and its rests. One notice counts the places for a staff. |
+| `IGNORED_MUSESCORE_LAYOUT` | info | Page layout and automatic positions were left out. |
+| `MUSESCORE_PRINT_LOSS` | info | A local print setting or an instrument detail cannot be represented, a separate frame has no musical address, a sign has no printable equivalent, or only part of its inscription fits. The notice identifies what was omitted or retained. |
+| `MUSESCORE_OSSIA_READ` | info | A separate staff became one or more ossias. The notice identifies both staves and the measures of each passage. |
+| `MUSESCORE_WORDS_CANDIDATE` | info | The printed timing or pedal instruction remains text. Review it before playback. |
+| `IGNORED_MUSESCORE_PLAYBACK` | info | Mixer settings and performance controls were left out. |
 | `IGNORED_MUSICXML_LAYOUT` | info | The file contains credits, headings, layout or style settings that the importer uses in part or leaves out. The message lists them. |
 | `IGNORED_MUSICXML_SEMANTICS` | info | The file contains settings the importer omits, including playback instructions, instrument details, key modes or verse labels. The message lists the omitted settings. |
 | `IGNORED_MUSICXML_SOUND_TEMPO` | info | Left out the playback tempo at … |
@@ -258,7 +278,8 @@ with origin `imported_mujson`.
 | `PAGE_TEXT_FROM_METADATA` | info | The file has no printed title or names of its own. The importer used its metadata for the page text. |
 | `SECTION_SPLIT_UNBALANCED` | warning | No adjacent measure in playing order completes a short measure, or the pickup and short final measure together do not equal one measure in either meter. Only the first such case is reported. |
 | `SECTION_SPLIT_WITHOUT_BOUNDARY` | info | Two short measures form a full measure in playing order and neither end of the reported measure has a section boundary. Only the first such case is reported. |
-| `SOURCE_REPAIRED` | info | The importer repaired an unambiguous defect of the source; the message says what was changed (README, Conversion rules), for example the side given to a slur that states none beside another with the same ends. Where a repair would not be unambiguous, the source is refused. |
+| `RESTORED_REQUIRED_ACCIDENTAL` | info | The source hides an accidental needed to read the pitch. The score prints it. |
+| `SOURCE_REPAIRED` | info | The importer repaired an unambiguous defect of the source; the message says what was changed (README, Conversion rules), for example the side given to a slur that states none beside another with the same ends. Where a repair would not be unambiguous, the source is refused. For a MuseScore drum key without a table entry, the first notice on each staff gives its measure, staff and the unnamed instrument used instead (README, MuseScore 4 input). |
 | `STAFF_DYNAMIC_SCOPE_PROVEN` | info | Simultaneous dynamics differ between staves and were applied to their respective staves. |
 | `STROPHIC_REPEAT_DERIVED` | info | The source has no repeat signs, but its verses make the score repeat (rule `strophic_repeat`). |
 | `UNPRINTED_LYRIC_DROPPED` | info | Left out an unprinted lyric. |

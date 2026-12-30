@@ -1,7 +1,7 @@
-//! Import MusicXML into checked MuJSON scores.
+//! Import MusicXML and MuseScore 4 files into checked MuJSON scores.
 //!
-//! This crate converts a MusicXML score (uncompressed `.musicxml`/`.xml` or a
-//! compressed `.mxl` archive) into a MuJSON score checked by `mujson-core`. It
+//! This crate converts a MusicXML or MuseScore 4 score into a MuJSON score
+//! checked by `mujson-core`. [`import_bytes`] identifies the input by content. It
 //! keeps the source's written content and the presentation values the source
 //! chose to write, and reports what it had to interpret. The option
 //! [`ImportOptions::drop_derived`] leaves out the values that the MuJSON rules
@@ -12,10 +12,12 @@
 //! - Input: MusicXML 1.0 to 4.0, `score-partwise` or `score-timewise`, UTF-8,
 //!   without XML namespaces and without a DTD internal subset; MXL archives
 //!   with stored or deflated members.
+//! - MuseScore 4: a standalone `.mscx` or the main score inside an `.mscz`
+//!   archive. Reads pitched staves, percussion and tablature, notation and
+//!   words, repeats and jumps, ossias and explicit appearance.
 //! - Output: a checked [`mujson_core::Score`]; write it with
 //!   [`mujson_core::write`].
-//! - The importer never guesses. A source that is not valid MusicXML is refused;
-//!   valid MusicXML that uses a feature MuJSON or this importer does not support
+//! - The reader refuses invalid input. A score that uses a feature MuJSON or this importer does not support
 //!   is refused with a code starting with `UNSUPPORTED_`. Where the source is
 //!   valid but needs an interpretation (a missing voice, a defaulted staff), the
 //!   importer takes the documented default and reports it as a notice.
@@ -80,13 +82,18 @@
 #![warn(missing_docs)]
 use crate::codes::*;
 use mujson_core::codes::*;
-mod admission;
+
 pub mod codes;
+mod common;
 mod container;
 mod declaration;
-mod notices;
+
+mod musescore;
+
 mod options;
-mod score;
+
+mod musicxml;
+
 mod xml;
 
 use mujson_core::{Diagnostic, Notice, Refusal, Score};
@@ -191,101 +198,126 @@ pub fn import_musicxml_bytes_with_options(
     bytes: &[u8],
     options: ImportOptions,
 ) -> Result<Imported, ImportError> {
-    if bytes.starts_with(b"PK") {
-        let (name, data) = container::rootfile(bytes).map_err(|mut error| {
-            for diagnostic in &mut error.diagnostics {
-                diagnostic.origin = mujson_core::DiagnosticOrigin::Mxl { member: None };
-            }
-            error
-        })?;
-        let locate = |diagnostic: &mut Diagnostic| {
-            if diagnostic.origin == mujson_core::DiagnosticOrigin::MusicXml {
-                diagnostic.origin = mujson_core::DiagnosticOrigin::Mxl {
-                    member: Some(name.clone()),
-                };
-            }
-        };
-        return import_text(&data, options)
-            .map(|mut imported| {
-                imported.source_notices.iter_mut().for_each(locate);
-                imported
-            })
-            .map_err(|mut error| {
-                error.diagnostics.iter_mut().for_each(locate);
-                error
-            });
-    }
-    if bytes.len() > MAX_XML_BYTES {
-        return Err(xml::failure(
-            XML_RESOURCE_LIMIT,
-            None,
-            "This MusicXML file is too large to import",
-        ));
-    }
-    import_text(bytes, options)
+    input(bytes, options, Input::MusicXml)
 }
 
-fn import_text(bytes: &[u8], options: ImportOptions) -> Result<Imported, ImportError> {
-    let source = std::str::from_utf8(bytes)
-        .map_err(|error| xml::failure(INVALID_UTF8, None, error.to_string()))?;
-    let (parsed, declared_version) = xml::parse(source)?;
-    let root = parsed.root_element();
-    admission::check(root).map_err(|mut error| {
-        notices::refused_source(root, &mut error, Vec::new());
-        error
-    })?;
-    // A sign may move to a voice that comes first in the file. Reparse the
-    // edited text so the voice reader sees the sign once, on the printed note.
-    // The edits preserve line breaks so findings still point to the source lines.
-    let (revised, hidden_notices) = score::hidden_notes::prepare(root, options.hidden_notes)?;
-    let revised = revised.as_deref().map(xml::parse).transpose()?;
-    let root = revised.as_ref().map_or(root, |(doc, _)| doc.root_element());
-    let score::BuiltScore {
-        document,
-        notices: mut source_notices,
-        mut origins,
-        accidentals,
-        names,
-        direction_y,
-        ornament_sources,
-        source_overlaps,
-        multi_rest_claims,
-    } = score::build(root, options).map_err(|mut error| {
-        notices::refused_source(root, &mut error, hidden_notices.clone());
-        error
-    })?;
-    source_notices.extend(hidden_notices);
-    if declared_version.is_some_and(|version| root.attribute("version") != Some(version)) {
-        let mut notice = xml::notice(
-            root,
-            MUSICXML_VERSION_MISMATCH,
-            "The MusicXML version on the DOCTYPE line differs from the one on the score. Kept the \
-             version on the score",
-        );
-        notice.severity = mujson_core::Severity::Warning;
-        notice.location = None;
-        source_notices.push(notice);
-    }
-    let read = origins
-        .check(document, root)
-        .and_then(|read| accidentals.apply(read, &names, &mut source_notices, &mut origins, root))
-        .and_then(|read| {
-            score::apply_appearance_order(read, &direction_y, &ornament_sources, &mut origins, root)
-        });
-    let score = match read {
-        Ok(read) => read.score,
-        Err(mut error) => {
-            notices::refused_source(root, &mut error, source_notices);
-            return Err(error);
+/// Import an uncompressed MuseScore 4 score or a compressed score.
+///
+/// # Errors
+/// Returns the source or score findings on refusal.
+pub fn import_musescore_bytes(bytes: &[u8]) -> Result<Imported, ImportError> {
+    import_musescore_bytes_with_options(bytes, ImportOptions::default())
+}
+
+/// Import a MuseScore 4 score using the specified options.
+///
+/// # Errors
+/// Returns the source or score findings on refusal.
+pub fn import_musescore_bytes_with_options(
+    bytes: &[u8],
+    options: ImportOptions,
+) -> Result<Imported, ImportError> {
+    input(bytes, options, Input::MuseScore)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    MusicXml,
+    MuseScore,
+    Detect,
+}
+
+/// Read MusicXML or MuseScore, including compressed scores, by content.
+///
+/// # Errors
+/// Returns the source or score findings on refusal.
+pub fn import_bytes(bytes: &[u8]) -> Result<Imported, ImportError> {
+    import_bytes_with_options(bytes, ImportOptions::default())
+}
+
+/// Read MusicXML or MuseScore by content with import choices.
+///
+/// # Errors
+/// Returns the source or score findings on refusal.
+pub fn import_bytes_with_options(
+    bytes: &[u8],
+    options: ImportOptions,
+) -> Result<Imported, ImportError> {
+    input(bytes, options, Input::Detect)
+}
+
+/// An archive starts without a member. Parsing the root can identify the
+/// format more precisely than the archive or the requested entry point.
+fn input(bytes: &[u8], options: ImportOptions, kind: Input) -> Result<Imported, ImportError> {
+    use mujson_core::DiagnosticOrigin;
+    let archive = bytes.starts_with(b"PK");
+    let mut muse = kind == Input::MuseScore;
+    let mut member = None;
+    let mut read = || {
+        let file = if archive {
+            let file = container::unpack(bytes, kind != Input::MusicXml)?;
+            muse |= file.muse;
+            member = Some(file.name.clone());
+            Some(file)
+        } else {
+            if bytes.len() > MAX_XML_BYTES {
+                return Err(xml::failure(
+                    XML_RESOURCE_LIMIT,
+                    None,
+                    "This score file is too large to import",
+                ));
+            }
+            None
+        };
+        let data = file.as_ref().map_or(bytes, |f| f.data.as_slice());
+        let source = std::str::from_utf8(data)
+            .map_err(|error| xml::failure(INVALID_UTF8, None, error.to_string()))?;
+        let (parsed, declared_version) = xml::parse(source)?;
+        let root = parsed.root_element();
+        muse |= kind != Input::MusicXml && root.has_tag_name("museScore");
+        if muse {
+            musescore::read(
+                root,
+                options,
+                file.as_ref().and_then(|f| f.style.as_deref()),
+            )
+        } else {
+            musicxml::read(root, declared_version, options)
         }
     };
-    notices::printed_reviews(root, &score, &source_overlaps, &mut source_notices);
-    notices::routed_ties(&score, &origins, &mut source_notices);
-    notices::short_measures(&score, &mut source_notices);
-    notices::strophic_repeat(&score, &origins, root, &mut source_notices);
-    notices::multi_rests::report(&score, &multi_rest_claims, &mut source_notices);
+    let mut result = read();
+    let messages = match &mut result {
+        Ok(imported) => &mut imported.source_notices,
+        Err(error) => &mut error.diagnostics,
+    };
+    // A diagnostic located in an auxiliary style file already has its
+    // own member. Unmapped core findings keep the imported score as origin.
+    for diagnostic in messages {
+        if diagnostic.origin == DiagnosticOrigin::Mujson {
+            diagnostic.origin = if muse {
+                DiagnosticOrigin::MuseScore {
+                    member: member.clone(),
+                }
+            } else if archive {
+                DiagnosticOrigin::Mxl {
+                    member: member.clone(),
+                }
+            } else {
+                DiagnosticOrigin::MusicXml
+            };
+        }
+    }
+    result
+}
+
+fn finish(
+    score: Score,
+    options: ImportOptions,
+    names: &common::names::SourceNames<'_>,
+    source_notices: Vec<Diagnostic>,
+) -> Result<Imported, ImportError> {
     let (score, dropped_values) = if options.drop_derived {
-        score::drop_derived(&score, &names)
+        common::names::drop_derived(&score, names)
     } else {
         (score, 0)
     };

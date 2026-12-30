@@ -7,6 +7,7 @@ mod pins;
 mod text;
 pub(crate) use text::normalize as normalize_text;
 mod targets;
+pub use glyphs::{mark_from_glyph, PrintedMark};
 pub(crate) use glyphs::{notehead_glyph, MarkSides};
 pub(crate) use targets::clef_at;
 

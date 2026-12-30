@@ -20,14 +20,8 @@ const ALTERNATES: &[(&str, &[&str])] = &[
     ("accidentalDoubleSharp", &["accidentalSharpSharp"]),
     ("articAccentAbove", &["articAccentAboveRossini"]),
     ("articAccentBelow", &["articAccentBelowRossini"]),
-    (
-        "articStaccatissimoWedgeAbove",
-        &["articStaccatissimoStrokeAbove"],
-    ),
-    (
-        "articStaccatissimoWedgeBelow",
-        &["articStaccatissimoStrokeBelow"],
-    ),
+    ("articStaccatissimoWedgeAbove", &["articStaccatissimoAbove"]),
+    ("articStaccatissimoWedgeBelow", &["articStaccatissimoBelow"]),
     (
         "breathMarkComma",
         &["breathMarkTick", "breathMarkUpbow", "breathMarkSalzedo"],
@@ -401,7 +395,7 @@ fn mark_glyph(
         crate::schema::MarkKind::Tenuto => articulated("Tenuto"),
         crate::schema::MarkKind::Staccatissimo => articulated("StaccatissimoWedge"),
         crate::schema::MarkKind::DetachedLegato => articulated("TenutoStaccato"),
-        crate::schema::MarkKind::Spiccato => articulated("Staccatissimo"),
+        crate::schema::MarkKind::Spiccato => articulated("StaccatissimoStroke"),
         crate::schema::MarkKind::Stress => articulated("Stress"),
         crate::schema::MarkKind::Unstress => articulated("Unstress"),
         crate::schema::MarkKind::SoftAccent => articulated("SoftAccent"),
@@ -471,4 +465,91 @@ fn route_glyph(text: &str) -> Option<&'static str> {
     });
     let glyph = signs.next()?;
     signs.next().is_none().then_some(glyph)
+}
+
+/// The notation represented by a named glyph, without automatic layout.
+#[derive(Clone, Debug)]
+pub struct PrintedMark {
+    /// The ordinary, undelayed reading of this sign.
+    pub mark: Mark,
+    /// The side encoded by the glyph, if it has separate forms.
+    pub side: Option<schema::Placement>,
+    /// The explicit glyph choice needed to keep a non-default form.
+    pub smufl: Option<&'static str>,
+}
+
+/// Reverse the notation glyph rules used to check mark appearance rows.
+pub fn mark_from_glyph(name: &str) -> Option<PrintedMark> {
+    use std::{collections::BTreeMap, sync::OnceLock};
+    static SIGNS: OnceLock<BTreeMap<String, PrintedMark>> = OnceLock::new();
+    let table = SIGNS.get_or_init(|| {
+        let mut signs = BTreeMap::new();
+        let mut register = |mark: Mark| {
+            use schema::Placement::{Above, Below};
+            for side in [Above, Below] {
+                let Some(base) = mark_glyph(mark.kind(), side, &mark) else {
+                    continue;
+                };
+                for (raw, variant) in std::iter::once((base.as_str(), None)).chain(
+                    ALTERNATES
+                        .iter()
+                        .filter(|(k, _)| *k == base)
+                        .flat_map(|(_, names)| names.iter().map(|&s| (s, Some(s)))),
+                ) {
+                    let position = if base.ends_with("Above") {
+                        Some(Above)
+                    } else if base.ends_with("Below") {
+                        Some(Below)
+                    } else {
+                        None
+                    };
+                    signs.entry(raw.to_owned()).or_insert_with(|| PrintedMark {
+                        mark: mark.clone(),
+                        side: position,
+                        smufl: variant,
+                    });
+                }
+            }
+        };
+        for word in schema::MarkKind::WORDS {
+            let kind = word.parse().expect("a schema mark");
+            if !matches!(
+                kind,
+                schema::MarkKind::DelayedTurn | schema::MarkKind::DelayedInvertedTurn
+            ) {
+                register(Mark::Bare(kind));
+            }
+        }
+        for word in schema::FermataShape::WORDS {
+            let shape = word.parse().expect("a schema fermata shape");
+            register(Mark::Detail(Box::new(MarkDetail::Fermata(
+                schema::Fermata { shape: Some(shape) },
+            ))));
+        }
+        signs
+    });
+    table.get(name).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_from_glyph;
+    use crate::schema::{MarkKind, Placement};
+
+    #[test]
+    fn wedge_and_plain_are_staccatissimo_but_the_stroke_is_spiccato() {
+        for (suffix, side) in [("Above", Placement::Above), ("Below", Placement::Below)] {
+            for (variant, expected) in [
+                ("Wedge", MarkKind::Staccatissimo),
+                ("", MarkKind::Staccatissimo),
+                ("Stroke", MarkKind::Spiccato),
+            ] {
+                let name = format!("articStaccatissimo{variant}{suffix}");
+                let printed = mark_from_glyph(&name).unwrap();
+                assert_eq!(printed.mark.kind(), expected);
+                assert_eq!(printed.side, Some(side));
+                assert_eq!(printed.smufl, variant.is_empty().then_some(name.as_str()));
+            }
+        }
+    }
 }

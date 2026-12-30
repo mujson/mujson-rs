@@ -33,7 +33,7 @@ of format version 0, a draft, and of the 65 rules of `standard/1`.
 
 No file, network or device I/O; no threads; no mutable global state. It does
 not import other formats (see [`mujson-import`](../mujson-import) for
-MusicXML), engrave or lay out pages, play or interpret music, or read the
+MusicXML and MuseScore 4), engrave or lay out pages, play or interpret music, or read the
 separate performance and accompaniment files that refer to a score. A `Score`
 cannot be edited: change the `Document` and check it again.
 
@@ -44,7 +44,7 @@ The crate needs Rust 1.85 or later and depends only on `serde` and
 
 ```toml
 [dependencies]
-mujson-core = "0.3"
+mujson-core = "0.4"
 ```
 
 ## Library usage
@@ -164,26 +164,21 @@ value belongs to a component of the record (tagged by `kind`: `mark`,
 `strophic_repeat`, `voice`). The value has the JSON shape the field would have
 in the file.
 
-## Changes from 0.2 to 0.3
+## Changes from 0.3 to 0.4
 
-`DerivationRule`, `DerivationSubpart`, `Dropped`, `Read`, `DiagnosticOrigin` and
-`DiagnosticCategory` are `#[non_exhaustive]`. Allow for other variants in a
-`match` and use `..` when unpacking a result.
+No public items were removed. Diagnostics can now come from
+`DiagnosticOrigin::MuseScore { member }`. In `interop`, `mark_from_glyph` reads
+a SMuFL name and returns an `Option<PrintedMark>`. Use `notehead_filled` and
+`notehead_glyph` to look up a notehead.
 
-The draft of the format has changed, so files written for 0.2 may be refused or, where
-they leave a value to the rules, look different. Import them again from their sources.
-This holds above all for files made with `--drop-derived`: they lack the values that the
-rules of that time gave.
+In `schema`, use `new` to supply just the required fields of `Note`, `Chord`,
+`GraceNote`, `GraceChord`, `Head`, `Slur`, `Arpeggio`, `OctaveLine`, `SpanStyle`,
+`MarkStyle`, `AccidentalStyle`, `FingeringStyle` and `OrnamentAccidentalStyle`.
 
-- The records of `schema` follow the format: a part has `instruments`, a staff `lines` and
-  `tablature`, a head `string`, a measure `context.time`; beat groups, the labels of
-  measures and the texts of octave lines, hammer-ons and pull-offs are in `appearance`;
-  `metadata.opus` is gone.
-- An unpitched note names an instrument of its part; `snare_drum` is no word of the format
-  any more.
-- `Dropped::kept` is gone: every written value that equals its derived value is left out.
-- `cross_staff_membership` is no rule any more; `fret`, `measure_label`, `measure_meter`,
-  `notehead_shape` and `string_print` are new.
+An ossia can now replace part of a word. Check explicit SMuFL names in 0.3
+files. For either side, `articStaccatissimoStroke` now goes with `spiccato`
+and `articStaccatissimo` with `staccatissimo`. The latter still defaults to
+`articStaccatissimoWedge`.
 
 ## Resource limits
 

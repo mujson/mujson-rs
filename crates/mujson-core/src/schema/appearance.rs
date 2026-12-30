@@ -928,3 +928,90 @@ record!(
     /// The text, 1 to 64 characters.
     text: String => Print(false, Auto::Forbid, INVALID_TIME_FORM);
 });
+
+impl SpanStyle {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(of: String) -> Self {
+        Self {
+            of,
+            text: None,
+            spread: None,
+            enclosure: None,
+            language: None,
+            unbroken: None,
+            placement: None,
+            color: None,
+            size: None,
+            font: None,
+            line_type: None,
+            dash_length: None,
+            space_length: None,
+            segments: None,
+        }
+    }
+}
+
+impl MarkStyle {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(of: String, mark: MarkKind) -> Self {
+        Self {
+            of,
+            mark,
+            order: None,
+            bracketed: None,
+            smufl: None,
+            with_natural: None,
+            placement: None,
+            color: None,
+            size: None,
+        }
+    }
+}
+
+impl AccidentalStyle {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(of: String) -> Self {
+        Self {
+            of,
+            courtesy: None,
+            bracketed: None,
+            position: None,
+            with_natural: None,
+            smufl: None,
+            color: None,
+            size: None,
+        }
+    }
+}
+
+impl FingeringStyle {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(of: String, entry: u32) -> Self {
+        Self {
+            of,
+            entry,
+            bracketed: None,
+            enclosure: None,
+            placement: None,
+            color: None,
+            size: None,
+            font: None,
+        }
+    }
+}
+
+impl OrnamentAccidentalStyle {
+    /// A stated accidental on one side of an ornament.
+    pub fn new(of: String, mark: MarkKind, auxiliary: AuxiliarySide) -> Self {
+        Self {
+            of,
+            mark,
+            auxiliary,
+            bracketed: None,
+            smufl: None,
+            placement: None,
+            color: None,
+            size: None,
+        }
+    }
+}

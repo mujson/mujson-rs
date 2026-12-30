@@ -3228,6 +3228,38 @@ fn a_choice_does_not_split_a_word_but_a_repeat_may() {
 }
 
 #[test]
+fn the_printed_fragment_of_a_repeat_loses_the_same_replaced_syllable() {
+    let mut doc = two_measures_of_quarters();
+    let part = &mut doc["music"]["parts"][0];
+    part["voices"] = json!([{"id":"voice","staff":"staff"},{"id":"alt","staff":"tiny"}]);
+    part["ossia"] = json!([{"id":"other","kind":"choice","staves":[{"id":"tiny","host":"staff"}]}]);
+    doc["music"]["measures"][1]["voices"]["alt"] = json!([{"note":"F4","type":"4"}]);
+    doc["music"]["routes"] = json!({"repeat":[{"measures":["m2","m2"]}]});
+    doc["lyrics"]["part"] = json!([{"times":[1,2],"words":[[
+        {"note_id":"a3","text":"a"},{"note_id":"b0","text":"mi"},{"note_id":"b1","text":"go"}]]}]);
+    // Pass two sings b0, b1 on the page. With the ossia only b1 remains.
+    decode(&doc).unwrap();
+}
+
+#[test]
+fn the_ossia_replaces_the_middle_but_does_not_excuse_a_missing_end() {
+    let mut doc = basic();
+    doc["music"]["parts"][0] = json!({"id":"part","staves":[{"id":"staff"}],
+        "voices":[{"id":"voice","staff":"staff"},{"id":"alt","staff":"ossia-staff"}],
+        "ossia":[{"id":"opt","kind":"choice","staves":[{"id":"ossia-staff","host":"staff"}]}]});
+    doc["music"]["measures"][0]["voices"] = json!({
+        "voice":[{"id":"a","note":"C4","type":"4"},{"id":"b","note":"D4","type":"4"},{"id":"c","note":"E4","type":"2"}],
+        "alt":[{"space":"1"},{"id":"x","note":"F4","type":"4"}]
+    });
+    doc["lyrics"] = json!({"part":[{"words":[[{"note_id":"a","text":"a"},{"note_id":"b","text":"mi"},{"note_id":"c","text":"go"}]]}]});
+    decode(&doc).unwrap();
+    doc["music"]["measures"][0]["directions"]["text"] =
+        json!([{"id":"t","staff":"staff","text":"optional"}]);
+    doc["music"]["omissions"] = json!([{"heads":["c"],"signs":["t"]}]);
+    invalid(&doc, "INCOMPLETE_CHOICE_WORD", "/lyrics/part/0/words/0/0");
+}
+
+#[test]
 fn two_ossia_choices_are_checked_together() {
     let mut document = basic();
     document["music"]["parts"][0] = json!({"id":"part",

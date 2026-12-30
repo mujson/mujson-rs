@@ -1759,3 +1759,57 @@ fn only_trailing_dropped_notes_can_be_cut_at_the_barline() {
         mujson_import::import_musicxml_bytes_with_options(source.as_bytes(), options).unwrap_err();
     assert_eq!(error.code(), "HIDDEN_MEASURE_OVERFLOW");
 }
+
+#[test]
+fn written_strings_match_unisons_before_source_order() {
+    let unison = |a: &str, b: &str| format!("{a}{}", b.replace("<note>", "<note><chord/>"));
+    let first = fret("G4", 1, "3", "");
+    let second = fret("G4", 2, "8", "");
+    let rest="<note><rest/><duration>24</duration><voice>1</voice><type>half</type><staff>1</staff></note>";
+    let xml = staff_and_tab(
+        &(unison(&first, &second) + rest),
+        &(unison(&second, &first) + rest),
+    );
+    let out = import(&xml);
+    out.has(r#""string": 1"#);
+    out.has(r#""string": 2"#);
+    assert_eq!(out.score.matches("\"note\": \"G4\"").count(), 2);
+}
+
+#[test]
+fn staves_with_no_common_music_keep_independent_voices() {
+    let upper = fret("F4", 1, "1", "").repeat(2);
+    let lower = fret("A3", 3, "2", "").repeat(2);
+    let data = import(&staff_and_tab(&upper, &lower));
+    data.lacks("\"shows\":");
+    assert_eq!(data.score.matches("\"note\":").count(), 4);
+    let both = staff_and_tab(&upper, &upper);
+    let two_tabs = both.replace(
+        "<clef><sign>G</sign><line>2</line></clef>",
+        &tablature(1, GUITAR, ""),
+    );
+    refuses(&two_tabs, "UNSUPPORTED_MUSICXML_TAB", "different notes");
+}
+
+#[test]
+fn the_side_and_value_of_a_grace_must_agree_in_both_rows() {
+    let lead = |slash: &str, typ: &str| {
+        fret("G4", 1, "3", "")
+            .replace("<pitch>", &format!("<grace {slash}/><pitch>"))
+            .replace("<duration>24</duration>", "")
+            .replace("<type>half</type>", &format!("<type>{typ}</type>"))
+    };
+    let host = fret("A3", 3, "2", "").repeat(2);
+    let above = lead("slash=\"yes\"", "eighth") + &host;
+    for below in [
+        lead("", "eighth"),
+        lead("slash=\"yes\"", "16th"),
+        lead("steal-time-previous=\"25\"", "eighth"),
+    ] {
+        refuses(
+            &staff_and_tab(&above, &(below + &host)),
+            "UNSUPPORTED_MUSICXML_TAB",
+            "different notes",
+        );
+    }
+}

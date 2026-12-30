@@ -554,3 +554,36 @@ record!(
     times [default]: Option<Vec<u32>> => Times(INVALID_CHOICE), Derived(&[By::PassSetTimes]);
     of [default]: Option<[String; 2]> => Range(INVALID_CHOICE), Derived(&[By::PassSetOf]);
 });
+
+impl Slur {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(from: String, to: String) -> Self {
+        Self { id: None, from, to }
+    }
+}
+
+impl Arpeggio {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(bottom: String, top: String) -> Self {
+        Self {
+            id: None,
+            bottom,
+            top,
+            direction: None,
+        }
+    }
+}
+
+impl OctaveLine {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(from: String, to: String, sign: String, staff: String) -> Self {
+        Self {
+            id: None,
+            from,
+            to,
+            sign,
+            staff,
+            after_graces: None,
+        }
+    }
+}

@@ -284,6 +284,11 @@ pub enum DiagnosticOrigin {
         /// The archive member the finding is in, or `None` for the archive itself.
         member: Option<String>,
     },
+    /// A MuseScore score (`"muse_score"`). Locations refer to the uncompressed score text.
+    MuseScore {
+        /// The score member of an MSCZ, or `None` for a standalone MSCX or the archive itself.
+        member: Option<String>,
+    },
     /// Reading the input file failed (`"file"`).
     File,
 }

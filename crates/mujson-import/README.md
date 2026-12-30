@@ -1,6 +1,6 @@
 # mujson-import
 
-Import **MusicXML** (`.musicxml`, `.xml`) and compressed MusicXML (`.mxl`) into
+Import **MusicXML** (`.musicxml`, `.xml`) and compressed MusicXML (`.mxl`), and **MuseScore 4** (`.mscx`, `.mscz`) into
 checked **MuJSON** scores (format version 0, a draft).
 
 The crate is a library and a command-line program. It builds a MuJSON document
@@ -10,20 +10,39 @@ presentation values the source chose to write, and reports what it had to
 interpret. With `--drop-derived` it leaves out the values that the MuJSON rules
 give anyway.
 
+## MuseScore 4 input
+
+Open older scores in MuseScore 4 and save them there first.
+The command recognizes the score by its contents, even in a compressed file.
+In Rust, use `import_bytes` to detect the format or `import_musescore_bytes`
+to require MuseScore 4. Both have a `_with_options` variant.
+
+| In the file | In the score |
+| --- | --- |
+| Notes and signs | Written pitches and durations, lyrics, marks, directions, chords, figured bass, repeats, endings and jumps. |
+| Layout set by the author | Stem directions, beam breaks and joins, note shapes, small print and the sides of curves are kept. Automatic stems and beams follow the rules. |
+| Small staves | A small staff that appears in short passages alongside one matching part becomes an ossia. The main staff plays by default. A part named for a verse can take its turn on a repeat even at full size. If the choice is unclear, the part stays separate with a notice. |
+| Percussion | Each key played names a drum, even when two drums share a line. A key missing from the drum set gets a normal head on the lowest line and a notice. |
+| Tablature | Strings keep their tuning and frets. A second view of the same music in the part shares its notes. Independent music keeps its own voices. |
+| Hidden notes | A hidden head with a printed stem can share the printed head of another voice. Playback copies are left out. For other hidden sounding notes see `--hidden-notes`. A staff hidden while it rests keeps its rests. |
+| Refused | Examples include a change of tuning on the same staff, a fret at odds with the pitch, tablature repeating only part of another staff and a partial tie. |
+| Left out with a notice | Signs marked as unprinted, page layout, playback settings and details such as underlining. |
+
 ## Scope and limits
 
 - **Input**: MusicXML 1.0 to 4.0, `score-partwise` or `score-timewise`, UTF-8,
   without XML namespaces and without a DTD internal subset; MXL archives with
   stored or deflated members.
-- **No guessing**: a source that is not valid MusicXML is refused; valid
-  MusicXML that uses a feature MuJSON or this importer does not support is
+- **MuseScore input**: a MuseScore 4 score in XML or a ZIP archive as
+  [described above](#musescore-4-input). The same limits apply to these files.
+- **No guessing**: the reader refuses invalid scores. A score that uses a feature MuJSON or this importer does not support is
   refused with a code starting with `UNSUPPORTED_`. Where the source needs an
-  interpretation (a missing voice, a defaulted staff), the importer takes the
+  interpretation (a missing voice or a default staff), the importer takes the
   documented default and reports it.
-- **Not in scope**: other formats (MEI, MIDI, ABC), exporting MusicXML, layout
+- **Not in scope**: other formats (MEI, MIDI, ABC), writing the source formats, layout
   that MuJSON leaves to renderers (page and system breaks, exact positions),
   and playback data (sounds, MIDI instruments, performance timing).
-- **Resource limits**: at most 64 MiB of MusicXML or MXL, 4,000,000 XML nodes,
+- **Resource limits**: at most 64 MiB of input, 4,000,000 XML nodes,
   XML nesting depth 128; an MXL archive may have 4096 members, a 256 KiB
   container description and a score member of at most 64 MiB uncompressed; a
   score may have 256 parts, 256 staves per part, 16,384 measures and 262,144
@@ -44,8 +63,8 @@ ready built for Windows, macOS and Linux. In a clone of the repository,
 
 ```toml
 [dependencies]
-mujson-import = "0.3"
-mujson-core = "0.3"
+mujson-import = "0.4"
+mujson-core = "0.4"
 ```
 
 ## Command line
@@ -87,12 +106,22 @@ FILE. Related places follow in the same form, indented.
 
 `mujson-import --help` prints the same summary, and `--version` (or `-V`) the
 version of the program and of the format, such as
-`mujson-import 0.3.0 (MuJSON format version 0)`.
+`mujson-import 0.4.0 (MuJSON format version 0)`.
 
 ### Example
 
-`examples/data/scale.musicxml` (in this crate's directory) is a two-measure
-flute part:
+Here is a two-measure flute part in MuseScore 4. The importer reports what it leaves out.
+
+```console
+$ mujson-import examples/data/scale.mscx -o flute.mujson
+info[IGNORED_MUSESCORE_LAYOUT]: Left out page layout and automatic positioning
+  --> examples/data/scale.mscx:4:5
+
+info[IGNORED_MUSESCORE_PLAYBACK]: Left out playback and mixer settings
+  --> examples/data/scale.mscx:12:9
+```
+
+`examples/data/scale.musicxml` (in this crate's directory) contains the same music:
 
 ```console
 $ mujson-import examples/data/scale.musicxml
@@ -206,19 +235,11 @@ Results:
 
 All findings serialize to the JSON shapes described in `mujson-core`.
 
-## Changes from 0.2 to 0.3
+## Changes from 0.3 to 0.4
 
-- `Imported`, `ImportOptions` and the five option enums are `#[non_exhaustive]`.
-  Start with `let mut options = ImportOptions::default();` and set the fields you need.
-  Allow for other choices in a `match` and use `..` when unpacking the result.
-- The importer now leaves out playback copies among hidden notes instead of
-  refusing them. The new `hidden_notes` field controls the other hidden sounding
-  notes. Its default is `HiddenNotes::Refuse`.
-- The importer reads unpitched instruments, tablature and time signatures of
-  individual parts. See the conversion rules below for the limits.
-- `--drop-derived` now also leaves out measure labels, notehead shapes, the
-  choice of whether to print a string number, `times` that exclude no passes
-  and other written values that equal the defaults given by the specification.
+Use `import_bytes` or `import_bytes_with_options` for either format.
+The `import_musicxml_bytes` functions still take MusicXML only.
+Both readers refuse tablature that doubles only part of another staff.
 
 ## Relation to the specification
 
@@ -227,7 +248,7 @@ What the importer does with a source is its own matter: it keeps the values the
 source chose to write, writes a value that restates the default only where it
 differs from it, and refuses what cannot be represented.
 
-## Conversion rules
+## MusicXML conversion rules
 
 These rules belong to this importer, not to the MuJSON format; the format
 itself refuses duplicate chord heads and spans written twice.
@@ -236,6 +257,26 @@ A repair is made only where the source itself leaves one meaning, and a notice
 at its place says what was changed (`SOURCE_REPAIRED`, if no other code is
 named).
 
+- **Hidden signs.** Signs in `<notations print-object="no">` are not on the page.
+  The importer leaves them out before comparing heads, identifying playback copies or choosing sides. A
+  sign with a hidden end is left out at both ends. A sound `<tie>` follows the
+  same rules as when there is no printed `<tied>`. Tuplet boundaries keep their
+  timing. A notice counts the hidden signs of each kind in each part.
+- **Hidden staves.** A score can leave out a staff on the lines where it only
+  rests. MuJSON does not store the line breaks, so the importer keeps the staff
+  and its rests, with a notice. A hidden staff with notes is refused.
+- **Position.** The four coordinates `default-x`, `default-y`, `relative-x` and
+  `relative-y` do not restrict fingering. Bezier control points alone do not
+  distinguish two ends of the same slur at the same note.
+- **Shared noteheads.** Two measured voices of one part can use the same
+  printed head. When the source hides just the head and prints its stem,
+  the importer keeps the note if another voice prints the same written
+  pitch at the same time on the same display staff. A change of staff and
+  the playback switch do not change voice identity. Each voice keeps its
+  rhythm and signs. The hidden head takes the printed head's shape, fill,
+  size and glyph. For example, an eighth note under an open half-note head
+  keeps its flag and uses `filled: false`. The score derives `shared_notehead`
+  when the heads can share the same printed form.
 - **Hidden notes.** A hidden sounding note is a playback copy if the music
   printed in the same part and measure accounts for its whole duration. The
   same pitch or percussion sound counts, including ties and the separate pitches
@@ -342,7 +383,7 @@ named).
   likewise) are duplicates when they are on the same staff and have the same
   concert spelling or the same unpitched instrument. Duplicates are **identical** when the chord's duration
   equals the duplicate's duration and the two `<note>` elements make the same
-  claims: the same attributes apart from `id`, and the same child elements in
+  claims: the same attributes apart from `id` and placement coordinates, and the same child elements in
   the same order apart from `chord`, `pitch`, `staff` and `voice`, compared
   element by element with their attributes and descendants. Identical
   duplicates are merged into the first head with a `SOURCE_REPAIRED` notice

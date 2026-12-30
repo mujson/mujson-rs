@@ -11,13 +11,54 @@ pub(crate) fn failure(
     message: impl Into<String>,
 ) -> ImportError {
     Diagnostic::new(code, Severity::Error, "", message)
-        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
         .with_location(location)
         .into()
 }
 
 pub(crate) fn location(node: Node<'_, '_>) -> (usize, usize) {
     location_at(node, node.range().start)
+}
+
+/// Random source locations for the reader that also records positions on
+/// successful input. A sparse index bounds both memory and the final scan
+/// on one-line scores. Columns count Unicode scalars, not bytes.
+#[derive(Default)]
+pub(crate) struct Positions(Vec<(usize, usize, usize)>);
+impl Positions {
+    pub fn new(root: Node<'_, '_>) -> Self {
+        let text = root.document().input_text();
+        let mut points = vec![(0, 1, 1)];
+        let mut offset = 0;
+        let mut site = (1, 1);
+        while text.len() - offset > 1024 {
+            let mut end = offset + 1024;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            site = advance(site, &text[offset..end]);
+            points.push((end, site.0, site.1));
+            offset = end;
+        }
+        Self(points)
+    }
+
+    pub fn at(&self, n: Node<'_, '_>) -> (usize, usize) {
+        let offset = n.range().start;
+        let i = self.0.partition_point(|p| p.0 <= offset);
+        let (start, line, column) = self.0[i - 1];
+        advance((line, column), &n.document().input_text()[start..offset])
+    }
+}
+fn advance((mut row, mut col): (usize, usize), text: &str) -> (usize, usize) {
+    for c in text.chars() {
+        if c == '\n' {
+            row += 1;
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (row, col)
 }
 
 pub(crate) fn location_at(node: Node<'_, '_>, offset: usize) -> (usize, usize) {
@@ -55,9 +96,7 @@ pub(crate) fn notice(
     code: &'static str,
     message: impl Into<String>,
 ) -> Diagnostic {
-    Diagnostic::new(code, Severity::Info, "", message)
-        .with_origin(mujson_core::DiagnosticOrigin::MusicXml)
-        .with_location(location(node))
+    Diagnostic::new(code, Severity::Info, "", message).with_location(location(node))
 }
 
 pub(crate) fn parse(text: &str) -> Result<(Document<'_>, Option<&str>)> {
@@ -326,6 +365,12 @@ pub(crate) fn printed_lyric(note: Node<'_, '_>, lyric: Node<'_, '_>) -> bool {
 
 /// A sign on a hidden rest or invisible head can still be printed.
 pub(crate) fn printed_note_sign(note: Node<'_, '_>, sign: Node<'_, '_>) -> bool {
+    stated_print(note, sign).unwrap_or_else(|| child(note, "cue").is_none() || !hidden(note))
+}
+
+/// Whether the source prints a sign, if it says so on the sign itself or on a group around it
+/// within the note. The note's own hiding does not count.
+pub(crate) fn stated_print(note: Node<'_, '_>, sign: Node<'_, '_>) -> Option<bool> {
     sign.ancestors()
         .take_while(|&row| row != note)
         .find_map(|row| {
@@ -337,7 +382,6 @@ pub(crate) fn printed_note_sign(note: Node<'_, '_>, sign: Node<'_, '_>) -> bool 
                 None
             }
         })
-        .unwrap_or_else(|| child(note, "cue").is_none() || !hidden(note))
 }
 
 pub(crate) fn text(raw: &str) -> String {
@@ -350,7 +394,7 @@ pub(crate) fn text(raw: &str) -> String {
 pub(crate) fn same_chord_head(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
     let attributes = |node: Node<'_, '_>| {
         node.attributes()
-            .filter(|attr| attr.name() != "id")
+            .filter(|attr| !COORDINATES.contains(&attr.name()) && attr.name() != "id")
             .map(|attr| {
                 (
                     attr.namespace().map(str::to_owned),
@@ -381,6 +425,8 @@ pub(crate) fn same_chord_head(first: Node<'_, '_>, second: Node<'_, '_>) -> bool
         })
 }
 
+pub(crate) const COORDINATES: [&str; 4] = ["default-x", "default-y", "relative-x", "relative-y"];
+
 /// Compare the printed claim, excluding its source identity and placement coordinates.
 pub(crate) fn same_element(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
     fn ink_attributes<'a, 'i>(
@@ -388,10 +434,11 @@ pub(crate) fn same_element(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
     ) -> impl Iterator<Item = (Option<&'a str>, &'i str, &'a str)> {
         node.attributes()
             .filter(|attr| {
-                !matches!(
-                    attr.name(),
-                    "id" | "default-x" | "default-y" | "relative-x" | "relative-y"
-                )
+                !COORDINATES.contains(&attr.name())
+                    && !matches!(
+                        attr.name(),
+                        "id" | "bezier-x" | "bezier-y" | "bezier-x2" | "bezier-y2"
+                    )
             })
             .map(|attr| (attr.namespace(), attr.name(), attr.value()))
     }
@@ -410,5 +457,26 @@ pub(crate) fn same_element(first: Node<'_, '_>, second: Node<'_, '_>) -> bool {
             (None, None) => return true,
             _ => return false,
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_coordinates_agree_on_long_lines_and_unicode() {
+    let source = format!(
+        "<score>{}{}{}<last/></score>",
+        "<head/>".repeat(4096),
+        "\u{7532}🎶\r\n".repeat(2000),
+        "é".repeat(3000)
+    );
+    let doc = roxmltree::Document::parse(&source).unwrap();
+    let index = Positions::new(doc.root_element());
+    for n in doc
+        .descendants()
+        .filter(Node::is_element)
+        .step_by(287)
+        .chain(doc.descendants().next_back())
+    {
+        assert_eq!(index.at(n), location(n));
     }
 }

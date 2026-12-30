@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::semantic::spans::{doubled_spans, DoubledSpan};
 
+pub use crate::appearance::{mark_from_glyph, PrintedMark};
 pub use crate::derivations::{default_page_text_area, lowest_line, ornament_pattern_rank};
 pub use crate::drop_derived::drop_lost_names;
 pub use crate::finding::MADE;
@@ -26,6 +27,20 @@ pub use crate::routes::{
     default_repeat_print_start, BoundaryCause, RoutedTieGap, SectionBoundary,
 };
 pub use crate::scalar::is_pitch_step;
+
+/// Default ink of a pitched head at its written value.
+pub fn notehead_filled(value: crate::schema::WrittenValue) -> bool {
+    crate::derivations::basic::filled(value)
+}
+
+/// Glyph given by the written value and the other properties of a pitched head.
+pub fn notehead_glyph(
+    value: crate::schema::WrittenValue,
+    shape: crate::schema::NoteheadShape,
+    filled: bool,
+) -> Option<&'static str> {
+    crate::appearance::notehead_glyph(value, shape, filled)
+}
 
 /// The code of the diagnostic [`authored_pass_reading`] returns when several
 /// jump selectors take the same arrival. Only importers pass selectors, so a

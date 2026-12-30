@@ -3,7 +3,7 @@ use crate::budget::Findings;
 use crate::codes::*;
 use crate::decode::{Context, Result};
 use crate::input::child;
-use crate::routes::{items, RouteCut, Warning};
+use crate::routes::{items, ChoiceKind, RouteCut, Warning};
 use crate::{message, Fault, Index, Rational, ReadingView, RecordKind, Related, RouteModel};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -561,9 +561,9 @@ struct Sung<'a> {
 
 /// The incomplete or reordered pieces of words that the printed reading
 /// sings: for each (line, word), the syllables sung together, in order. A
-/// word that runs into a repeat is split by the page itself; a choice must not
-/// split a word in any other way.
-pub(super) type Fragments = BTreeSet<(usize, usize, Vec<usize>)>;
+/// repeat can split a word on the page. A reading that takes an ossia
+/// compares the pieces after removing the host syllables it replaces.
+pub(super) type Fragments = BTreeMap<(usize, usize), BTreeSet<Vec<usize>>>;
 
 /// The reading checks of lyrics (core, Section 13.4, and choices, Section 3.4), on
 /// one checked reading: one syllable at a time, whole words, and no extender
@@ -582,6 +582,11 @@ pub(super) fn check_reading(
     let mut charge = 0usize;
     let mut groups = BTreeMap::<_, Vec<Sung<'_>>>::new();
     for (line_index, line) in lines.iter().enumerate().filter(|(_, line)| line.valid) {
+        // A selected ossia edits the main word before we test any visits.
+        // Omissions still count against that shorter word. Keep the written
+        // indices so two identical syllables cannot stand in for one another.
+        let mut replaced = BTreeSet::new();
+        let mut sizes = vec![0; line.row.words.len()];
         let mut words = BTreeMap::<_, BTreeMap<_, _>>::new();
         let group = groups
             .entry((line.part, line.language.as_deref()))
@@ -589,6 +594,17 @@ pub(super) fn check_reading(
         for (ordinal, row) in line.syllables.iter().enumerate() {
             let head = row.head;
             let at = head.cut();
+            if routes
+                .ossias()
+                .voice_choice(&head.voice.name, at, index)
+                .is_some_and(|(group, guest)| {
+                    !guest && reading.content.contains(&ChoiceKind::Ossia(group))
+                })
+            {
+                replaced.insert(ordinal);
+            } else {
+                sizes[row.word] += 1;
+            }
             let owner = routes.owner_of(line.row.of.as_ref(), at, index);
             for (occurrence, visit) in reading.route.occurrences_to(at.measure) {
                 let Some(pass) = visit
@@ -636,22 +652,43 @@ pub(super) fn check_reading(
                 });
             }
         }
+        // A repeat may already split the word on the page. Compare the
+        // surviving syllables on both sides of that comparison, once per word.
+        let mut allowed = BTreeMap::new();
         let mut reported = BTreeSet::new();
         for ((word, _, _), positions) in words {
             let mut piece: Vec<_> = positions.into_iter().map(|(k, at)| (at, k)).collect();
             piece.sort_unstable();
             let piece: Vec<_> = piece.into_iter().map(|(_, k)| k).collect();
-            if piece.len() == line.row.words[word].0.len() && piece.is_sorted() {
+            if piece.len() == sizes[word] && piece.is_sorted() {
                 continue;
             }
             if printed {
-                fragments.insert((line_index, word, piece));
-            } else if !fragments.contains(&(line_index, word, piece)) && reported.insert(word) {
+                fragments
+                    .entry((line_index, word))
+                    .or_default()
+                    .insert(piece);
+                continue;
+            }
+            let printed_pieces = allowed.entry(word).or_insert_with(|| {
+                fragments
+                    .get(&(line_index, word))
+                    .into_iter()
+                    .flatten()
+                    .map(|part| {
+                        part.iter()
+                            .copied()
+                            .filter(|n| !replaced.contains(n))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<BTreeSet<_>>()
+            });
+            if !printed_pieces.contains(&piece) && reported.insert(word) {
                 out.push(Fault::new(
                     INCOMPLETE_CHOICE_WORD,
                     format!("{}/words/{word}/0", line.path),
-                    "With one of the choices of the score only a part of this word is sung. A choice \
-                     must keep or leave out a whole word.",
+                    "This reading sings only part of the word. A choice must keep or omit a \
+                     whole word. Only an ossia may replace part of it with syllables of its own.",
                 ));
             }
         }

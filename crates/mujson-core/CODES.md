@@ -34,7 +34,7 @@ and they are the constants of `mujson_core::codes`.
 | `EMPTY_LOOP_BODY` | error | An open repeat with endings has no common body before its first ending. | choices 2.5 |
 | `EMPTY_OSSIA_STAFF` | error | An ossia has no printed item from which its range can be derived. | core 5.3 |
 | `INAPPLICABLE_HARMONY_STYLE` | error | A chord symbol style field does not apply to its chord. | presentation 4.4 |
-| `INCOMPLETE_CHOICE_WORD` | error | A choice splits a lyric word: a checked reading sings a part of it that the printed reading does not. | choices 3.4 |
+| `INCOMPLETE_CHOICE_WORD` | error | A choice splits a word that must stay whole apart from the syllables an ossia replaces. | choices 3.4 |
 | `INCONSISTENT_STROPHIC_PASSES` | error | Language groups propose different strophic counts, or there are separate strophic sections. | core 13.5 |
 | `INVALID_ACCIDENTAL_SMUFL` | error | An accidental glyph that does not denote the written accidental. | presentation 2.4 |
 | `INVALID_ACCIDENTAL_WITH_NATURAL` | error | `with_natural` on an accidental that is not a sharp or flat. | presentation 3.1 |

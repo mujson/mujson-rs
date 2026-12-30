@@ -1,11 +1,11 @@
-//! `mujson-import`: convert a MusicXML or MXL file into a canonical MuJSON score.
+//! `mujson-import`: convert MusicXML or MuseScore 4 files into canonical MuJSON scores.
 //!
 //! A thin command over the `mujson-import` library; run `mujson-import --help`
 //! for usage, options and exit statuses.
 #![warn(missing_docs)]
 use mujson_import::{
-    import_musicxml_bytes_with_options, AnalysisLabels, HiddenNotes, ImportOptions,
-    PageTextsFromMetadata, SourceWithoutBeams, VoiceHomeStaff, MAX_XML_BYTES,
+    import_bytes_with_options, AnalysisLabels, HiddenNotes, ImportOptions, PageTextsFromMetadata,
+    SourceWithoutBeams, VoiceHomeStaff, MAX_XML_BYTES,
 };
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -23,7 +23,7 @@ const USAGE: &str = "usage: mujson-import FILE [-o OUT]
   --drop-derived";
 
 const HELP: &str = "\
-mujson-import: convert MusicXML (.musicxml, .xml) or compressed MusicXML (.mxl)
+mujson-import: convert MusicXML (.musicxml, .xml, .mxl) or MuseScore 4 (.mscx, .mscz)
 into a canonical MuJSON score (format version 0).
 
 usage: mujson-import FILE [-o OUT] [OPTION]...
@@ -137,17 +137,25 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
     Ok(command)
 }
 
+fn print_finding(row: &mujson_core::Diagnostic, file: &str) {
+    if let mujson_core::DiagnosticOrigin::MuseScore { member: Some(name) } = &row.origin {
+        eprintln!("{}\n", row.display(&format!("{file}!{name}")));
+        return;
+    }
+    eprintln!("{}\n", row.display(file));
+}
+
 fn run(command: Command) -> io::Result<u8> {
     let mut bytes = Vec::new();
     File::open(&command.input)?
         .take(MAX_XML_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     let file = command.input.display().to_string();
-    let result = match import_musicxml_bytes_with_options(&bytes, command.options) {
+    let result = match import_bytes_with_options(&bytes, command.options) {
         Ok(result) => result,
         Err(error) => {
             for row in &error.diagnostics {
-                eprintln!("{}\n", row.display(&file));
+                print_finding(row, &file);
             }
             if error.omitted > 0 {
                 eprintln!("{} more errors left out", error.omitted);
@@ -160,7 +168,7 @@ fn run(command: Command) -> io::Result<u8> {
         }
     };
     for notice in &result.source_notices {
-        eprintln!("{}\n", notice.display(&file));
+        print_finding(notice, &file);
     }
     for notice in &result.core_notices {
         eprintln!("{}\n", notice.display(mujson_core::interop::MADE));

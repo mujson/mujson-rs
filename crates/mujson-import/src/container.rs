@@ -145,7 +145,19 @@ fn member_limit() -> ImportError {
     ))
 }
 
+#[cfg(test)]
 pub(super) fn rootfile(bytes: &[u8]) -> Result<(String, Vec<u8>), ImportError> {
+    unpack(bytes, false).map(|file| (file.name, file.data))
+}
+
+pub(crate) struct ScoreFile {
+    pub name: String,
+    pub data: Vec<u8>,
+    pub muse: bool,
+    pub style: Option<Vec<u8>>,
+}
+
+pub(crate) fn unpack(bytes: &[u8], detect: bool) -> Result<ScoreFile, ImportError> {
     if bytes.len() > MAX_XML_BYTES {
         return Err(resource("This compressed score exceeds the size limit"));
     }
@@ -288,6 +300,32 @@ pub(super) fn rootfile(bytes: &[u8]) -> Result<(String, Vec<u8>), ImportError> {
             "Two files overlap in this archive. Save the score again as uncompressed MusicXML",
         ));
     }
+    if detect {
+        let mut scores = archive
+            .entries()
+            .filter(|e| e.name.ends_with(".mscx") && !e.name.starts_with("Excerpts/"));
+        if let Some(entry) = scores.next() {
+            if scores.next().is_some() || entry.kind() != EntryKind::File {
+                return Err(xml::failure(
+                    INVALID_MUSESCORE,
+                    None,
+                    "Save just one main score in the MuseScore archive",
+                ));
+            }
+            let data = read_member(&entry, MAX_XML_BYTES)?;
+            let style = archive
+                .entries()
+                .find(|e| e.name == "score_style.mss")
+                .map(|sheet| read_member(&sheet, MAX_XML_BYTES - data.len()))
+                .transpose()?;
+            return Ok(ScoreFile {
+                name: entry.name.to_string(),
+                data,
+                muse: true,
+                style,
+            });
+        }
+    }
     if let Some(entry) = archive.entries().find(|e| e.name == "mimetype") {
         if entry.kind() != EntryKind::File || read_member(&entry, MXL_MIME.len())? != MXL_MIME {
             return Err(invalid(
@@ -322,7 +360,12 @@ pub(super) fn rootfile(bytes: &[u8]) -> Result<(String, Vec<u8>), ImportError> {
             "This archive contains another archive. Save the score as uncompressed MusicXML",
         ));
     }
-    Ok((name, data))
+    Ok(ScoreFile {
+        name,
+        data,
+        muse: false,
+        style: None,
+    })
 }
 
 #[cfg(test)]

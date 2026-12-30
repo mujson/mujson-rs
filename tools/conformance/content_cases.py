@@ -93,6 +93,11 @@ case("cue-notes", "Cue notes, cue rests and their graces are silent; a chord wit
 case("merge-ossia", "A merge is always played; `times` divides the passes between the staves.", "5.3 11.5", score([bar(v=[note("a=C4/1", times=[1])], x=[note("b=E4/2", times=[2]), note("c=F4/2", times=[2])]), bar(v="d=D4/1")], parts=ossia("merge"), repeat=[{"measures": ["m1", "m2"]}]))
 case("ossia-ranges", "The range of an ossia, from its first note to the end of its last, and the voices a choice replaces.", "5.3 14.2",
      score([bar(v="C4/1", w="C3/1", x="_1 G4/4"), bar(v="C4/1", w="C3/1"), bar(v="C4/2 C4/2", w="C3/1", x="_1 G4/4")], parts=part(staves=("s", "t"), voices=(("v", "s"), ("w", "t"), ("x", "o")), ossia=[{"id": "os", "kind": "decoration", "staves": [{"id": "o", "host": "s"}]}])))
+for i, position in enumerate(("first", "middle", "last")):
+    case(f"ossia-replaces-{position}-syllable",
+         f"The ossia replaces the {position} syllable of a word. The others are sung in order.",
+         "5.3 13.4 12", score([bar(v="a=C4/4 b=D4/4 c=E4/4 r/4", x=("", "_1 ", "_2 ")[i] + "x1=G4/4")],
+                             parts=ossia("choice"), lyrics={"p": [words(["a:a", "b:mi", "c:go"]), words("x1:go")]}))
 case("ossia-choice-with-listed-voices", "Only the listed voices are replaced; in the printed reading all main voices play and the ossia does not.", "5.3 12", score([bar(v="C4/1", w="G3/1", x="E4/1")], parts=ossia("choice", voices=(("v", "s"), ("w", "s")), main_voices=["v"])))
 case("omission", "In the printed reading the notes of an omission are played.", "12.1", score([bar(v="a=C4/2 b=D4/2", **sign("vi")), bar(v="c=E4/1")], omissions=[{"id": "om", "heads": ["a", "b"], "signs": ["vi"]}]))
 case("arpeggio-between-staves", "The ends of an arpeggio may be written from the top; it changes nothing that sounds.", "10.4", score([bar(v="(a=E4,b=G4)/1", w="(c=C3,d=G3)/1")], parts=PIANO, arpeggio=[{"bottom": "c", "top": "b", "direction": "up"}]))

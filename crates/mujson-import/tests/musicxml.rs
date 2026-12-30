@@ -21,6 +21,26 @@ const HEADER: &str = r#"<attributes><divisions>12</divisions>
 </attributes>"#;
 
 #[test]
+fn the_hidden_sharp_required_by_a_written_pitch_is_restored() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+        <note><pitch><step>C</step><alter>1</alter><octave>4</octave></pitch>
+        <duration>48</duration><type>whole</type><accidental print-object="no">sharp</accidental></note></measure>"#
+    ));
+    let result = import_musicxml_bytes(source.as_bytes()).unwrap();
+    assert!(result
+        .source_notices
+        .iter()
+        .any(|n| n.code == "RESTORED_REQUIRED_ACCIDENTAL"));
+    assert!(result
+        .score
+        .document()
+        .appearance
+        .as_ref()
+        .is_none_or(|a| a.accidental.is_none()));
+}
+
+#[test]
 fn distributes_stacked_fingering_from_the_highest_chord_head() {
     let source = partwise(&format!(
         r#"<measure number="1">{HEADER}
@@ -225,7 +245,7 @@ fn keeps_written_solid_line_and_fingering_side() {
           </direction-type></direction>
           <note id="finger"><pitch><step>C</step><octave>4</octave></pitch>
             <duration>12</duration><type>quarter</type>
-            <notations><technical><fingering placement="below">2</fingering></technical></notations></note>
+            <notations><technical><fingering placement="below" default-x="1" default-y="2" relative-x="3" relative-y="4">2</fingering></technical></notations></note>
           <direction><direction-type>
             <bracket type="stop" line-end="none"/>
           </direction-type></direction>
@@ -1368,7 +1388,7 @@ fn merges_identical_chord_heads_and_refuses_conflicting_copies() {
     let source = partwise(&format!(
         r#"<measure number="1">{HEADER}
       <note id="held"><pitch><step>C</step><octave>4</octave></pitch><duration>48</duration><type>whole</type></note>
-      <note><chord/><pitch><step>C</step><octave>4</octave></pitch><duration>48</duration><type>whole</type></note>
+      <note default-x="3"><chord/><pitch><step>C</step><octave>4</octave></pitch><duration>48</duration><type>whole</type></note>
       <note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>48</duration><type>whole</type></note>
     </measure>"#
     ));
@@ -1385,7 +1405,7 @@ fn merges_identical_chord_heads_and_refuses_conflicting_copies() {
     };
     assert_eq!(chord.chord.len(), 2);
     let conflicting = source.replace(
-        "<note><chord/><pitch><step>C",
+        r#"<note default-x="3"><chord/><pitch><step>C"#,
         "<note color=\"#101010\"><chord/><pitch><step>C",
     );
     let refusal = import_musicxml_bytes(conflicting.as_bytes()).unwrap_err();
@@ -1394,7 +1414,113 @@ fn merges_identical_chord_heads_and_refuses_conflicting_copies() {
 }
 
 #[test]
-fn hidden_articulation_copies_in_one_chord_share_its_visible_claims() {
+fn hidden_signs_leave_the_same_score_as_absent_signs() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><type>half</type>START</note>
+          <note><pitch><step>D</step><octave>4</octave></pitch><duration>24</duration><type>half</type>STOP</note>
+        </measure>"#
+    ));
+    let read = |start: &str, stop: &str| {
+        let xml = source.replace("START", start).replace("STOP", stop);
+        write(&import_musicxml_bytes(xml.as_bytes()).unwrap().score)
+    };
+    let plain = read("", "");
+    let start = r#"<notations print-object="no"><slur type="start"/><fermata/>
+        <technical><bend/></technical><arpeggiate/></notations>"#;
+    let stop = r#"<notations><slur type="stop"/></notations>"#;
+    assert_eq!(read(start, stop), plain);
+    assert_eq!(
+        read(
+            r#"<notations><slur type="start"/></notations>"#,
+            &stop.replace("<notations>", r#"<notations print-object="no">"#)
+        ),
+        plain
+    );
+}
+
+#[test]
+fn a_printed_trill_line_can_end_on_a_hidden_note() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+          <note><pitch><step>C</step><octave>5</octave></pitch><duration>48</duration><voice>1</voice><type>whole</type>
+          <notations><ornaments><trill-mark/><wavy-line type="start"/></ornaments></notations></note>
+          <backup><duration>48</duration></backup>
+          <note print-object="no"><cue/><pitch><step>C</step><octave>5</octave></pitch><duration>24</duration><voice>2</voice><type>half</type></note>
+          <note print-object="no"><cue/><pitch><step>D</step><octave>5</octave></pitch><duration>24</duration><voice>2</voice><type>half</type>
+          <notations><ornaments><wavy-line type="stop"/></ornaments></notations></note>
+        </measure>"#
+    ));
+    let read = import_musicxml_bytes(source.as_bytes()).unwrap();
+    let score = String::from_utf8(write(&read.score)).unwrap();
+    assert!(score.contains(r#""line_type": "wavy""#));
+}
+
+#[test]
+fn hiding_a_written_tie_applies_the_rule_for_playback_ties_alone() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><tie type="start"/><type>half</type>START</note>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><tie type="stop"/><type>half</type>STOP</note>
+        </measure>"#
+    ));
+    let refusal = |start: &str, stop: &str| {
+        let xml = source.replace("START", start).replace("STOP", stop);
+        import_musicxml_bytes(xml.as_bytes())
+            .unwrap_err()
+            .code()
+            .to_owned()
+    };
+    let hidden = r#"<notations print-object="no"><tied type="start"/></notations>"#;
+    let printed = r#"<notations><tied type="stop"/></notations>"#;
+    assert_eq!(refusal("", ""), "UNSUPPORTED_MUSICXML_TIE_SEMANTICS");
+    assert_eq!(refusal(hidden, printed), refusal("", ""));
+}
+
+#[test]
+fn two_stops_of_one_slur_can_have_different_control_points() {
+    let source = partwise(&format!(
+        r#"<measure number="1">{HEADER}
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>24</duration><type>half</type>
+          <notations><slur type="start"/></notations></note>
+          <note><pitch><step>D</step><octave>4</octave></pitch><duration>24</duration><type>half</type>
+          <notations><slur type="stop" bezier-y="10"/><slur type="stop" bezier-y="-8"/></notations></note>
+        </measure>"#
+    ));
+    let result = import_musicxml_bytes(source.as_bytes()).unwrap();
+    assert!(result
+        .source_notices
+        .iter()
+        .any(|row| row.code == "SOURCE_REPAIRED"));
+}
+
+#[test]
+fn an_empty_staff_can_be_hidden_but_a_note_needs_its_staff_lines() {
+    let source = partwise(
+        r#"<measure number="1"><attributes><divisions>1</divisions>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staff-details print-object="no"/></attributes>
+        <note><rest measure="yes"/><duration>4</duration></note></measure>"#,
+    );
+    let read = import_musicxml_bytes(source.as_bytes()).unwrap();
+    assert!(read
+        .source_notices
+        .iter()
+        .any(|row| row.code == "IGNORED_HIDDEN_STAFF"));
+    let live = source
+        .replace(
+            r#"<rest measure="yes"/>"#,
+            "<pitch><step>C</step><octave>4</octave></pitch>",
+        )
+        .replace("</duration>", "</duration><type>whole</type>");
+    assert_eq!(
+        import_musicxml_bytes(live.as_bytes()).unwrap_err().code(),
+        "UNSUPPORTED_MUSICXML_PRINT_OBJECT"
+    );
+}
+
+#[test]
+fn hidden_articulations_need_no_printed_copy_in_the_chord() {
     let source = partwise(&format!(
         r#"<measure number="1">{HEADER}
       <note><pitch><step>C</step><octave>4</octave></pitch><duration>48</duration><type>whole</type>
@@ -1407,8 +1533,12 @@ fn hidden_articulation_copies_in_one_chord_share_its_visible_claims() {
     ));
     assert!(import_musicxml_bytes(source.as_bytes()).is_ok());
     let wrong = source.replacen("<staccato/>", "<tenuto/>", 1);
-    let error = import_musicxml_bytes(wrong.as_bytes()).unwrap_err();
-    assert_eq!(error.code(), "UNSUPPORTED_MUSICXML_PRINT_OBJECT");
+    let read = import_musicxml_bytes(wrong.as_bytes()).unwrap();
+    assert!(read
+        .source_notices
+        .iter()
+        .any(|notice| notice.code == "IGNORED_HIDDEN_NOTATION"
+            && notice.message.contains("staccato signs in part P1 (2)")));
 }
 
 #[test]
@@ -2264,5 +2394,42 @@ fn the_program_prints_its_version_and_that_of_the_format() {
                 mujson_core::FORMAT_VERSION
             )
         );
+    }
+}
+
+#[test]
+fn the_stroke_means_spiccato_and_the_plain_staccatissimo_preserves_its_outline() {
+    use mujson_core::schema::{Item, MarkKind};
+    for side in ["Above", "Below"] {
+        for (form, expected) in [
+            ("", MarkKind::Staccatissimo),
+            ("Wedge", MarkKind::Staccatissimo),
+            ("Stroke", MarkKind::Spiccato),
+        ] {
+            let glyph = format!("articStaccatissimo{form}{side}");
+            let source = partwise(&format!(
+                r#"<measure number="1">{HEADER}
+                <note><pitch><step>C</step><octave>4</octave></pitch>
+                <duration>48</duration><type>whole</type><notations><articulations>
+                <other-articulation smufl="{glyph}"/></articulations></notations>
+                </note></measure>"#
+            ));
+            let doc = import_musicxml_bytes(source.as_bytes()).unwrap();
+            let score = doc.score.document();
+            let Item::Note(note) = &score.music.measures[0].voices.as_ref().unwrap().0[0].1[0]
+            else {
+                panic!("expected a note")
+            };
+            assert_eq!(note.marks.as_ref().unwrap()[0].kind(), expected);
+            let style = &score.appearance.as_ref().unwrap().mark.as_ref().unwrap()[0];
+            assert_eq!(
+                style.smufl.as_deref(),
+                form.is_empty().then_some(glyph.as_str())
+            );
+            assert_eq!(
+                style.placement,
+                Some(side.to_ascii_lowercase().parse().unwrap())
+            );
+        }
     }
 }

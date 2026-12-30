@@ -1,6 +1,6 @@
 # Contributing
 
-Please open an [issue](https://github.com/mujson/mujson-rs/issues) for a defect. The most helpful is a small file that shows it. For the importer, name the program that wrote the MusicXML; do not attach music that you may not share. Questions about the format itself, and wishes for it, belong to the [specification](https://github.com/mujson/spec/issues).
+Please open an [issue](https://github.com/mujson/mujson-rs/issues) for a defect. The most helpful is a small file that shows it. For the importer, name the program that wrote the source file; do not attach music that you may not share. Questions about the format itself, and wishes for it, belong to the [specification](https://github.com/mujson/spec/issues).
 
 Where a crate and the specification disagree, one of them is wrong. Say which section you mean.
 

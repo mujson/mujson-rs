@@ -47,7 +47,7 @@ canonical form is written as usual.
 derivation rules (other than `standard/1` or `unspecified`); their findings go
 to stderr. `mujson-check --help` prints the same summary, and `--version` (or
 `-V`) the version of the program and of the format, such as
-`mujson-check 0.3.0 (MuJSON format version 0)`.
+`mujson-check 0.4.0 (MuJSON format version 0)`.
 
 ### Exit status
 
@@ -199,7 +199,7 @@ command's own code: the file could not be read or written. See the
   destination and rename it, keeping the destination's permissions; a symbolic
   link is followed and its target replaced.
 - The program does not import other formats; use
-  [`mujson-import`](../mujson-import) for MusicXML.
+  [`mujson-import`](../mujson-import) for MusicXML and MuseScore 4.
 
 ## Relation to the specification
 

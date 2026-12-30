@@ -443,7 +443,7 @@ record!(
 });
 record!(
     /// The parameters of the mark `trill`.
-    Trill, "$record" {
+    #[derive(Default)] Trill, "$record" {
     lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
     /// A text printed with the sign; it does not change its meaning.
     text [default]: Option<String> => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
@@ -451,7 +451,7 @@ record!(
 });
 record!(
     /// The parameters of a mordent.
-    Mordent, "$record" {
+    #[derive(Default)] Mordent, "$record" {
     /// Whether it is a long mordent.
     long [default]: Option<bool> => Default("false");
     lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
@@ -465,7 +465,7 @@ record!(
 });
 record!(
     /// The parameters of a turn.
-    Turn, "$record" {
+    #[derive(Default)] Turn, "$record" {
     lower_accidental [default]: Option<String> => OneOf(AUX, MARK);
     /// A text printed with the sign; it does not change its meaning.
     text [default]: Option<String> => Print(false, Auto::Forbid, INVALID_MARK_TEXT);
@@ -493,5 +493,87 @@ impl Wire for MarkText {
         String::process(value, path, ctx)?;
         Plain(false, INVALID_MARK_TEXT).apply(value, path, ctx)?;
         Ok(())
+    }
+}
+
+impl Note {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(note: String, r#type: WrittenValue) -> Self {
+        Self {
+            id: None,
+            staff: None,
+            note,
+            r#type,
+            dots: None,
+            times: None,
+            of: None,
+            cue: None,
+            marks: None,
+            fingering: None,
+            string: None,
+            graces: None,
+            tail_graces: None,
+        }
+    }
+}
+
+impl Chord {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(r#type: WrittenValue, chord: Vec<Head>) -> Self {
+        Self {
+            r#type,
+            dots: None,
+            times: None,
+            of: None,
+            marks: None,
+            graces: None,
+            chord,
+            tail_graces: None,
+        }
+    }
+}
+
+impl GraceChord {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(r#type: WrittenValue, chord: Vec<Head>) -> Self {
+        Self {
+            r#type,
+            dots: None,
+            marks: None,
+            slash: None,
+            chord,
+        }
+    }
+}
+
+impl GraceNote {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(note: String, r#type: WrittenValue) -> Self {
+        Self {
+            id: None,
+            staff: None,
+            note,
+            r#type,
+            dots: None,
+            marks: None,
+            fingering: None,
+            string: None,
+            slash: None,
+        }
+    }
+}
+
+impl Head {
+    /// Constructs a record with its required fields and no optional choices.
+    pub fn new(note: String) -> Self {
+        Self {
+            id: None,
+            staff: None,
+            note,
+            cue: None,
+            marks: None,
+            fingering: None,
+            string: None,
+        }
     }
 }
